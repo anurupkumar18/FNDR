@@ -1,17 +1,13 @@
 import { useEffect, useRef, useState } from "react";
 import {
     MemoryCard,
-    pauseCapture,
-    resumeCapture,
     searchMemoryCards,
     summarizeSearch,
-    transcribeVoiceInput,
 } from "@/shared/ipc/tauri";
 import {
     MEMORY_MENTIONS,
     SEARCH_PLACEHOLDER,
     SEARCH_SUMMARY,
-    VOICE_RECORDING,
 } from "@/shared/utils/config";
 import { bubblePurityGate, extractAnchorTerms, scoreAnchorCoverage } from "@/shared/utils/search";
 import { PLACEHOLDERS } from "./placeholders";
@@ -22,12 +18,10 @@ import {
     type ActivityTraceSnapshot,
     type ActivityTraceStep,
 } from "@/shared/activity/activityTrace";
-import {
-    beginVoiceActivityTrace,
-    recordVoiceActivityStep,
-    type VoiceActivityEvent,
-} from "@/shared/activity/voiceActivityTrace";
 import { ActivityTrace } from "@/shared/components/ActivityTrace";
+import { VoiceButton } from "@/shared/voice/VoiceButton";
+import { VoiceStatus } from "@/shared/voice/VoiceStatus";
+import { useVoice } from "@/shared/voice/useVoice";
 import "./SearchBar.css";
 
 interface SearchBarProps {
@@ -60,7 +54,6 @@ export function SearchBar({
     onTimeFilterChange,
     appFilter,
     onAppFilterChange,
-    onSetMemoryCardsPanelOpen,
     appNames,
     resultCount,
     searchResults,
@@ -69,22 +62,11 @@ export function SearchBar({
 }: SearchBarProps) {
     const [summary, setSummary] = useState<string | null>(null);
     const [summaryActivityTrace, setSummaryActivityTrace] = useState<ActivityTraceSnapshot | null>(null);
-    const [voiceStatus, setVoiceStatus] = useState<string | null>(null);
-    const [voiceActivityTrace, setVoiceActivityTrace] = useState<ActivityTraceSnapshot | null>(null);
-    const [isRecording, setIsRecording] = useState(false);
-    const [isPreparingVoice, setIsPreparingVoice] = useState(false);
-    const [isTranscribing, setIsTranscribing] = useState(false);
     const [placeholderIndex, setPlaceholderIndex] = useState(0);
     const [placeholderVisible, setPlaceholderVisible] = useState(true);
 
-    const mediaRecorderRef = useRef<MediaRecorder | null>(null);
-    const mediaStreamRef = useRef<MediaStream | null>(null);
-    const audioChunksRef = useRef<Blob[]>([]);
     const inputRef = useRef<HTMLTextAreaElement>(null);
-    const mimeTypeRef = useRef<string>("audio/webm");
-    const recordingStartedAtRef = useRef<number>(0);
     const summaryRequestRef = useRef(0);
-    const statusTimeoutRef = useRef<number | null>(null);
     const hasQuery = submittedValue.trim().length > 0;
     const hasPendingSubmit = value.trim() !== submittedValue.trim();
     const showMetaRow = hasQuery;
@@ -102,10 +84,16 @@ export function SearchBar({
     const [memoryMentionBusy, setMemoryMentionBusy] = useState(false);
     const [memoryMentionError, setMemoryMentionError] = useState(false);
 
-    function recordVoiceStep(event: VoiceActivityEvent, atMs = Date.now(), durationMs?: number) {
-        setVoiceActivityTrace((current) => current
-            ? recordVoiceActivityStep(current, event, atMs, durationMs)
-            : current);
+    const voice = useVoice({
+        surface: "home_search",
+        mode: "toggle",
+        onPartial: updateVoiceDraft,
+        onFinal: updateVoiceDraft,
+    });
+
+    function updateVoiceDraft(text: string) {
+        onChange(text);
+        window.requestAnimationFrame(() => inputRef.current?.focus());
     }
 
     useEffect(() => {
@@ -422,16 +410,6 @@ export function SearchBar({
     }, [appFilter, resultCount, searchResults, submittedValue, timeFilter]);
     
     useEffect(() => {
-        return () => {
-            stopMediaStream(mediaStreamRef.current);
-            mediaStreamRef.current = null;
-            if (statusTimeoutRef.current !== null) {
-                window.clearTimeout(statusTimeoutRef.current);
-            }
-        };
-    }, []);
-
-    useEffect(() => {
         const handleKeydown = (event: KeyboardEvent) => {
             if (
                 event.key === "Escape"
@@ -446,220 +424,6 @@ export function SearchBar({
         window.addEventListener("keydown", handleKeydown);
         return () => window.removeEventListener("keydown", handleKeydown);
     }, [disabled, onChange, onSubmit]);
-
-    async function handleVoiceTranscript(transcript: string) {
-        const cleaned = transcript.trim();
-        if (!cleaned) {
-            setVoiceStatus("I didn't catch that.");
-            return;
-        }
-
-        const normalized = cleaned.toLowerCase();
-        setVoiceStatus(`Heard: ${cleaned}`);
-
-        if (normalized === "clear" || normalized === "clear search" || normalized === "reset search") {
-            onChange("");
-            onSubmit("");
-            setVoiceStatus("Search cleared.");
-            return;
-        }
-
-        if (normalized.startsWith("search for ")) {
-            const nextQuery = cleaned.slice("search for ".length).trim();
-            onChange(nextQuery);
-            onSubmit(nextQuery);
-            setVoiceStatus(`Searching for: ${nextQuery}`);
-            return;
-        }
-
-        if (normalized.startsWith("find ")) {
-            const nextQuery = cleaned.slice("find ".length).trim();
-            onChange(nextQuery);
-            onSubmit(nextQuery);
-            setVoiceStatus(`Searching for: ${nextQuery}`);
-            return;
-        }
-
-        if (normalized.startsWith("look for ")) {
-            const nextQuery = cleaned.slice("look for ".length).trim();
-            onChange(nextQuery);
-            onSubmit(nextQuery);
-            setVoiceStatus(`Searching for: ${nextQuery}`);
-            return;
-        }
-
-        if (normalized.includes("open meetings") || normalized.includes("open meeting recorder")) {
-            const nextQuery = "meeting notes and follow-ups";
-            onChange(nextQuery);
-            onSubmit(nextQuery);
-            setVoiceStatus("Searching your meeting memories.");
-            return;
-        }
-
-        if (normalized.includes("open graph") || normalized.includes("open knowledge graph")) {
-            onSetMemoryCardsPanelOpen(true);
-            setVoiceStatus("Opened Memory Vault.");
-            return;
-        }
-
-        if (normalized.includes("open memory vault")) {
-            onSetMemoryCardsPanelOpen(true);
-            setVoiceStatus("Opened Memory Vault.");
-            return;
-        }
-
-        if (normalized.includes("close memory vault")) {
-            onSetMemoryCardsPanelOpen(false);
-            setVoiceStatus("Closed Memory Vault.");
-            return;
-        }
-
-        if (normalized.includes("pause capture") || normalized.includes("pause recording")) {
-            try {
-                await pauseCapture();
-                setVoiceStatus("Capture paused. It will remain paused after relaunch.");
-            } catch {
-                setVoiceStatus("Couldn't pause capture. Use Capture settings to try again.");
-            }
-            return;
-        }
-
-        if (normalized.includes("resume capture") || normalized.includes("start capture")) {
-            try {
-                await resumeCapture();
-                setVoiceStatus("Capture resumed.");
-            } catch {
-                setVoiceStatus("Couldn't resume capture. Use Capture settings to try again.");
-            }
-            return;
-        }
-
-        onChange(cleaned);
-        onSubmit(cleaned);
-        setVoiceStatus(`Searching for: ${cleaned}`);
-        if (statusTimeoutRef.current !== null) {
-            window.clearTimeout(statusTimeoutRef.current);
-        }
-        statusTimeoutRef.current = window.setTimeout(() => {
-            setVoiceStatus(null);
-            statusTimeoutRef.current = null;
-        }, VOICE_RECORDING.statusClearMs);
-    }
-
-    async function handleVoiceToggle() {
-        if (isRecording) {
-            recordVoiceStep("recorder-stop-requested");
-            mediaRecorderRef.current?.stop();
-            return;
-        }
-
-        const requestedAt = Date.now();
-        const nextTrace = beginVoiceActivityTrace("search", requestedAt);
-        if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
-            setVoiceStatus("Microphone isn't available here. Type your search instead.");
-            setVoiceActivityTrace(recordVoiceActivityStep(
-                nextTrace,
-                "microphone-unavailable",
-                Date.now(),
-            ));
-            return;
-        }
-
-        setVoiceActivityTrace(nextTrace);
-        setIsPreparingVoice(true);
-        setVoiceStatus("Waiting for microphone permission…");
-        try {
-            const stream = await navigator.mediaDevices.getUserMedia({
-                audio: {
-                    echoCancellation: true,
-                    noiseSuppression: true,
-                    autoGainControl: true,
-                    channelCount: VOICE_RECORDING.channelCount,
-                    sampleRate: VOICE_RECORDING.sampleRate,
-                },
-            });
-            recordVoiceStep("microphone-connected");
-            const options = chooseRecorderOptions();
-            const recorder = options ? new MediaRecorder(stream, options) : new MediaRecorder(stream);
-
-            mediaStreamRef.current = stream;
-            mediaRecorderRef.current = recorder;
-            audioChunksRef.current = [];
-            mimeTypeRef.current = recorder.mimeType || options?.mimeType || "audio/webm";
-            recordingStartedAtRef.current = Date.now();
-
-            recorder.ondataavailable = (event) => {
-                if (event.data.size > 0) {
-                    audioChunksRef.current.push(event.data);
-                }
-            };
-
-            recorder.onstop = () => {
-                const chunks = [...audioChunksRef.current];
-                audioChunksRef.current = [];
-                const durationMs = Date.now() - recordingStartedAtRef.current;
-                stopMediaStream(mediaStreamRef.current);
-                mediaStreamRef.current = null;
-                mediaRecorderRef.current = null;
-                setIsRecording(false);
-                recordVoiceStep("recording-stopped", Date.now(), durationMs);
-                if (durationMs < VOICE_RECORDING.minDurationMs) {
-                    setVoiceStatus("Hold the mic a bit longer and try again.");
-                    recordVoiceStep("recording-too-short", Date.now(), durationMs);
-                    return;
-                }
-                void transcribeRecordedVoice(chunks, mimeTypeRef.current);
-            };
-
-            recorder.start();
-            setIsRecording(true);
-            setVoiceStatus("Listening... tap again to stop.");
-            recordVoiceStep("recording-started", recordingStartedAtRef.current);
-        } catch (err) {
-            console.error("Voice capture failed:", err);
-            setVoiceStatus(microphoneFailureMessage(err));
-            recordVoiceStep("microphone-failed");
-            stopMediaStream(mediaStreamRef.current);
-            mediaStreamRef.current = null;
-            mediaRecorderRef.current = null;
-            setIsRecording(false);
-        } finally {
-            setIsPreparingVoice(false);
-        }
-    }
-
-    async function transcribeRecordedVoice(chunks: Blob[], mimeType: string) {
-        if (chunks.length === 0) {
-            setVoiceStatus("No voice input captured.");
-            recordVoiceStep("no-audio");
-            return;
-        }
-
-        setIsTranscribing(true);
-        setVoiceStatus("Transcribing with Whisper...");
-        const transcribingAt = Date.now();
-        recordVoiceStep("transcription-requested", transcribingAt);
-
-        try {
-            const blob = new Blob(chunks, { type: mimeType });
-            const audioBytes = Array.from(new Uint8Array(await blob.arrayBuffer()));
-            const result = await transcribeVoiceInput(audioBytes, mimeType);
-            await handleVoiceTranscript(result.text);
-            const completedAt = Date.now();
-            recordVoiceStep(
-                result.text.trim() ? "transcript-ready" : "no-speech",
-                completedAt,
-                completedAt - transcribingAt,
-            );
-        } catch (err) {
-            console.error("Voice transcription failed:", err);
-            setVoiceStatus("Voice transcription failed. Type your search or try again.");
-            const failedAt = Date.now();
-            recordVoiceStep("transcription-failed", failedAt, failedAt - transcribingAt);
-        } finally {
-            setIsTranscribing(false);
-        }
-    }
 
     return (
         <div className="search-panel">
@@ -718,29 +482,15 @@ export function SearchBar({
                         </span>
                     </div>
 
-                    <button
-                        type="button"
-                        className={`fndr-os-chrome-btn voice-btn ${isRecording ? "recording" : ""}`}
-                        onClick={() => void handleVoiceToggle()}
-                        aria-label={
-                            isRecording
-                                ? "Stop voice recording"
-                                : isPreparingVoice
-                                  ? "Waiting for microphone permission"
-                                  : isTranscribing
-                                    ? "Transcribing voice recording"
-                                    : "Start voice recording"
-                        }
-                        title={isRecording ? "Stop voice recording" : "Speak"}
-                        disabled={disabled || isPreparingVoice || isTranscribing}
-                        aria-busy={isPreparingVoice || isTranscribing}
-                    >
-                        <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden>
-                            <rect x="5" y="8" width="2.5" height="10" rx="1.2" />
-                            <rect x="10.75" y="5" width="2.5" height="14" rx="1.2" />
-                            <rect x="16.5" y="9" width="2.5" height="8" rx="1.2" />
-                        </svg>
-                    </button>
+                    <VoiceButton
+                        mode={voice.mode}
+                        state={voice.state}
+                        isActive={voice.isActive}
+                        disabled={disabled}
+                        onStart={voice.start}
+                        onStop={voice.stop}
+                        className="voice-btn"
+                    />
 
                     {value && (
                         <button
@@ -848,23 +598,18 @@ export function SearchBar({
             )}
 
             {hasPendingSubmit && (
-                <div className="voice-status" role={voiceActivityTrace ? undefined : "status"}>
+                <div className="voice-status" role="status">
                     Press Enter to search
                 </div>
             )}
 
-            {voiceStatus && (
-                <div
-                    className={`voice-status ${isRecording ? "recording" : ""}`}
-                    role={voiceActivityTrace ? undefined : "status"}
-                    aria-live={voiceActivityTrace ? undefined : "polite"}
-                >
-                    {voiceStatus}
-                </div>
-            )}
-
-            {voiceActivityTrace && (
-                <ActivityTrace trace={voiceActivityTrace} className="search-voice-trace" />
+            {voice.state.kind !== "idle" && (
+                <VoiceStatus
+                    state={voice.state}
+                    level={voice.level}
+                    onRetry={voice.retry}
+                    onCancel={voice.cancel}
+                />
             )}
 
             {hasQuery && resultCount > 0 && summaryActivityTrace && (
@@ -885,44 +630,4 @@ export function SearchBar({
             )}
         </div>
     );
-}
-
-function microphoneFailureMessage(error: unknown): string {
-    const name = error instanceof DOMException
-        ? error.name
-        : typeof error === "object" && error && "name" in error
-          ? String(error.name)
-          : "";
-
-    if (name === "NotAllowedError" || name === "PermissionDeniedError") {
-        return "Microphone permission wasn't granted. Type your search instead.";
-    }
-    if (name === "NotFoundError" || name === "DevicesNotFoundError") {
-        return "No microphone was found. Type your search instead.";
-    }
-    return "Couldn't start the microphone. Type your search instead.";
-}
-
-function chooseRecorderOptions(): MediaRecorderOptions | undefined {
-    const candidates = [
-        "audio/webm;codecs=opus",
-        "audio/mp4",
-        "audio/ogg;codecs=opus",
-        "audio/webm",
-    ];
-
-    for (const mimeType of candidates) {
-        if (MediaRecorder.isTypeSupported(mimeType)) {
-            return {
-                mimeType,
-                audioBitsPerSecond: VOICE_RECORDING.audioBitsPerSecond,
-            };
-        }
-    }
-
-    return undefined;
-}
-
-function stopMediaStream(stream: MediaStream | null) {
-    stream?.getTracks().forEach((track) => track.stop());
 }

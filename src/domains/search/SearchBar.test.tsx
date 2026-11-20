@@ -1,24 +1,44 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import type { MemoryCard } from "@/shared/ipc/tauri";
 import { SEARCH_SUMMARY } from "@/shared/utils/config";
 import { SearchBar } from "./SearchBar";
 
 const ipcMocks = vi.hoisted(() => ({
-    transcribeVoiceInput: vi.fn(),
-    pauseCapture: vi.fn(),
-    resumeCapture: vi.fn(),
     searchMemoryCards: vi.fn(),
     summarizeSearch: vi.fn(),
 }));
 
+const voiceMocks = vi.hoisted(() => ({
+    start: vi.fn(),
+    stop: vi.fn(),
+    cancel: vi.fn(),
+    onPartial: undefined as ((text: string) => void) | undefined,
+    onFinal: undefined as ((text: string) => void) | undefined,
+}));
+
 vi.mock("@/shared/ipc/tauri", () => ipcMocks);
+vi.mock("@/shared/voice/useVoice", () => ({
+    useVoice: (options: { onPartial?: (text: string) => void; onFinal?: (text: string) => void }) => {
+        voiceMocks.onPartial = options.onPartial;
+        voiceMocks.onFinal = options.onFinal;
+        return {
+            state: { kind: "idle" },
+            level: 0,
+            isActive: false,
+            start: voiceMocks.start,
+            stop: voiceMocks.stop,
+            cancel: voiceMocks.cancel,
+        };
+    },
+}));
 
 afterEach(() => {
     cleanup();
     vi.useRealTimers();
     vi.clearAllMocks();
-    vi.unstubAllGlobals();
+    voiceMocks.onPartial = undefined;
+    voiceMocks.onFinal = undefined;
 });
 
 const defaultProps = {
@@ -53,45 +73,7 @@ function summaryCard(id: string, text: string, coverage = 1): MemoryCard {
     };
 }
 
-class FakeMediaRecorder {
-    static instances: FakeMediaRecorder[] = [];
-    static isTypeSupported() {
-        return true;
-    }
-
-    mimeType = "audio/webm";
-    state: RecordingState = "inactive";
-    startArgs: unknown[] | null = null;
-    ondataavailable: ((event: { data: Blob }) => void) | null = null;
-    onstop: (() => void) | null = null;
-
-    constructor() {
-        FakeMediaRecorder.instances.push(this);
-    }
-
-    start(...args: unknown[]) {
-        this.startArgs = args;
-        this.state = "recording";
-    }
-
-    stop() {
-        this.state = "inactive";
-        this.ondataavailable?.({ data: new Blob(["audio"], { type: this.mimeType }) });
-        this.onstop?.();
-    }
-}
-
-if (typeof Blob.prototype.arrayBuffer !== "function") {
-    Blob.prototype.arrayBuffer = function arrayBuffer(): Promise<ArrayBuffer> {
-        return Promise.resolve(new TextEncoder().encode("audio").buffer);
-    };
-}
-
 describe("SearchBar", () => {
-    afterEach(() => {
-        ipcMocks.transcribeVoiceInput.mockReset();
-    });
-
     it("renders input and forwards changes", () => {
         const onChange = vi.fn();
         render(<SearchBar {...defaultProps} onChange={onChange} />);
@@ -110,67 +92,23 @@ describe("SearchBar", () => {
 
     it("renders the voice button", () => {
         render(<SearchBar {...defaultProps} />);
-        expect(screen.getByRole("button", { name: /voice recording/i })).toBeInTheDocument();
+        expect(screen.getByRole("button", { name: "Start voice input" })).toBeInTheDocument();
     });
 
-    it("keeps typed search available when microphone capture is unavailable", () => {
-        vi.stubGlobal("MediaRecorder", undefined);
-        render(<SearchBar {...defaultProps} />);
+    it("uses the shared voice session and leaves partial and final transcripts as unsubmitted search text", () => {
+        const onChange = vi.fn();
+        const onSubmit = vi.fn();
+        render(<SearchBar {...defaultProps} onChange={onChange} onSubmit={onSubmit} />);
 
-        fireEvent.click(screen.getByRole("button", { name: "Start voice recording" }));
+        fireEvent.click(screen.getByRole("button", { name: "Start voice input" }));
+        expect(voiceMocks.start).toHaveBeenCalledOnce();
 
-        expect(screen.getByText(
-            "Microphone isn't available here. Type your search instead."
-        )).not.toHaveAttribute("role");
-        expect(screen.getByLabelText("Voice input activity")).toContainElement(
-            screen.getByRole("status"),
-        );
-        expect(screen.getByRole("textbox", { name: "Search memories" })).toBeEnabled();
-    });
+        act(() => voiceMocks.onPartial?.("project notes"));
+        act(() => voiceMocks.onFinal?.("project notes from yesterday"));
 
-    it("records one complete clip instead of requesting time-sliced fragments", async () => {
-        FakeMediaRecorder.instances = [];
-        vi.stubGlobal("MediaRecorder", FakeMediaRecorder);
-        vi.stubGlobal("navigator", Object.assign(Object.create(navigator), {
-            mediaDevices: {
-                getUserMedia: vi.fn().mockResolvedValue({ getTracks: () => [] }),
-            },
-        }));
-        render(<SearchBar {...defaultProps} />);
-
-        fireEvent.click(screen.getByRole("button", { name: "Start voice recording" }));
-
-        await waitFor(() => expect(FakeMediaRecorder.instances).toHaveLength(1));
-        expect(FakeMediaRecorder.instances[0].startArgs).toEqual([]);
-    });
-
-    it("shows the real voice workflow without exposing transcript content", async () => {
-        FakeMediaRecorder.instances = [];
-        ipcMocks.transcribeVoiceInput.mockResolvedValue({ text: "private search phrase" });
-        vi.stubGlobal("MediaRecorder", FakeMediaRecorder);
-        vi.stubGlobal("navigator", Object.assign(Object.create(navigator), {
-            mediaDevices: {
-                getUserMedia: vi.fn().mockResolvedValue({ getTracks: () => [] }),
-            },
-        }));
-        render(<SearchBar {...defaultProps} />);
-
-        const startedAt = Date.now();
-        const clock = vi.spyOn(Date, "now").mockReturnValue(startedAt);
-        fireEvent.click(screen.getByRole("button", { name: "Start voice recording" }));
-        await screen.findByText("Recording voice input");
-
-        clock.mockReturnValue(startedAt + 1_500);
-        fireEvent.click(screen.getByRole("button", { name: "Stop voice recording" }));
-
-        await screen.findByText("Transcript ready");
-        expect(screen.getByRole("region", { name: "Voice input activity" })).toBeInTheDocument();
-        fireEvent.click(screen.getByRole("button", { name: "Show Voice input activity details" }));
-        expect(screen.getByText("Requesting microphone access")).toBeInTheDocument();
-        expect(screen.getByText("Recording stopped")).toBeInTheDocument();
-        expect(screen.getByText("Transcribing on this Mac")).toBeInTheDocument();
-        expect(screen.queryByText("private search phrase")).not.toBeInTheDocument();
-        clock.mockRestore();
+        expect(onChange).toHaveBeenNthCalledWith(1, "project notes");
+        expect(onChange).toHaveBeenLastCalledWith("project notes from yesterday");
+        expect(onSubmit).not.toHaveBeenCalled();
     });
 
     it("shows the disabled hint and disables the input", () => {
