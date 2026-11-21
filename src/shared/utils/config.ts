@@ -86,16 +86,3 @@ export const SEARCH_SUMMARY = {
     /** Per-card evidence cap. */
     snippetsPerCard: 2,
 } as const;
-
-/** SearchBar voice-recording tuning (MediaRecorder + microphone input). */
-export const VOICE_RECORDING = {
-    /** Audio sample rate suggested to the user agent. */
-    sampleRate: 48_000,
-    channelCount: 1,
-    /** Reject taps shorter than this — usually accidental presses. */
-    minDurationMs: 350,
-    /** Bitrate for selected MediaRecorder options. */
-    audioBitsPerSecond: 128_000,
-    /** Auto-clear status messages after this many ms. */
-    statusClearMs: 2000,
-} as const;

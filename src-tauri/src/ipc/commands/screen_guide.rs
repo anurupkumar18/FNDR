@@ -14,7 +14,6 @@ use crate::config::{AutofillConfig, ScreenGuideConfig, ScreenGuideModel};
 use crate::ocr::{OcrConfig, OcrEngine, ScreenGuideOcrLine};
 use crate::privacy::safety_gate::{self, SafetyDecision};
 use crate::privacy::Blocklist;
-use crate::speech;
 use crate::AppState;
 use once_cell::sync::Lazy;
 use parking_lot::Mutex;
@@ -2185,65 +2184,6 @@ pub async fn submit_screen_guide_text(app: AppHandle, text: String) -> Result<()
 pub async fn cancel_screen_guide_turn(app: AppHandle, generation: u64) -> Result<(), String> {
     cancel_screen_guide_request_and_notify(&app, generation);
     Ok(())
-}
-
-#[tauri::command]
-pub async fn transcribe_screen_guide_voice_input(
-    app: AppHandle,
-    state: State<'_, Arc<AppState>>,
-    audio_bytes: Vec<u8>,
-    mime_type: Option<String>,
-    request_id: u64,
-) -> Result<super::stats::VoiceTranscriptionResult, String> {
-    let transcribe_started = Instant::now();
-    tracing::info!(
-        request_id,
-        audio_bytes = audio_bytes.len(),
-        "screen_guide:transcribe_started"
-    );
-    if state.inner().is_incognito.load(Ordering::SeqCst) {
-        return Err(private_mode_message());
-    }
-    let cancel = screen_guide_turn_cancel(request_id)?;
-    schedule_screen_guide_hidden_lease(&app, request_id);
-    let app_data_dir =
-        crate::config::fndr_app_data_dir(app.path()).map_err(|err| err.to_string())?;
-    let transcription =
-        speech::transcribe_audio_bytes(&app_data_dir, &audio_bytes, mime_type.as_deref());
-    tokio::pin!(transcription);
-    let cancellation = wait_for_screen_guide_turn_cancellation(Arc::clone(&cancel));
-    tokio::pin!(cancellation);
-
-    let text = tokio::select! {
-        result = &mut transcription => match result {
-            Ok(text) => text,
-            Err(err) => {
-                tracing::warn!(
-                    elapsed_ms = transcribe_started.elapsed().as_millis() as u64,
-                    error = %err,
-                    "screen_guide:transcribe_failed"
-                );
-                return Err(err);
-            }
-        },
-        () = &mut cancellation => {
-            tracing::info!(
-                elapsed_ms = transcribe_started.elapsed().as_millis() as u64,
-                "screen_guide:transcribe_cancelled"
-            );
-            return Err(screen_guide_cancelled_message());
-        }
-    };
-    ensure_screen_guide_request_current(state.inner(), request_id)?;
-    tracing::info!(
-        elapsed_ms = transcribe_started.elapsed().as_millis() as u64,
-        "screen_guide:transcribe_finished"
-    );
-
-    Ok(super::stats::VoiceTranscriptionResult {
-        text,
-        backend: "whisper-small-ggml (enhanced mic mode)".to_string(),
-    })
 }
 
 /// Called by the hidden overlay after its event listeners are mounted. Events

@@ -895,7 +895,6 @@ fn main() {
             ipc::commands::export_weekly_wrapped_pdf,
             ipc::commands::open_exported_pdf,
             // Voice / Speech
-            ipc::commands::transcribe_voice_input,
             fndr_lib::voice::voice_start,
             fndr_lib::voice::voice_stop,
             fndr_lib::voice::voice_cancel,
@@ -1119,7 +1118,6 @@ fn main() {
             ipc::commands::screen_guide_release,
             ipc::commands::submit_screen_guide_text,
             ipc::commands::cancel_screen_guide_turn,
-            ipc::commands::transcribe_screen_guide_voice_input,
             ipc::commands::report_screen_guide_state,
             ipc::commands::set_screen_guide_overlay_ready,
             ipc::commands::screen_guide_microphone_started,

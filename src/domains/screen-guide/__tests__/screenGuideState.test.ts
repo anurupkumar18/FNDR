@@ -1,8 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { VOICE_RECORDING } from "@/shared/utils/config";
 import {
     initialScreenGuideState,
-    isLongEnoughVoiceClip,
     recordScreenGuideActivity,
     recordScreenGuideFrontendActivity,
     finishScreenGuideActivity,
@@ -242,10 +240,7 @@ describe("screenGuideState", () => {
         ]);
     });
 
-    it("uses the shared voice threshold and exposes errors without retaining a stale cue", () => {
-        expect(isLongEnoughVoiceClip(100, 100 + VOICE_RECORDING.minDurationMs - 1)).toBe(false);
-        expect(isLongEnoughVoiceClip(100, 100 + VOICE_RECORDING.minDurationMs)).toBe(true);
-
+    it("exposes errors without retaining a stale cue", () => {
         const answered = screenGuideReducer(initialScreenGuideState, {
             type: "answered",
             question: "Where next?",

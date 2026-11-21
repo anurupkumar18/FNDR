@@ -14,16 +14,14 @@ import {
     reportScreenGuideState,
     screenGuideMicrophoneStarted,
     setScreenGuideOverlayReady,
-    transcribeScreenGuideVoiceInput,
 } from "@/shared/ipc/tauri";
-import { VOICE_RECORDING } from "@/shared/utils/config";
+import { useVoice } from "@/shared/voice/useVoice";
 import { ActivityTrace } from "@/shared/components/ActivityTrace";
 import {
     finishScreenGuideActivity,
     recordScreenGuideActivity,
     recordScreenGuideFrontendActivity,
     initialScreenGuideState,
-    isLongEnoughVoiceClip,
     screenGuideReducer,
     screenGuideErrorMessage,
     toScreenGuideHistory,
@@ -38,9 +36,6 @@ const ERROR_VISIBLE_MS = 3_500;
 const MAX_RECORDING_MS = 60_000;
 const VISUAL_FINISH_ATTEMPTS = 3;
 const VISUAL_FINISH_RETRY_MS = 150;
-// Local Whisper on a short clip should finish in a few seconds; this is a
-// generous ceiling for a slow machine, not the expected case.
-const TRANSCRIPTION_TIMEOUT_MS = 20_000;
 // Covers a screenshot plus local VLM and LLM inference, which can genuinely
 // take a while on an 8 GB Mac under memory pressure.
 const ASK_TIMEOUT_MS = 45_000;
@@ -81,40 +76,18 @@ function answerVisibleMs(answer: string): number {
     );
 }
 
-function recorderOptions(): MediaRecorderOptions | undefined {
-    const candidates = [
-        "audio/webm;codecs=opus",
-        "audio/mp4",
-        "audio/ogg;codecs=opus",
-        "audio/webm",
-    ];
-    for (const mimeType of candidates) {
-        if (MediaRecorder.isTypeSupported(mimeType)) {
-            return { mimeType, audioBitsPerSecond: VOICE_RECORDING.audioBitsPerSecond };
-        }
-    }
-    return undefined;
-}
-
 export function ScreenGuideOverlay() {
     const [state, dispatch] = useReducer(screenGuideReducer, initialScreenGuideState);
     const [activityTrace, setActivityTrace] = useState<ActivityTraceSnapshot | null>(null);
     const [cursorOrigin, setCursorOrigin] = useState<ScreenGuideCursorPosition | null>(null);
     const stateRef = useRef(state);
     const settingsRef = useRef<ScreenGuideSettings | null>(null);
-    const recorderRef = useRef<MediaRecorder | null>(null);
-    const streamRef = useRef<MediaStream | null>(null);
-    const pendingMediaAcquisitionRef = useRef<{
-        requestGeneration: number;
-        stopGeneration: number | null;
-    } | null>(null);
-    const chunksRef = useRef<Blob[]>([]);
-    const mimeTypeRef = useRef("audio/webm");
-    const recordingStartedAtRef = useRef(0);
     const pressActiveRef = useRef(false);
     const cursorAtPressRef = useRef<ScreenGuideCursorPosition | null>(null);
     const dismissTimerRef = useRef<number | null>(null);
     const recordingTimerRef = useRef<number | null>(null);
+    const voiceGenerationRef = useRef<number | null>(null);
+    const voiceStartGenerationRef = useRef<number | null>(null);
     const requestIdRef = useRef(0);
     const interactionEpochRef = useRef(0);
     const mountedRef = useRef(true);
@@ -134,36 +107,7 @@ export function ScreenGuideOverlay() {
         }
     }, []);
 
-    const stopActiveStream = useCallback(() => {
-        const stream = streamRef.current;
-        if (!stream) return;
-        streamRef.current = null;
-        for (const track of stream.getTracks()) track.stop();
-    }, []);
-
-    const stopRecordingWithoutTranscription = useCallback(() => {
-        pressActiveRef.current = false;
-        chunksRef.current = [];
-        clearRecordingTimer();
-        const recorder = recorderRef.current;
-        recorderRef.current = null;
-        if (recorder) {
-            recorder.ondataavailable = null;
-            recorder.onstop = null;
-            if (recorder.state !== "inactive") recorder.stop();
-        }
-        stopActiveStream();
-    }, [clearRecordingTimer, stopActiveStream]);
-
-    const acknowledgeStoppedOrDefer = useCallback((generation: number) => {
-        const pendingAcquisition = pendingMediaAcquisitionRef.current;
-        if (
-            pendingAcquisition &&
-            pendingAcquisition.requestGeneration <= generation
-        ) {
-            pendingAcquisition.stopGeneration = generation;
-            return;
-        }
+    const acknowledgeStopped = useCallback((generation: number) => {
         void acknowledgeScreenGuideMicrophoneStopped(generation).catch(() => undefined);
     }, []);
 
@@ -279,81 +223,51 @@ export function ScreenGuideOverlay() {
         }
     }, [clearDismissTimer, fail, hideAfter, refreshSettings]);
 
-    const transcribeRecording = useCallback(async (
-        chunks: Blob[],
-        mimeType: string,
-        preferredCursor: ScreenGuideCursorPosition | null,
-        requestId: number,
-        interactionEpoch: number,
-    ) => {
-        if (
-            requestId !== requestIdRef.current ||
-            interactionEpoch !== interactionEpochRef.current
-        ) return;
-        if (chunks.length === 0) {
-            fail("No voice input was captured.");
-            return;
-        }
-        try {
-            const blob = new Blob(chunks, { type: mimeType });
-            const bytes = Array.from(new Uint8Array(await blob.arrayBuffer()));
-            const result = await withScreenGuideTimeout(
-                transcribeScreenGuideVoiceInput(bytes, mimeType, requestId),
-                TRANSCRIPTION_TIMEOUT_MS,
-                requestId,
-                "Transcription took too long and was cancelled. Try again.",
-            );
-            if (
-                requestId !== requestIdRef.current ||
-                interactionEpoch !== interactionEpochRef.current
-            ) return;
-            setActivityTrace((current) => recordScreenGuideFrontendActivity(current, {
-                stage: "voice_transcription",
-                generation: requestId,
-                status: "completed",
-                atMs: Date.now(),
-            }));
-            await askQuestion(result.text, requestId, preferredCursor, interactionEpoch);
-        } catch (reason) {
-            if (
-                requestId === requestIdRef.current &&
-                interactionEpoch === interactionEpochRef.current
-            ) {
-                fail(screenGuideErrorMessage(reason, "Voice transcription failed."));
-            }
-        }
-    }, [askQuestion, fail]);
+    const onVoiceFinal = useCallback((text: string) => {
+        const requestId = voiceGenerationRef.current;
+        if (requestId === null || requestId !== requestIdRef.current) return;
+        const interactionEpoch = interactionEpochRef.current;
+        voiceGenerationRef.current = null;
+        pressActiveRef.current = false;
+        clearRecordingTimer();
+        acknowledgeStopped(requestId);
+        setActivityTrace((current) => recordScreenGuideFrontendActivity(current, {
+            stage: "voice_recording",
+            generation: requestId,
+            status: "completed",
+            atMs: Date.now(),
+        }));
+        setActivityTrace((current) => recordScreenGuideFrontendActivity(current, {
+            stage: "voice_transcription",
+            generation: requestId,
+            status: "completed",
+            atMs: Date.now(),
+        }));
+        void askQuestion(text, requestId, cursorAtPressRef.current, interactionEpoch);
+    }, [acknowledgeStopped, askQuestion, clearRecordingTimer]);
+
+    const {
+        start: startVoice,
+        stop: stopVoice,
+        cancel: cancelVoice,
+        state: voiceState,
+    } = useVoice({
+        surface: "screen_guide",
+        mode: "push_to_talk",
+        onFinal: onVoiceFinal,
+    });
 
     const beginRecording = useCallback(async (requestId: number, interactionEpoch: number) => {
-        if (recorderRef.current || pressActiveRef.current) return;
-        if (pendingMediaAcquisitionRef.current) {
-            acknowledgeStoppedOrDefer(requestId);
-            fail("The microphone is still stopping. Try the shortcut again.");
-            return;
-        }
+        if (pressActiveRef.current || voiceStartGenerationRef.current !== null) return;
         pressActiveRef.current = true;
         clearDismissTimer();
         dispatch({ type: "listening" });
 
-        if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
-            pressActiveRef.current = false;
-            acknowledgeStoppedOrDefer(requestId);
-            fail("Microphone recording is not available in this build.");
-            return;
-        }
-
         const settings = await refreshSettings();
-        if (
-            requestId !== requestIdRef.current ||
-            interactionEpoch !== interactionEpochRef.current
-        ) return;
-        if (!pressActiveRef.current) {
-            fail("Hold the shortcut a little longer, then try again.");
-            return;
-        }
+        if (requestId !== requestIdRef.current || interactionEpoch !== interactionEpochRef.current) return;
         if (settings && !settings.enabled) {
             pressActiveRef.current = false;
-            acknowledgeStoppedOrDefer(requestId);
+            acknowledgeStopped(requestId);
             fail("Screen Guide is turned off.");
             return;
         }
@@ -362,212 +276,103 @@ export function ScreenGuideOverlay() {
         if (settings?.show_cursor) {
             void getScreenGuideCursorPosition()
                 .then((position) => {
-                    if (requestId === requestIdRef.current) {
-                        if (interactionEpoch === interactionEpochRef.current) {
-                            cursorAtPressRef.current = position;
-                        }
-                    }
+                    if (
+                        requestId === requestIdRef.current &&
+                        interactionEpoch === interactionEpochRef.current
+                    ) cursorAtPressRef.current = position;
                 })
                 .catch(() => undefined);
         }
 
-        const acquisition = {
-            requestGeneration: requestId,
-            stopGeneration: null as number | null,
-        };
-        pendingMediaAcquisitionRef.current = acquisition;
         setActivityTrace((current) => recordScreenGuideFrontendActivity(current, {
             stage: "microphone_access",
             generation: requestId,
             status: "running",
             atMs: Date.now(),
         }));
-        try {
-            // Microphone access is deliberately requested only after the press event.
-            const stream = await navigator.mediaDevices.getUserMedia({
-                audio: {
-                    echoCancellation: true,
-                    noiseSuppression: true,
-                    autoGainControl: true,
-                    channelCount: VOICE_RECORDING.channelCount,
-                    sampleRate: VOICE_RECORDING.sampleRate,
-                },
-            });
-            if (pendingMediaAcquisitionRef.current === acquisition) {
-                pendingMediaAcquisitionRef.current = null;
-            }
-            if (
-                acquisition.stopGeneration !== null ||
-                !mountedRef.current ||
-                !pressActiveRef.current ||
-                requestId !== requestIdRef.current ||
-                interactionEpoch !== interactionEpochRef.current
-            ) {
-                for (const track of stream.getTracks()) track.stop();
-                if (acquisition.stopGeneration !== null) {
-                    void acknowledgeScreenGuideMicrophoneStopped(
-                        acquisition.stopGeneration,
-                    ).catch(() => undefined);
-                }
-                if (
-                    mountedRef.current &&
-                    requestId === requestIdRef.current &&
-                    interactionEpoch === interactionEpochRef.current
-                ) {
-                    fail("Hold the shortcut a little longer, then try again.");
-                }
-                return;
-            }
-
-            setActivityTrace((current) => recordScreenGuideFrontendActivity(current, {
-                stage: "microphone_access",
-                generation: requestId,
-                status: "completed",
-                atMs: Date.now(),
-            }));
-
-            streamRef.current = stream;
-            const options = recorderOptions();
-            const recorder = options
-                ? new MediaRecorder(stream, options)
-                : new MediaRecorder(stream);
-            recorderRef.current = recorder;
-            chunksRef.current = [];
-            mimeTypeRef.current = recorder.mimeType || options?.mimeType || "audio/webm";
-            recordingStartedAtRef.current = Date.now();
-
-            recorder.ondataavailable = (event) => {
-                if (event.data.size > 0) chunksRef.current.push(event.data);
-            };
-            recorder.onstop = () => {
-                clearRecordingTimer();
-                const chunks = [...chunksRef.current];
-                chunksRef.current = [];
-                const stoppedAt = Date.now();
-                if (
-                    requestId === requestIdRef.current &&
-                    interactionEpoch === interactionEpochRef.current
-                ) pressActiveRef.current = false;
-                recorderRef.current = null;
-                stopActiveStream();
-                void acknowledgeScreenGuideMicrophoneStopped(requestId).catch(() => undefined);
-                if (!mountedRef.current) return;
-                if (
-                    requestId !== requestIdRef.current ||
-                    interactionEpoch !== interactionEpochRef.current
-                ) return;
-                if (!isLongEnoughVoiceClip(recordingStartedAtRef.current, stoppedAt)) {
-                    fail("Hold the shortcut a little longer, then try again.");
-                    return;
-                }
-                setActivityTrace((current) => recordScreenGuideFrontendActivity(current, {
-                    stage: "voice_recording",
-                    generation: requestId,
-                    status: "completed",
-                    atMs: stoppedAt,
-                }));
-                dispatch({ type: "transcribing" });
-                setActivityTrace((current) => recordScreenGuideFrontendActivity(current, {
-                    stage: "voice_transcription",
-                    generation: requestId,
-                    status: "running",
-                    atMs: Date.now(),
-                }));
-                void transcribeRecording(
-                    chunks,
-                    mimeTypeRef.current,
-                    cursorAtPressRef.current,
-                    requestId,
-                    interactionEpoch,
-                );
-            };
-
-            recorder.start();
-            setActivityTrace((current) => recordScreenGuideFrontendActivity(current, {
-                stage: "voice_recording",
-                generation: requestId,
-                status: "running",
-                atMs: recordingStartedAtRef.current,
-            }));
-            try {
-                await screenGuideMicrophoneStarted(requestId);
-            } catch {
-                if (
-                    recorderRef.current === recorder &&
-                    pressActiveRef.current &&
-                    requestId === requestIdRef.current &&
-                    interactionEpoch === interactionEpochRef.current
-                ) {
-                    stopRecordingWithoutTranscription();
-                    acknowledgeStoppedOrDefer(requestId);
-                    fail("Microphone recording was cancelled for safety.");
-                }
-                return;
-            }
-            if (
-                recorderRef.current !== recorder ||
-                !pressActiveRef.current ||
-                requestId !== requestIdRef.current ||
-                interactionEpoch !== interactionEpochRef.current
-            ) return;
-            recordingTimerRef.current = window.setTimeout(() => {
-                recordingTimerRef.current = null;
-                pressActiveRef.current = false;
-                if (recorder.state !== "inactive") recorder.stop();
-            }, MAX_RECORDING_MS);
-            dispatch({ type: "listening" });
-        } catch (reason) {
-            if (pendingMediaAcquisitionRef.current === acquisition) {
-                pendingMediaAcquisitionRef.current = null;
-            }
-            if (acquisition.stopGeneration !== null) {
-                void acknowledgeScreenGuideMicrophoneStopped(
-                    acquisition.stopGeneration,
-                ).catch(() => undefined);
-                return;
-            }
-            if (
-                requestId !== requestIdRef.current ||
-                interactionEpoch !== interactionEpochRef.current
-            ) return;
-            pressActiveRef.current = false;
-            recorderRef.current = null;
-            stopActiveStream();
-            acknowledgeStoppedOrDefer(requestId);
-            fail(screenGuideErrorMessage(reason, "Microphone access failed."));
+        voiceStartGenerationRef.current = requestId;
+        await startVoice();
+        if (voiceStartGenerationRef.current === requestId) voiceStartGenerationRef.current = null;
+        if (
+            !mountedRef.current ||
+            requestId !== requestIdRef.current ||
+            interactionEpoch !== interactionEpochRef.current
+        ) {
+            void cancelVoice();
+            return;
         }
-    }, [acknowledgeStoppedOrDefer, clearDismissTimer, clearRecordingTimer, fail, refreshSettings, stopActiveStream, stopRecordingWithoutTranscription, transcribeRecording]);
+        voiceGenerationRef.current = requestId;
+        if (!pressActiveRef.current) {
+            void stopVoice();
+            acknowledgeStopped(requestId);
+            return;
+        }
+        setActivityTrace((current) => recordScreenGuideFrontendActivity(current, {
+            stage: "microphone_access",
+            generation: requestId,
+            status: "completed",
+            atMs: Date.now(),
+        }));
+        setActivityTrace((current) => recordScreenGuideFrontendActivity(current, {
+            stage: "voice_recording",
+            generation: requestId,
+            status: "running",
+            atMs: Date.now(),
+        }));
+        try {
+            await screenGuideMicrophoneStarted(requestId);
+        } catch {
+            voiceGenerationRef.current = null;
+            pressActiveRef.current = false;
+            void cancelVoice();
+            acknowledgeStopped(requestId);
+            fail("Microphone recording was cancelled for safety.");
+            return;
+        }
+        if (!pressActiveRef.current || requestId !== requestIdRef.current) return;
+        recordingTimerRef.current = window.setTimeout(() => {
+            recordingTimerRef.current = null;
+            pressActiveRef.current = false;
+            void stopVoice();
+            acknowledgeStopped(requestId);
+        }, MAX_RECORDING_MS);
+    }, [acknowledgeStopped, cancelVoice, clearDismissTimer, fail, refreshSettings, startVoice, stopVoice]);
 
     const endRecording = useCallback((generation: number) => {
         pressActiveRef.current = false;
         clearRecordingTimer();
-        const recorder = recorderRef.current;
-        if (recorder && recorder.state !== "inactive") {
-            recorder.stop();
-            return;
+        if (voiceGenerationRef.current === generation) {
+            dispatch({ type: "transcribing" });
+            setActivityTrace((current) => recordScreenGuideFrontendActivity(current, {
+                stage: "voice_transcription",
+                generation,
+                status: "running",
+                atMs: Date.now(),
+            }));
+            void stopVoice();
+            acknowledgeStopped(generation);
         }
-        stopActiveStream();
-        acknowledgeStoppedOrDefer(generation);
-    }, [acknowledgeStoppedOrDefer, clearRecordingTimer, stopActiveStream]);
+    }, [acknowledgeStopped, clearRecordingTimer, stopVoice]);
 
-    const cancelInteraction = useCallback((
+    const cancelInteraction = useCallback(async (
         nextRequestId: number | null = null,
         stoppedGeneration: number | null = null,
     ) => {
         interactionEpochRef.current += 1;
         requestIdRef.current = nextRequestId ?? -1;
         cursorAtPressRef.current = null;
+        pressActiveRef.current = false;
+        voiceGenerationRef.current = null;
         clearDismissTimer();
-        stopRecordingWithoutTranscription();
-        if (stoppedGeneration !== null) {
-            acknowledgeStoppedOrDefer(stoppedGeneration);
-        }
+        clearRecordingTimer();
+        await cancelVoice();
+        if (stoppedGeneration !== null) acknowledgeStopped(stoppedGeneration);
         if (mountedRef.current) {
             dispatch({ type: "idle" });
             setActivityTrace(null);
             setCursorOrigin(null);
         }
-    }, [acknowledgeStoppedOrDefer, clearDismissTimer, stopRecordingWithoutTranscription]);
+    }, [acknowledgeStopped, cancelVoice, clearDismissTimer, clearRecordingTimer]);
 
     useEffect(() => {
         mountedRef.current = true;
@@ -576,6 +381,18 @@ export function ScreenGuideOverlay() {
             mountedRef.current = false;
         };
     }, [refreshSettings]);
+
+    useEffect(() => {
+        if (voiceState.kind !== "error" && voiceState.kind !== "unavailable") return;
+        const requestId = voiceGenerationRef.current ?? voiceStartGenerationRef.current;
+        if (requestId === null || requestId !== requestIdRef.current) return;
+        voiceGenerationRef.current = null;
+        voiceStartGenerationRef.current = null;
+        pressActiveRef.current = false;
+        clearRecordingTimer();
+        acknowledgeStopped(requestId);
+        fail(voiceState.message);
+    }, [acknowledgeStopped, clearRecordingTimer, fail, voiceState]);
 
     useEffect(() => {
         let active = true;
@@ -589,8 +406,10 @@ export function ScreenGuideOverlay() {
                     switch (action) {
                         case "press":
                             if (generation <= requestIdRef.current) return;
-                            cancelInteraction(generation);
-                            void beginRecording(generation, interactionEpochRef.current);
+                            void cancelInteraction(
+                                generation,
+                                requestIdRef.current > 0 ? requestIdRef.current : null,
+                            ).then(() => beginRecording(generation, interactionEpochRef.current));
                             break;
                         case "release":
                             if (generation === requestIdRef.current) endRecording(generation);

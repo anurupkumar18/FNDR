@@ -11,7 +11,6 @@ import {
     type ActivityTraceSnapshot,
     type ActivityTraceStatus,
 } from "@/shared/activity/activityTrace";
-import { VOICE_RECORDING } from "@/shared/utils/config";
 
 export interface ScreenGuideExchange {
     question: string;
@@ -77,12 +76,12 @@ const FRONTEND_ACTIVITY_COPY: Record<ScreenGuideFrontendActivityStage, {
     voice_recording: {
         active: "Recording voice input",
         completed: "Recording stopped",
-        actor: "Screen Guide recorder",
+        actor: "FNDR voice pipeline",
     },
     voice_transcription: {
         active: "Transcribing voice input",
         completed: "Transcription ready",
-        actor: "Local speech model",
+        actor: "FNDR voice pipeline",
     },
 };
 
@@ -345,10 +344,6 @@ export function toScreenGuideHistory(
         { role: "user" as const, content: question },
         { role: "assistant" as const, content: answer },
     ]);
-}
-
-export function isLongEnoughVoiceClip(startedAtMs: number, endedAtMs: number): boolean {
-    return endedAtMs - startedAtMs >= VOICE_RECORDING.minDurationMs;
 }
 
 export function screenGuideErrorMessage(reason: unknown, fallback: string): string {
