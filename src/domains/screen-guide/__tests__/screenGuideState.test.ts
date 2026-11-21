@@ -31,13 +31,9 @@ describe("screenGuideState", () => {
             stage: "using_grounded_fallback",
             targetApp: null,
         })).toBe("Using OCR-grounded fallback");
-        expect(screenGuideActivityCopy({
-            stage: "speech_started",
-            targetApp: null,
-        })).toBe("Started macOS speech");
     });
 
-    it("keeps model availability, fallback, and speech launch as distinct observed stages", () => {
+    it("keeps model availability and fallback as distinct observed stages", () => {
         let trace = recordScreenGuideActivity(null, {
             stage: "checking_on_device_model",
             targetApp: null,
@@ -50,13 +46,6 @@ describe("screenGuideState", () => {
             generation: 12,
             atMs: 1_050,
         });
-        trace = recordScreenGuideActivity(trace, {
-            stage: "speech_started",
-            targetApp: null,
-            generation: 12,
-            atMs: 1_100,
-        });
-
         expect(trace.steps).toMatchObject([
             {
                 id: "checking_on_device_model",
@@ -68,13 +57,7 @@ describe("screenGuideState", () => {
                 id: "using_grounded_fallback",
                 label: "Using OCR-grounded fallback",
                 actor: "FNDR grounding",
-                status: "completed",
-            },
-            {
-                id: "speech_started",
-                label: "Started macOS speech",
-                actor: "macOS speech",
-                status: "completed",
+                status: "running",
             },
         ]);
     });

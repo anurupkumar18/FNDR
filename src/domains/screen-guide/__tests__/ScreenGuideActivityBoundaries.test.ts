@@ -18,7 +18,6 @@ const ALL_STAGES: ScreenGuideActivityStage[] = [
     "answering_on_device",
     "using_grounded_fallback",
     "answering_chat_gpt",
-    "speech_started",
 ];
 
 const SENSITIVE_APP = "Quarterly-Board-Deck.key - /Users/alex/secret https://internal.example";

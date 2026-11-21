@@ -2645,8 +2645,7 @@ export type ScreenGuideActivityStage =
     | "checking_on_device_model"
     | "answering_on_device"
     | "using_grounded_fallback"
-    | "answering_chat_gpt"
-    | "speech_started";
+    | "answering_chat_gpt";
 
 export interface ScreenGuideStateEvent {
     phase: ScreenGuidePhase;

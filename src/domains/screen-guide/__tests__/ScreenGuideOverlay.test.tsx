@@ -9,6 +9,7 @@ const mocks = vi.hoisted(() => ({
     finishScreenGuideVisual: vi.fn(),
     getScreenGuideCursorPosition: vi.fn(),
     getScreenGuideSettings: vi.fn(),
+    getVoiceOutputSettings: vi.fn(),
     onScreenGuideState: vi.fn(),
     onScreenGuideShortcut: vi.fn(),
     onScreenGuideSubmit: vi.fn(),
@@ -23,6 +24,12 @@ const voice = vi.hoisted(() => ({
     callbacks: null as { onFinal?: (text: string) => void } | null,
 }));
 
+const speech = vi.hoisted(() => ({
+    cancel: vi.fn(),
+    configure: vi.fn(),
+    speak: vi.fn(),
+}));
+
 vi.mock("@/shared/ipc/tauri", () => mocks);
 vi.mock("@/shared/voice/useVoice", () => ({
     useVoice: vi.fn((options) => {
@@ -33,6 +40,10 @@ vi.mock("@/shared/voice/useVoice", () => ({
             start: voice.start, stop: voice.stop, cancel: voice.cancel, retry: voice.start,
         };
     }),
+}));
+vi.mock("@/shared/voice/speechRegistry", () => ({
+    installOfflineVoices: vi.fn(),
+    speechRegistry: speech,
 }));
 
 import { ScreenGuideOverlay } from "../ScreenGuideOverlay";
@@ -55,8 +66,17 @@ describe("ScreenGuideOverlay", () => {
         voice.stop.mockReset().mockResolvedValue(undefined);
         voice.cancel.mockReset().mockResolvedValue(undefined);
         voice.callbacks = null;
+        speech.cancel.mockReset();
+        speech.configure.mockReset();
+        speech.speak.mockReset().mockResolvedValue({ spoken: true, provider: "local_neural" });
         mocks.getScreenGuideSettings.mockResolvedValue({ enabled: true, shortcut: "Control+Alt+Space", speak_responses: true, show_cursor: true });
         mocks.getScreenGuideCursorPosition.mockResolvedValue({ x: 40, y: 50 });
+        mocks.getVoiceOutputSettings.mockResolvedValue({
+            provider: "local_neural",
+            system_voice: "",
+            neural_voice: "af_bella",
+            rate: 1,
+        });
         mocks.onScreenGuideShortcut.mockImplementation(async (handler) => { shortcutHandler = handler; return vi.fn(); });
         mocks.onScreenGuideSubmit.mockImplementation(async (handler) => { submitHandler = handler; return vi.fn(); });
         mocks.onScreenGuideState.mockImplementation(async (handler) => { stateHandler = handler; return vi.fn(); });
@@ -115,6 +135,30 @@ describe("ScreenGuideOverlay", () => {
         await waitFor(() => expect(mocks.askScreenGuide).toHaveBeenCalledWith("Where is Save?", 7, []));
         expect(await screen.findByText("Use Save.")).toBeInTheDocument();
         expect(mocks.acknowledgeScreenGuideMicrophoneStopped).toHaveBeenCalledWith(7);
+    });
+
+    it("speaks a completed answer through the selected shared voice provider", async () => {
+        await mount();
+        await waitFor(() => expect(speech.configure).toHaveBeenCalledWith({
+            preferred: "local_neural",
+            voice: undefined,
+            rate: 1,
+        }));
+
+        act(() => submitHandler?.({ text: "Where is Save?", generation: 12 }));
+
+        await waitFor(() => expect(speech.speak).toHaveBeenCalledWith("Use Save."));
+    });
+
+    it("interrupts a spoken answer when a newer Screen Guide request begins", async () => {
+        await mount();
+        act(() => submitHandler?.({ text: "Where is Save?", generation: 12 }));
+        await waitFor(() => expect(speech.speak).toHaveBeenCalledWith("Use Save."));
+        speech.cancel.mockClear();
+
+        act(() => shortcutHandler?.({ action: "press", generation: 13 }));
+
+        await waitFor(() => expect(speech.cancel).toHaveBeenCalledTimes(1));
     });
 
     it("cancels a shared session without allowing a late transcript to ask a question", async () => {

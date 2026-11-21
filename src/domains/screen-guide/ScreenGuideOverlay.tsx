@@ -8,6 +8,7 @@ import {
     finishScreenGuideVisual,
     getScreenGuideCursorPosition,
     getScreenGuideSettings,
+    getVoiceOutputSettings,
     onScreenGuideState,
     onScreenGuideShortcut,
     onScreenGuideSubmit,
@@ -16,6 +17,8 @@ import {
     setScreenGuideOverlayReady,
 } from "@/shared/ipc/tauri";
 import { useVoice } from "@/shared/voice/useVoice";
+import type { SpeechProviderId } from "@/shared/voice/speechProvider";
+import { installOfflineVoices, speechRegistry } from "@/shared/voice/speechRegistry";
 import { ActivityTrace } from "@/shared/components/ActivityTrace";
 import {
     finishScreenGuideActivity,
@@ -97,6 +100,22 @@ export function ScreenGuideOverlay() {
         if (dismissTimerRef.current !== null) {
             window.clearTimeout(dismissTimerRef.current);
             dismissTimerRef.current = null;
+        }
+    }, []);
+
+    const prepareVoiceOutput = useCallback(async () => {
+        installOfflineVoices(speechRegistry);
+        try {
+            const settings = await getVoiceOutputSettings();
+            speechRegistry.configure({
+                preferred: settings.provider === "auto"
+                    ? "auto"
+                    : settings.provider as SpeechProviderId,
+                voice: settings.system_voice || undefined,
+                rate: settings.rate,
+            });
+        } catch {
+            // The registry still has its saved/default voice as a safe fallback.
         }
     }, []);
 
@@ -212,6 +231,16 @@ export function ScreenGuideOverlay() {
             ) return;
             setCursorOrigin(origin);
             dispatch({ type: "answered", question, response });
+            if (settings?.speak_responses) {
+                void prepareVoiceOutput().then(() => {
+                    if (
+                        !mountedRef.current ||
+                        requestId !== requestIdRef.current ||
+                        interactionEpoch !== interactionEpochRef.current
+                    ) return;
+                    void speechRegistry.speak(response.answer);
+                });
+            }
             hideAfter(answerVisibleMs(response.answer), requestId);
         } catch (reason) {
             if (
@@ -221,7 +250,7 @@ export function ScreenGuideOverlay() {
                 fail(screenGuideErrorMessage(reason, "Screen Guide could not answer that."));
             }
         }
-    }, [clearDismissTimer, fail, hideAfter, refreshSettings]);
+    }, [clearDismissTimer, fail, hideAfter, prepareVoiceOutput, refreshSettings]);
 
     const onVoiceFinal = useCallback((text: string) => {
         const requestId = voiceGenerationRef.current;
@@ -365,6 +394,7 @@ export function ScreenGuideOverlay() {
         voiceGenerationRef.current = null;
         clearDismissTimer();
         clearRecordingTimer();
+        speechRegistry.cancel();
         await cancelVoice();
         if (stoppedGeneration !== null) acknowledgeStopped(stoppedGeneration);
         if (mountedRef.current) {
@@ -377,10 +407,12 @@ export function ScreenGuideOverlay() {
     useEffect(() => {
         mountedRef.current = true;
         void refreshSettings();
+        void prepareVoiceOutput();
         return () => {
             mountedRef.current = false;
+            speechRegistry.cancel();
         };
-    }, [refreshSettings]);
+    }, [prepareVoiceOutput, refreshSettings]);
 
     useEffect(() => {
         if (voiceState.kind !== "error" && voiceState.kind !== "unavailable") return;
