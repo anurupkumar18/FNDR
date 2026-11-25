@@ -993,11 +993,6 @@ export interface Task {
     linked_memory_ids: string[];
 }
 
-export interface VoiceTranscriptionResult {
-    text: string;
-    backend: string;
-}
-
 // Search functions
 export async function search(
     query: string,
@@ -1535,13 +1530,6 @@ export async function getMeetingTranscript(meetingId: string): Promise<MeetingTr
 
 export async function retranscribeMeeting(meetingId: string): Promise<void> {
     return invoke<void>("retranscribe_meeting", { meetingId });
-}
-
-export async function transcribeVoiceInput(
-    audioBytes: number[],
-    mimeType?: string
-): Promise<VoiceTranscriptionResult> {
-    return invoke<VoiceTranscriptionResult>("transcribe_voice_input", { audioBytes, mimeType });
 }
 
 export async function pauseCapture(): Promise<void> {
@@ -2657,8 +2645,7 @@ export type ScreenGuideActivityStage =
     | "checking_on_device_model"
     | "answering_on_device"
     | "using_grounded_fallback"
-    | "answering_chat_gpt"
-    | "speech_started";
+    | "answering_chat_gpt";
 
 export interface ScreenGuideStateEvent {
     phase: ScreenGuidePhase;
@@ -2727,18 +2714,6 @@ export async function cancelScreenGuideTurn(generation: number): Promise<void> {
 
 export async function submitScreenGuideText(text: string): Promise<void> {
     return invoke<void>("submit_screen_guide_text", { text });
-}
-
-export async function transcribeScreenGuideVoiceInput(
-    audioBytes: number[],
-    mimeType: string,
-    requestId: number,
-): Promise<VoiceTranscriptionResult> {
-    return invoke<VoiceTranscriptionResult>("transcribe_screen_guide_voice_input", {
-        audioBytes,
-        mimeType,
-        requestId,
-    });
 }
 
 export async function setScreenGuideOverlayReady(ready: boolean): Promise<void> {

@@ -1482,16 +1482,6 @@ export function createPreviewIpcHandler(): PreviewIpcHandler {
                 }
                 return `Preview-only summary for “${query}”: ${snippets.slice(0, 2).join(" ")}`;
             }
-            case "transcribe_voice_input": {
-                const audioBytes = payloadRecord(payload)?.audioBytes;
-                if (!Array.isArray(audioBytes) || !audioBytes.every((byte) => typeof byte === "number")) {
-                    throw new Error("Preview transcribe_voice_input requires audioBytes.");
-                }
-                return {
-                    text: "Search for the FNDR browser preview",
-                    backend: "preview-synthetic-audio",
-                };
-            }
             case "fndr_answer": {
                 const query = requiredString(payload, "query", command);
                 const hasPreviewEvidence = /accessibility|browser|contrast|design|fndr|home|keyboard|permission|preview|roadmap|ui|ux/i.test(query);

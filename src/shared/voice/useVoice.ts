@@ -156,6 +156,15 @@ export function useVoice({ surface, mode, onPartial, onFinal, onStopWord, onIgno
         if (!activeSession) return;
         try {
             await invoke("voice_cancel", { sessionId: activeSession });
+            // Cancellation is terminal from the renderer's perspective. Clear
+            // ownership here instead of waiting for the eventual idle event so
+            // a surface can safely begin a replacement session immediately.
+            if (sessionRef.current === activeSession) {
+                sessionRef.current = null;
+                setSessionId(null);
+                setLevel(0);
+                setState(idleState);
+            }
         } catch (error) {
             setState({ kind: "error", code: "recording_failed", message: errorMessage(error) });
         }

@@ -11,7 +11,6 @@ import {
     type ActivityTraceSnapshot,
     type ActivityTraceStatus,
 } from "@/shared/activity/activityTrace";
-import { VOICE_RECORDING } from "@/shared/utils/config";
 
 export interface ScreenGuideExchange {
     question: string;
@@ -77,12 +76,12 @@ const FRONTEND_ACTIVITY_COPY: Record<ScreenGuideFrontendActivityStage, {
     voice_recording: {
         active: "Recording voice input",
         completed: "Recording stopped",
-        actor: "Screen Guide recorder",
+        actor: "FNDR voice pipeline",
     },
     voice_transcription: {
         active: "Transcribing voice input",
         completed: "Transcription ready",
-        actor: "Local speech model",
+        actor: "FNDR voice pipeline",
     },
 };
 
@@ -130,10 +129,6 @@ const ACTIVITY_COPY: Record<ScreenGuideActivityStage, {
         active: "Answering with ChatGPT",
         failed: "answering with ChatGPT",
     },
-    speech_started: {
-        active: "Started macOS speech",
-        failed: "starting macOS speech",
-    },
 };
 
 export function screenGuideActivityCopy(
@@ -156,7 +151,6 @@ const ACTIVITY_ACTOR: Record<ScreenGuideActivityStage, string> = {
     answering_on_device: "FNDR on-device model",
     using_grounded_fallback: "FNDR grounding",
     answering_chat_gpt: "ChatGPT",
-    speech_started: "macOS speech",
 };
 
 export function screenGuideActivityTrace(
@@ -199,9 +193,7 @@ export function recordScreenGuideActivity(
         id: activity.stage,
         label: screenGuideActivityCopy(activity),
         actor: ACTIVITY_ACTOR[activity.stage],
-        // This event is emitted only after `/usr/bin/say` accepts the text.
-        // It records a completed launch boundary, not inferred speech lifetime.
-        status: activity.stage === "speech_started" ? "completed" : "running",
+        status: "running",
         evidence: "backend-event",
         atMs: repeated?.status === "running" ? repeated.atMs : activity.atMs,
     });
@@ -345,10 +337,6 @@ export function toScreenGuideHistory(
         { role: "user" as const, content: question },
         { role: "assistant" as const, content: answer },
     ]);
-}
-
-export function isLongEnoughVoiceClip(startedAtMs: number, endedAtMs: number): boolean {
-    return endedAtMs - startedAtMs >= VOICE_RECORDING.minDurationMs;
 }
 
 export function screenGuideErrorMessage(reason: unknown, fallback: string): string {

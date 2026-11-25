@@ -143,6 +143,26 @@ describe("useVoice", () => {
         });
     });
 
+    it("releases renderer ownership immediately after cancellation", async () => {
+        mocks.invoke
+            .mockResolvedValueOnce({ sessionId: "session-4" })
+            .mockResolvedValueOnce(undefined)
+            .mockResolvedValueOnce({ sessionId: "session-5" });
+        render(<Harness />);
+        fireEvent.click(screen.getByRole("button", { name: "start" }));
+        await waitFor(() => expect(screen.getByTestId("session")).toHaveTextContent("session-4"));
+
+        fireEvent.click(screen.getByRole("button", { name: "cancel" }));
+        await waitFor(() => expect(screen.getByTestId("session")).toHaveTextContent("none"));
+        fireEvent.click(screen.getByRole("button", { name: "start" }));
+
+        await waitFor(() => expect(mocks.invoke).toHaveBeenCalledWith("voice_start", {
+            surface: "home_search",
+            mode: "toggle",
+        }));
+        expect(screen.getByTestId("session")).toHaveTextContent("session-5");
+    });
+
     it("a stop-only session reports the stop word and ignored speech and never any text", async () => {
         const onPartial = vi.fn();
         const onFinal = vi.fn();

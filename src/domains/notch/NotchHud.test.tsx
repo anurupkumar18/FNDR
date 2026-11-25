@@ -25,7 +25,6 @@ const ipcMocks = vi.hoisted(() => ({
     searchMemoryCards: vi.fn(),
     listMemoryCards: vi.fn(),
     fndrAnswer: vi.fn(),
-    transcribeVoiceInput: vi.fn(),
     COMPUTER_USE_EVENT: "computer-use://event",
     computerUseStatus: vi.fn(),
     computerUsePlan: vi.fn(),
@@ -105,40 +104,7 @@ const card = {
     raw_snippets: [],
 } as unknown as MemoryCard;
 
-/**
- * jsdom has neither `MediaRecorder` nor a microphone, so the mic button would
- * never render. This is the smallest recorder that still exercises the real
- * start → stop → bytes path in `notchVoice.ts`.
- */
-// jsdom's Blob has no `arrayBuffer()`; WKWebView's does.
-if (typeof Blob.prototype.arrayBuffer !== "function") {
-    Blob.prototype.arrayBuffer = function arrayBuffer(): Promise<ArrayBuffer> {
-        return Promise.resolve(new Uint8Array([1, 2, 3, 4]).buffer);
-    };
-}
-
-class FakeMediaRecorder {
-    static instances: FakeMediaRecorder[] = [];
-    static isTypeSupported(): boolean {
-        return true;
-    }
-    ondataavailable: ((event: { data: Blob }) => void) | null = null;
-    onstop: (() => void) | null = null;
-    mimeType = "audio/webm";
-    startArgs: unknown[] | null = null;
-    constructor() {
-        FakeMediaRecorder.instances.push(this);
-    }
-    start(...args: unknown[]): void {
-        this.startArgs = args;
-        this.ondataavailable?.({ data: new Blob(["audio"], { type: this.mimeType }) });
-    }
-    stop(): void {
-        this.onstop?.();
-    }
-}
-
-/** Every listener per event: the notch listens to `voice://state` twice (the open mic and the stop-word spotter). */
+/** Every listener per event: the notch listens to each active shared voice session. */
 const handlers = new Map<string, Set<(event: { payload: unknown }) => void>>();
 
 function deferred<T>() {
@@ -169,16 +135,6 @@ describe("NotchHud", () => {
     beforeEach(() => {
         voices.registry = voices.create();
         handlers.clear();
-        FakeMediaRecorder.instances = [];
-        Object.defineProperty(globalThis, "MediaRecorder", {
-            value: FakeMediaRecorder,
-            configurable: true,
-            writable: true,
-        });
-        Object.defineProperty(navigator, "mediaDevices", {
-            value: { getUserMedia: vi.fn().mockResolvedValue({ getTracks: () => [] }) },
-            configurable: true,
-        });
         eventMocks.listen.mockImplementation((event: string, handler: never) => {
             const set = handlers.get(event) ?? new Set();
             set.add(handler);
@@ -199,7 +155,6 @@ describe("NotchHud", () => {
             verify_outcome: {},
             surfacing_reasons: [],
         });
-        ipcMocks.transcribeVoiceInput.mockResolvedValue({ text: "what did I read about vLLM" });
         ipcMocks.computerUseStatus.mockResolvedValue({
             enabled: false,
             codexReady: true,
@@ -401,23 +356,29 @@ describe("NotchHud", () => {
         );
     });
 
-    it("speaks to FNDR: records, transcribes, and asks what was said", async () => {
+    it("sends Notch Ask through the shared voice session and asks the final transcript", async () => {
         render(<NotchHud />);
         await openPanel();
 
-        const started = Date.now();
-        const clock = vi.spyOn(Date, "now").mockReturnValue(started);
         fireEvent.click(screen.getByLabelText("Speak to FNDR"));
         await screen.findByLabelText("Stop and send");
-        expect(FakeMediaRecorder.instances[0]?.startArgs).toEqual([]);
+        expect(coreMocks.invoke).toHaveBeenCalledWith("voice_start", {
+            surface: "notch_ask",
+            mode: "toggle",
+        });
         expect(screen.getByText("Recording voice input")).toBeInTheDocument();
         expect(screen.getByRole("region", { name: "Voice input activity" })).toBeInTheDocument();
-        // Past the minimum hold, so the clip isn't discarded as a stray tap.
-        clock.mockReturnValue(started + 1500);
         fireEvent.click(screen.getByLabelText("Stop and send"));
-        clock.mockRestore();
+        await waitFor(() => expect(coreMocks.invoke).toHaveBeenCalledWith(
+            "voice_stop", { sessionId: "v1" },
+        ));
+        emit("voice://state", {
+            version: 1,
+            sessionId: "v1",
+            surface: "notch_ask",
+            state: { kind: "final", text: "what did I read about vLLM" },
+        });
 
-        await waitFor(() => expect(ipcMocks.transcribeVoiceInput).toHaveBeenCalled());
         await waitFor(() =>
             expect(ipcMocks.fndrAnswer).toHaveBeenCalledWith("what did I read about vLLM", 3)
         );
@@ -427,17 +388,21 @@ describe("NotchHud", () => {
         })).not.toBeInTheDocument();
     });
 
-    it("categorizes microphone failures without exposing raw errors", async () => {
-        Object.defineProperty(navigator, "mediaDevices", {
-            value: {
-                getUserMedia: vi.fn().mockRejectedValue(new Error("/private/tmp/secret.wav")),
-            },
-            configurable: true,
-        });
+    it("categorizes shared voice failures without exposing raw errors", async () => {
         render(<NotchHud />);
         await openPanel();
 
         fireEvent.click(screen.getByLabelText("Speak to FNDR"));
+        await waitFor(() => expect(coreMocks.invoke).toHaveBeenCalledWith("voice_start", {
+            surface: "notch_ask",
+            mode: "toggle",
+        }));
+        emit("voice://state", {
+            version: 1,
+            sessionId: "v1",
+            surface: "notch_ask",
+            state: { kind: "error", code: "recording_failed", message: "/private/tmp/secret.wav" },
+        });
 
         await screen.findByText("Microphone access failed");
         expect(screen.getByRole("region", { name: "Voice input activity" })).toHaveTextContent(

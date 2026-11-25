@@ -192,15 +192,6 @@ describe("development UI preview IPC", () => {
             }),
         ).resolves.toMatch(/preview-only/i);
         await expect(
-            invoke("transcribe_voice_input", {
-                audioBytes: [1, 2, 3],
-                mimeType: "audio/webm",
-            }),
-        ).resolves.toEqual({
-            text: "Search for the FNDR browser preview",
-            backend: "preview-synthetic-audio",
-        });
-        await expect(
             invoke("fndr_answer", { query: "How does the browser preview avoid permissions?" }),
         ).resolves.toMatchObject({
             query: "How does the browser preview avoid permissions?",

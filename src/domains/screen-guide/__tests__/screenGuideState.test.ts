@@ -1,8 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { VOICE_RECORDING } from "@/shared/utils/config";
 import {
     initialScreenGuideState,
-    isLongEnoughVoiceClip,
     recordScreenGuideActivity,
     recordScreenGuideFrontendActivity,
     finishScreenGuideActivity,
@@ -33,13 +31,9 @@ describe("screenGuideState", () => {
             stage: "using_grounded_fallback",
             targetApp: null,
         })).toBe("Using OCR-grounded fallback");
-        expect(screenGuideActivityCopy({
-            stage: "speech_started",
-            targetApp: null,
-        })).toBe("Started macOS speech");
     });
 
-    it("keeps model availability, fallback, and speech launch as distinct observed stages", () => {
+    it("keeps model availability and fallback as distinct observed stages", () => {
         let trace = recordScreenGuideActivity(null, {
             stage: "checking_on_device_model",
             targetApp: null,
@@ -52,13 +46,6 @@ describe("screenGuideState", () => {
             generation: 12,
             atMs: 1_050,
         });
-        trace = recordScreenGuideActivity(trace, {
-            stage: "speech_started",
-            targetApp: null,
-            generation: 12,
-            atMs: 1_100,
-        });
-
         expect(trace.steps).toMatchObject([
             {
                 id: "checking_on_device_model",
@@ -70,13 +57,7 @@ describe("screenGuideState", () => {
                 id: "using_grounded_fallback",
                 label: "Using OCR-grounded fallback",
                 actor: "FNDR grounding",
-                status: "completed",
-            },
-            {
-                id: "speech_started",
-                label: "Started macOS speech",
-                actor: "macOS speech",
-                status: "completed",
+                status: "running",
             },
         ]);
     });
@@ -242,10 +223,7 @@ describe("screenGuideState", () => {
         ]);
     });
 
-    it("uses the shared voice threshold and exposes errors without retaining a stale cue", () => {
-        expect(isLongEnoughVoiceClip(100, 100 + VOICE_RECORDING.minDurationMs - 1)).toBe(false);
-        expect(isLongEnoughVoiceClip(100, 100 + VOICE_RECORDING.minDurationMs)).toBe(true);
-
+    it("exposes errors without retaining a stale cue", () => {
         const answered = screenGuideReducer(initialScreenGuideState, {
             type: "answered",
             question: "Where next?",

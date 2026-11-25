@@ -17,9 +17,9 @@ import {
     searchMemoryCards,
     setNotchHudHitRect,
     setNotchHudKeyboard,
-    transcribeVoiceInput,
 } from "@/shared/ipc/tauri";
 import { useTauriEvent } from "@/shared/hooks/useTauriEvent";
+import { useVoice } from "@/shared/voice/useVoice";
 
 import {
     type NotchStage,
@@ -40,7 +40,6 @@ import {
     conversationQuery,
     resolveTurn,
 } from "./notchConversation";
-import { VoiceCapture, isVoiceCaptureAvailable } from "./notchVoice";
 import { NotchOperator } from "./NotchOperator";
 import { SegmentedControl } from "@/shared/components/SegmentedControl";
 import { computerUseStatus } from "@/shared/ipc/tauri";
@@ -98,7 +97,6 @@ export function NotchHud() {
     const [searching, setSearching] = useState(false);
     const [turns, setTurns] = useState<ConversationTurn[]>([]);
     const [recording, setRecording] = useState(false);
-    const [voiceStream, setVoiceStream] = useState<MediaStream | null>(null);
     const [transcribing, setTranscribing] = useState(false);
     const [voiceError, setVoiceError] = useState<string | null>(null);
     const [voiceActivityTrace, setVoiceActivityTrace] = useState<ActivityTraceSnapshot | null>(null);
@@ -114,7 +112,7 @@ export function NotchHud() {
     const searchSeq = useRef(0);
     const askSeq = useRef(0);
     const previousStage = useRef<NotchStage>("closed");
-    const voiceRef = useRef<VoiceCapture | null>(null);
+    const askRef = useRef<(question: string) => void>(() => undefined);
     /** Notch Do's interrupt: true when it stopped a run or cut speech. */
     const doInterruptRef = useRef<(() => boolean) | null>(null);
     const stageRef = useRef<NotchStage>("closed");
@@ -133,6 +131,42 @@ export function NotchHud() {
             ? recordVoiceActivityStep(current, event, atMs, durationMs)
             : current);
     }, []);
+
+    const onVoiceFinal = useCallback((text: string) => {
+        const spoken = text.trim();
+        setRecording(false);
+        setTranscribing(false);
+        if (!spoken) {
+            setVoiceError("Nothing came through.");
+            recordVoiceStep("no-speech");
+            return;
+        }
+        recordVoiceStep("transcript-ready");
+        askRef.current(spoken);
+    }, [recordVoiceStep]);
+
+    const {
+        start: startVoice,
+        stop: stopVoice,
+        cancel: cancelVoice,
+        state: voiceState,
+    } = useVoice({
+        surface: "notch_ask",
+        mode: "toggle",
+        onFinal: onVoiceFinal,
+    });
+
+    useEffect(() => {
+        if (voiceState.kind !== "error" && voiceState.kind !== "unavailable") return;
+        setRecording(false);
+        setTranscribing(false);
+        setVoiceError(
+            voiceState.kind === "unavailable"
+                ? "Voice input is not available on this Mac."
+                : "Microphone access failed.",
+        );
+        recordVoiceStep("microphone-failed");
+    }, [recordVoiceStep, voiceState]);
 
     const setMode = useCallback((next: "ask" | "do") => {
         setModeState(next);
@@ -169,8 +203,6 @@ export function NotchHud() {
     );
     const topOffset = style === "pill" ? notchMetrics.pillTopGap : 0;
     const conversing = turns.length > 0;
-    const voiceAvailable = useMemo(() => isVoiceCaptureAvailable(), []);
-
     // MARK: - Target silhouette
 
     const target = useMemo(() => {
@@ -285,11 +317,8 @@ export function NotchHud() {
         setHovering(inside);
     });
 
-    useEffect(() => () => voiceRef.current?.cancel(), []);
-
     const closePanel = useCallback(() => {
-        voiceRef.current?.cancel();
-        voiceRef.current = null;
+        void cancelVoice();
         setStage(hoveringRef.current ? "peek" : "closed");
         setQuery("");
         setResults([]);
@@ -297,7 +326,6 @@ export function NotchHud() {
         setSelectedIndex(NO_SELECTION);
         setSearching(false);
         setRecording(false);
-        setVoiceStream(null);
         setTranscribing(false);
         setVoiceError(null);
         setVoiceActivityTrace(null);
@@ -305,7 +333,7 @@ export function NotchHud() {
         searchSeq.current += 1;
         setContentHeight(notchMetrics.openHeaderHeight);
         void setNotchHudKeyboard(false).catch(() => undefined);
-    }, []);
+    }, [cancelVoice]);
 
     const openPanel = useCallback(() => {
         setStage("open");
@@ -589,64 +617,30 @@ export function NotchHud() {
         },
         []
     );
+    askRef.current = ask;
 
     // MARK: - Voice
 
     const toggleVoice = useCallback(async () => {
         setVoiceError(null);
-        const active = voiceRef.current;
-        if (active?.isRecording) {
+        if (recording) {
             recordVoiceStep("recorder-stop-requested");
             setRecording(false);
-            setVoiceStream(null);
             setTranscribing(true);
-            try {
-                const clip = await active.stop();
-                if (!clip) {
-                    setVoiceError("Too short — hold the mic a little longer.");
-                    recordVoiceStep("recording-too-short");
-                    return;
-                }
-                recordVoiceStep("recording-stopped", Date.now(), clip.durationMs);
-                const transcribingAt = Date.now();
-                recordVoiceStep("transcription-requested", transcribingAt);
-                const result = await transcribeVoiceInput(clip.audioBytes, clip.mimeType);
-                const spoken = result.text?.trim();
-                if (!spoken) {
-                    setVoiceError("Nothing came through.");
-                    const completedAt = Date.now();
-                    recordVoiceStep("no-speech", completedAt, completedAt - transcribingAt);
-                    return;
-                }
-                const completedAt = Date.now();
-                recordVoiceStep("transcript-ready", completedAt, completedAt - transcribingAt);
-                ask(spoken);
-            } catch {
-                setVoiceError("Transcription failed.");
-                recordVoiceStep("transcription-failed");
-            } finally {
-                setTranscribing(false);
-            }
+            recordVoiceStep("recording-stopped");
+            recordVoiceStep("transcription-requested");
+            await stopVoice();
             return;
         }
 
-        const capture = new VoiceCapture();
-        voiceRef.current = capture;
         const requestedAt = Date.now();
         setNotchActivityTrace(null);
         setVoiceActivityTrace(beginVoiceActivityTrace("notch", requestedAt));
-        try {
-            await capture.start();
-            recordVoiceStep("microphone-connected");
-            setRecording(true);
-            setVoiceStream(capture.mediaStream);
-            recordVoiceStep("recording-started");
-        } catch {
-            voiceRef.current = null;
-            setVoiceError("Microphone access failed.");
-            recordVoiceStep("microphone-failed");
-        }
-    }, [ask, recordVoiceStep]);
+        await startVoice();
+        recordVoiceStep("microphone-connected");
+        setRecording(true);
+        recordVoiceStep("recording-started");
+    }, [recordVoiceStep, recording, startVoice, stopVoice]);
 
     // MARK: - Keyboard
 
@@ -775,7 +769,6 @@ export function NotchHud() {
                             ) : (
                             <>
                             <VoiceBeam
-                                stream={voiceStream ?? undefined}
                                 processing={busy}
                                 theme="dark"
                                 active={stage === "open"}
@@ -798,27 +791,23 @@ export function NotchHud() {
                                         spellCheck={false}
                                         onChange={(event) => setQuery(event.target.value)}
                                     />
-                                    {voiceAvailable ? (
-                                        <button
-                                            type="button"
-                                            className={
-                                                recording
-                                                    ? "notch-mic notch-mic-recording"
-                                                    : "notch-mic"
-                                            }
-                                            aria-label={
-                                                recording ? "Stop and send" : "Speak to FNDR"
-                                            }
-                                            aria-pressed={recording}
-                                            onClick={() => void toggleVoice()}
-                                        >
-                                            <svg viewBox="0 0 24 24" aria-hidden="true">
-                                                <rect x="9" y="3" width="6" height="11" rx="3" />
-                                                <path d="M5 11a7 7 0 0 0 14 0" />
-                                                <path d="M12 18v3" />
-                                            </svg>
-                                        </button>
-                                    ) : null}
+                                    <button
+                                        type="button"
+                                        className={
+                                            recording
+                                                ? "notch-mic notch-mic-recording"
+                                                : "notch-mic"
+                                        }
+                                        aria-label={recording ? "Stop and send" : "Speak to FNDR"}
+                                        aria-pressed={recording}
+                                        onClick={() => void toggleVoice()}
+                                    >
+                                        <svg viewBox="0 0 24 24" aria-hidden="true">
+                                            <rect x="9" y="3" width="6" height="11" rx="3" />
+                                            <path d="M5 11a7 7 0 0 0 14 0" />
+                                            <path d="M12 18v3" />
+                                        </svg>
+                                    </button>
                                 </div>
                             </VoiceBeam>
 

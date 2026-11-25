@@ -14,16 +14,13 @@ use crate::config::{AutofillConfig, ScreenGuideConfig, ScreenGuideModel};
 use crate::ocr::{OcrConfig, OcrEngine, ScreenGuideOcrLine};
 use crate::privacy::safety_gate::{self, SafetyDecision};
 use crate::privacy::Blocklist;
-use crate::speech;
 use crate::AppState;
 use once_cell::sync::Lazy;
 use parking_lot::Mutex;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashSet, VecDeque};
-use std::io::Write;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -39,7 +36,6 @@ const SCREEN_GUIDE_NOTCH_ID: &str = "fndr-screen-guide-notch";
 const MAX_SCREEN_GUIDE_QUESTION_CHARS: usize = 800;
 const MAX_SCREEN_GUIDE_HISTORY_CHARS: usize = 1_200;
 const MAX_SCREEN_GUIDE_OCR_CHARS: usize = 4_000;
-const MAX_SCREEN_GUIDE_SPEECH_CHARS: usize = 2_000;
 const MAX_SCREEN_GUIDE_ANSWER_CHARS: usize = 360;
 const MAX_PENDING_SCREEN_GUIDE_EVENTS: usize = 16;
 const OVERLAY_CAPTURE_SETTLE: Duration = Duration::from_millis(80);
@@ -86,7 +82,6 @@ static SCREEN_GUIDE_FILE_TYPE_SUFFIX_RE: Lazy<Regex> = Lazy::new(|| {
     )
     .expect("valid Screen Guide file type suffix regex")
 });
-static SCREEN_GUIDE_SAY_PROCESS: Lazy<Mutex<Option<Child>>> = Lazy::new(|| Mutex::new(None));
 static SCREEN_GUIDE_REGISTERED_SHORTCUT_ID: Lazy<Mutex<Option<u32>>> =
     Lazy::new(|| Mutex::new(None));
 static SCREEN_GUIDE_OVERLAY_SAFE: AtomicBool = AtomicBool::new(false);
@@ -770,7 +765,6 @@ pub enum ScreenGuideActivityStage {
     AnsweringOnDevice,
     UsingGroundedFallback,
     AnsweringChatGpt,
-    SpeechStarted,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1415,7 +1409,6 @@ fn screen_guide_activity_message(
             "Using OCR-grounded fallback…".to_string()
         }
         ScreenGuideActivityStage::AnsweringChatGpt => "Answering with ChatGPT…".to_string(),
-        ScreenGuideActivityStage::SpeechStarted => "Started macOS speech.".to_string(),
     }
 }
 
@@ -1608,7 +1601,6 @@ pub fn create_screen_guide_overlay_window<R: tauri::Runtime>(app: &AppHandle<R>)
                 SCREEN_GUIDE_MICROPHONE_SAFETY.lock().reset();
                 let enabled = SCREEN_GUIDE_RUNTIME.lock().enabled;
                 cancel_screen_guide_runtime(enabled);
-                stop_say_process();
                 // Observe restore state only after any in-flight capture has
                 // unwound. The window can be destroyed between hiding FNDR and
                 // publishing that restore state, so an eager snapshot can miss
@@ -1805,7 +1797,6 @@ fn handle_screen_guide_shortcut_transition<R: tauri::Runtime>(
                 }
                 return;
             }
-            stop_say_process();
             adopt_deferred_restore_for_generation(generation);
             if let Err(err) = show_screen_guide_overlay(app) {
                 tracing::warn!(error = %err, "screen_guide:shortcut_overlay_failed");
@@ -1993,7 +1984,6 @@ pub async fn set_screen_guide_settings(
         cancel_screen_guide_runtime(normalized.enabled);
         let _lifecycle = SCREEN_GUIDE_LIFECYCLE.lock();
         let cancel_generation = cancel_screen_guide_runtime(normalized.enabled);
-        stop_say_process();
         if let Err(err) = dispatch_screen_guide_event(
             &app,
             PendingScreenGuideEvent::Shortcut {
@@ -2070,7 +2060,6 @@ pub async fn screen_guide_press(app: AppHandle) -> Result<u64, String> {
             "Screen Guide could not stop Autofill before starting: {err}"
         ));
     }
-    stop_say_process();
     adopt_deferred_restore_for_generation(generation);
     if let Err(err) = show_screen_guide_overlay(&app) {
         if cancel_screen_guide_runtime_if_current(generation) {
@@ -2148,7 +2137,6 @@ pub async fn submit_screen_guide_text(app: AppHandle, text: String) -> Result<()
             "Screen Guide could not stop Autofill before starting: {err}"
         ));
     }
-    stop_say_process();
     adopt_deferred_restore_for_generation(generation);
     if let Err(err) = show_screen_guide_overlay(&app) {
         if cancel_screen_guide_runtime_if_current(generation) {
@@ -2187,65 +2175,6 @@ pub async fn cancel_screen_guide_turn(app: AppHandle, generation: u64) -> Result
     Ok(())
 }
 
-#[tauri::command]
-pub async fn transcribe_screen_guide_voice_input(
-    app: AppHandle,
-    state: State<'_, Arc<AppState>>,
-    audio_bytes: Vec<u8>,
-    mime_type: Option<String>,
-    request_id: u64,
-) -> Result<super::stats::VoiceTranscriptionResult, String> {
-    let transcribe_started = Instant::now();
-    tracing::info!(
-        request_id,
-        audio_bytes = audio_bytes.len(),
-        "screen_guide:transcribe_started"
-    );
-    if state.inner().is_incognito.load(Ordering::SeqCst) {
-        return Err(private_mode_message());
-    }
-    let cancel = screen_guide_turn_cancel(request_id)?;
-    schedule_screen_guide_hidden_lease(&app, request_id);
-    let app_data_dir =
-        crate::config::fndr_app_data_dir(app.path()).map_err(|err| err.to_string())?;
-    let transcription =
-        speech::transcribe_audio_bytes(&app_data_dir, &audio_bytes, mime_type.as_deref());
-    tokio::pin!(transcription);
-    let cancellation = wait_for_screen_guide_turn_cancellation(Arc::clone(&cancel));
-    tokio::pin!(cancellation);
-
-    let text = tokio::select! {
-        result = &mut transcription => match result {
-            Ok(text) => text,
-            Err(err) => {
-                tracing::warn!(
-                    elapsed_ms = transcribe_started.elapsed().as_millis() as u64,
-                    error = %err,
-                    "screen_guide:transcribe_failed"
-                );
-                return Err(err);
-            }
-        },
-        () = &mut cancellation => {
-            tracing::info!(
-                elapsed_ms = transcribe_started.elapsed().as_millis() as u64,
-                "screen_guide:transcribe_cancelled"
-            );
-            return Err(screen_guide_cancelled_message());
-        }
-    };
-    ensure_screen_guide_request_current(state.inner(), request_id)?;
-    tracing::info!(
-        elapsed_ms = transcribe_started.elapsed().as_millis() as u64,
-        "screen_guide:transcribe_finished"
-    );
-
-    Ok(super::stats::VoiceTranscriptionResult {
-        text,
-        backend: "whisper-small-ggml (enhanced mic mode)".to_string(),
-    })
-}
-
 /// Called by the hidden overlay after its event listeners are mounted. Events
 /// produced during WebView startup are replayed in order instead of being lost.
 #[tauri::command]
@@ -2271,14 +2200,12 @@ pub async fn set_screen_guide_overlay_ready(app: AppHandle, ready: bool) -> Resu
         SCREEN_GUIDE_MICROPHONE_SAFETY.lock().reset();
         let enabled = SCREEN_GUIDE_RUNTIME.lock().enabled;
         cancel_screen_guide_runtime(enabled);
-        stop_say_process();
         return finish_current_screen_guide_surface_cleanup(&app);
     }
     loop {
         if overflowed {
             let enabled = SCREEN_GUIDE_RUNTIME.lock().enabled;
             cancel_screen_guide_runtime(enabled);
-            stop_say_process();
             let _ = finish_current_screen_guide_surface_cleanup(&app);
         }
         for event in pending {
@@ -2286,7 +2213,6 @@ pub async fn set_screen_guide_overlay_ready(app: AppHandle, ready: bool) -> Resu
                 SCREEN_GUIDE_OVERLAY_DELIVERY.lock().set_ready(false);
                 let enabled = SCREEN_GUIDE_RUNTIME.lock().enabled;
                 cancel_screen_guide_runtime(enabled);
-                stop_say_process();
                 let _ = finish_current_screen_guide_surface_cleanup(&app);
                 return Err(err);
             }
@@ -2461,9 +2387,7 @@ pub async fn ask_screen_guide(
             return Err(private_mode_message());
         }
         return finish_screen_guide_answer(
-            &app,
             state.inner(),
-            &settings,
             request_generation,
             ScreenGuideAnswer {
                 answer: format_screen_guide_file_answer(&matches, lookup.kind),
@@ -3011,9 +2935,7 @@ pub async fn ask_screen_guide(
             &mut diagnostic,
         )?;
         let result = finish_screen_guide_answer(
-            &app,
             state.inner(),
-            &settings,
             request_generation,
             ScreenGuideAnswer {
                 answer: "I couldn't find readable text on this screen.".to_string(),
@@ -3258,8 +3180,7 @@ pub async fn ask_screen_guide(
             }
         }
     }
-    let result =
-        finish_screen_guide_answer(&app, state.inner(), &settings, request_generation, parsed);
+    let result = finish_screen_guide_answer(state.inner(), request_generation, parsed);
     tracing::info!(
         elapsed_ms = ask_started.elapsed().as_millis() as u64,
         ok = result.is_ok(),
@@ -3866,7 +3787,6 @@ fn cancel_screen_guide_request_and_notify<R: tauri::Runtime>(
     if !cancel_screen_guide_runtime_if_current(request_generation) {
         return false;
     }
-    stop_say_process();
     let _ = dispatch_screen_guide_event(
         app,
         PendingScreenGuideEvent::Shortcut {
@@ -3963,7 +3883,6 @@ fn schedule_screen_guide_hidden_lease<R: tauri::Runtime>(
         if !timed_out {
             return;
         }
-        stop_say_process();
         let _ = dispatch_screen_guide_event(
             &handle,
             PendingScreenGuideEvent::Shortcut {
@@ -3985,15 +3904,13 @@ fn screen_guide_lease_matches(
     enabled && generation == current_generation && epoch == current_epoch
 }
 
-fn finish_screen_guide_answer<R: tauri::Runtime>(
-    app: &AppHandle<R>,
+fn finish_screen_guide_answer(
     state: &AppState,
-    settings: &ScreenGuideConfig,
     request_generation: u64,
     mut answer: ScreenGuideAnswer,
 ) -> Result<ScreenGuideAnswer, String> {
-    // Keep this lock held through process launch so disable/new-input
-    // cancellation cannot race between the generation check and local speech.
+    // Keep the generation check and answer normalization in one critical
+    // section so a stale turn cannot reach the overlay's shared voice output.
     let runtime = SCREEN_GUIDE_RUNTIME.lock();
     let enabled = state.config.read().screen_guide.enabled
         && !state.is_incognito.load(Ordering::SeqCst)
@@ -4006,28 +3923,6 @@ fn finish_screen_guide_answer<R: tauri::Runtime>(
         return Err(screen_guide_cancelled_message());
     }
     answer.answer = truncate_chars(answer.answer.trim(), MAX_SCREEN_GUIDE_ANSWER_CHARS);
-    if settings.speak_responses {
-        // The runtime lock deliberately stays held through process launch so a
-        // new request cannot race speech startup. Publish only after `say`
-        // accepted the text; a launch failure must not look like active speech.
-        // Speech failure should not discard an otherwise useful local answer.
-        match start_say_process(&answer.answer) {
-            Ok(true) => {
-                // Emit directly here instead of re-locking through
-                // `publish_screen_guide_state` while the runtime lock is held.
-                let _ = app.emit(
-                    SCREEN_GUIDE_STATE_EVENT,
-                    screen_guide_activity_payload(
-                        request_generation,
-                        ScreenGuideActivityStage::SpeechStarted,
-                        None,
-                    ),
-                );
-            }
-            Ok(false) => {}
-            Err(_) => tracing::warn!("screen_guide:speech_start_failed"),
-        }
-    }
     Ok(answer)
 }
 
@@ -4135,7 +4030,6 @@ pub(super) fn schedule_fndr_window_activation_after_screen_guide_cancel_with_wor
         if SCREEN_GUIDE_RUNTIME.lock().generation != cancellation_generation {
             return;
         }
-        stop_say_process();
         let _ = dispatch_screen_guide_event(
             &handle,
             PendingScreenGuideEvent::Shortcut {
@@ -4882,50 +4776,11 @@ fn truncate_chars(raw: &str, max_chars: usize) -> String {
     raw.chars().take(max_chars).collect()
 }
 
-fn start_say_process(raw: &str) -> Result<bool, String> {
-    let text = truncate_chars(
-        &screen_guide_spoken_text(raw),
-        MAX_SCREEN_GUIDE_SPEECH_CHARS,
-    );
-    if text.is_empty() {
-        return Ok(false);
-    }
-    stop_say_process();
-    // Feed speech over stdin so private answer text is not exposed in the
-    // process argument list. No shell or temporary speech file is involved.
-    let mut child = Command::new("/usr/bin/say")
-        .stdin(Stdio::piped())
-        .spawn()
-        .map_err(|err| format!("Screen Guide speech is unavailable: {err}"))?;
-    let Some(mut stdin) = child.stdin.take() else {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err("Screen Guide speech input is unavailable.".to_string());
-    };
-    let write_result = stdin.write_all(text.as_bytes());
-    drop(stdin);
-    if let Err(err) = write_result {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(format!("Screen Guide speech input failed: {err}"));
-    }
-    *SCREEN_GUIDE_SAY_PROCESS.lock() = Some(child);
-    Ok(true)
-}
-
-fn stop_say_process() {
-    if let Some(mut child) = SCREEN_GUIDE_SAY_PROCESS.lock().take() {
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-}
-
 pub fn shutdown_screen_guide<R: tauri::Runtime>(app: &AppHandle<R>) {
     SCREEN_GUIDE_SHUTTING_DOWN.store(true, Ordering::SeqCst);
     SCREEN_GUIDE_OVERLAY_RECOVERY_EPOCH.fetch_add(1, Ordering::SeqCst);
     let enabled = SCREEN_GUIDE_RUNTIME.lock().enabled;
     cancel_screen_guide_runtime(enabled);
-    stop_say_process();
     // Process exit needs no capture hand-back. Remaining fail-closed avoids a
     // final ordinary capture while native windows and workers are unwinding.
     let _ = app;
@@ -4955,7 +4810,6 @@ fn cancel_screen_guide_for_privacy_reason<R: tauri::Runtime>(
     screen_guide_diagnostics::disarm_for_privacy(reason);
     let enabled = SCREEN_GUIDE_RUNTIME.lock().enabled;
     let immediate_generation = cancel_screen_guide_runtime(enabled);
-    stop_say_process();
     let _ = dispatch_screen_guide_event(
         app,
         PendingScreenGuideEvent::Shortcut {
@@ -5183,7 +5037,7 @@ mod tests {
     }
 
     #[test]
-    fn activity_payload_distinguishes_model_check_fallback_and_started_speech() {
+    fn activity_payload_distinguishes_model_check_and_fallback() {
         let cases = [
             (
                 ScreenGuideActivityStage::CheckingOnDeviceModel,
@@ -5192,10 +5046,6 @@ mod tests {
             (
                 ScreenGuideActivityStage::UsingGroundedFallback,
                 "Using OCR-grounded fallback…",
-            ),
-            (
-                ScreenGuideActivityStage::SpeechStarted,
-                "Started macOS speech.",
             ),
         ];
 

@@ -10,7 +10,6 @@ use crate::embedding::{embedding_runtime_status, Embedder, EmbeddingBackend};
 use crate::mcp::{self, McpServerStatus};
 use crate::memory_quality::partition_surfaceable;
 use crate::privacy::Blocklist;
-use crate::speech;
 use crate::storage::{SearchResult, Stats, Task, TaskType};
 use crate::AppState;
 use chrono::{Datelike, TimeZone, Timelike};
@@ -72,11 +71,6 @@ pub struct CaptureStatus {
     pub embedding_model_name: String,
     pub embedding_dimension: usize,
     pub pipeline: CapturePipelineBreakdown,
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct VoiceTranscriptionResult {
-    pub text: String,
-    pub backend: String,
 }
 #[tauri::command]
 pub async fn get_status(state: State<'_, Arc<AppState>>) -> Result<CaptureStatus, String> {
@@ -223,23 +217,6 @@ pub async fn resolve_mcp_approval(request_id: String, approved: bool) -> bool {
 #[tauri::command]
 pub async fn stop_mcp_server() -> Result<McpServerStatus, String> {
     Ok(mcp::stop().await)
-}
-
-/// Transcribe a short voice input clip for voice search and voice control
-#[tauri::command]
-pub async fn transcribe_voice_input(
-    app: AppHandle,
-    audio_bytes: Vec<u8>,
-    mime_type: Option<String>,
-) -> Result<VoiceTranscriptionResult, String> {
-    let app_data_dir = crate::config::fndr_app_data_dir(app.path()).map_err(|e| e.to_string())?;
-    let text =
-        speech::transcribe_audio_bytes(&app_data_dir, &audio_bytes, mime_type.as_deref()).await?;
-
-    Ok(VoiceTranscriptionResult {
-        text,
-        backend: "whisper-small-ggml (enhanced mic mode)".to_string(),
-    })
 }
 
 /// Pause capture
