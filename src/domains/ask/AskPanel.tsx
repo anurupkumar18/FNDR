@@ -6,6 +6,7 @@ import { PanelHeader } from "@/shared/components/PanelHeader";
 import { ActivityTrace } from "@/shared/components/ActivityTrace";
 import { beginActivityTrace, recordActivityStep, type ActivityTraceSnapshot } from "@/shared/activity/activityTrace";
 import { OpenSourceButton } from "@/shared/components/OpenSourceButton";
+import { Investigation } from "./Investigation";
 import "./AskPanel.css";
 
 const ANSWER_TIMEOUT_MS = 60_000;
@@ -47,6 +48,8 @@ class ClientAnswerTimeout extends Error {}
 export function AskPanel({ isVisible, onClose, onOpenMemoryById }: AskPanelProps) {
     const [draft, setDraft] = useState("");
     const [turns, setTurns] = useState<Turn[]>([]);
+    const [investigation, setInvestigation] = useState<{ id: number; goal: string } | null>(null);
+    const investigationSeq = useRef(0);
     const [activityTrace, setActivityTrace] = useState<ActivityTraceSnapshot | null>(null);
     const seq = useRef(0);
     const active = useRef<{ id: number; abandon: () => void } | null>(null);
@@ -56,6 +59,10 @@ export function AskPanel({ isVisible, onClose, onOpenMemoryById }: AskPanelProps
     const followThread = useRef(true);
     const asking = turns.some((turn) => turn.kind === "asking");
     useModalFocus(isVisible, dialogRef, inputRef, onClose);
+
+    useEffect(() => {
+        if (!isVisible) setInvestigation(null);
+    }, [isVisible]);
 
     useEffect(() => () => {
         ++seq.current;
@@ -79,6 +86,7 @@ export function AskPanel({ isVisible, onClose, onOpenMemoryById }: AskPanelProps
     const newChat = () => {
         abandon();
         setTurns([]);
+        setInvestigation(null);
         setDraft("");
         setActivityTrace(null);
         followThread.current = true;
@@ -99,6 +107,7 @@ export function AskPanel({ isVisible, onClose, onOpenMemoryById }: AskPanelProps
     const ask = async (text: string, retryId?: number) => {
         const question = text.trim();
         if (!question || active.current) return;
+        setInvestigation(null);
         const id = ++seq.current;
         const turnId = retryId ?? id;
         const startedAtMs = Date.now();
@@ -162,6 +171,13 @@ export function AskPanel({ isVisible, onClose, onOpenMemoryById }: AskPanelProps
         }
     };
 
+    const investigateGoal = (text: string) => {
+        const goal = text.trim();
+        if (!goal || active.current) return;
+        setInvestigation({ id: ++investigationSeq.current, goal });
+        followThread.current = true;
+    };
+
     if (!isVisible) return null;
 
     return (
@@ -175,7 +191,7 @@ export function AskPanel({ isVisible, onClose, onOpenMemoryById }: AskPanelProps
                     followThread.current = el.scrollHeight - el.scrollTop - el.clientHeight < 100;
                 }}>
                     <div className={`ask-thread${turns.length === 0 ? " ask-thread--empty" : ""}`}>
-                        {turns.length === 0 && <section className="ask-welcome">
+                        {!investigation && turns.length === 0 && <section className="ask-welcome">
                             <span className="ask-mark" aria-hidden="true">fndr.</span>
                             <h3>Where did we leave off?</h3>
                             <p>Find a thought, revisit a decision, or pick up a loose thread.<br />Answers come with the memories behind them.</p>
@@ -183,7 +199,9 @@ export function AskPanel({ isVisible, onClose, onOpenMemoryById }: AskPanelProps
                                 {EXAMPLES.map((example) => <button key={example} type="button" className="ask-example" onClick={() => void ask(example)}>{example}</button>)}
                             </div>
                         </section>}
-                        <div className="ask-messages" role="log" aria-label="Conversation" aria-live="polite" aria-relevant="additions text">
+                        {investigation && <Investigation key={investigation.id} goal={investigation.goal}
+                            onDismiss={() => setInvestigation(null)} onOpenMemoryById={onOpenMemoryById} />}
+                        {!investigation && <div className="ask-messages" role="log" aria-label="Conversation" aria-live="polite" aria-relevant="additions text">
                             {turns.map((turn) => <article key={turn.id} className="ask-exchange" aria-label={`Exchange: ${turn.question}`}>
                                 <div className="ask-user-message"><span className="ask-speaker">You</span><p>{turn.question}</p></div>
                                 <div className="ask-assistant-message">
@@ -195,6 +213,8 @@ export function AskPanel({ isVisible, onClose, onOpenMemoryById }: AskPanelProps
                                     {turn.kind === "answer" && <div className="ask-result">
                                         <p className="ask-answer">{turn.answer.answer}</p>
                                         <div className={`ask-outcome ask-outcome--${turn.answer.verify_outcome.kind}`}>{outcomeLabel(turn.answer)}</div>
+                                        <button type="button" className="ask-investigate" disabled={asking}
+                                            onClick={() => investigateGoal(turn.question)}>Investigate this further</button>
                                         {turn.answer.verify_outcome.kind === "not_enough_evidence" && <p className="ask-hint">FNDR only answers from what it captured on this Mac.</p>}
                                         {turn.answer.cards.length > 0 && <div className="ask-sources">
                                             <h4>Sources</h4>
@@ -206,8 +226,8 @@ export function AskPanel({ isVisible, onClose, onOpenMemoryById }: AskPanelProps
                                     </div>}
                                 </div>
                             </article>)}
-                        </div>
-                        {activityTrace && <ActivityTrace trace={activityTrace} className="ask-activity-trace" announce={asking} />}
+                        </div>}
+                        {!investigation && activityTrace && <ActivityTrace trace={activityTrace} className="ask-activity-trace" announce={asking} />}
                     </div>
                 </div>
                 <div className="ask-composer-area">
@@ -222,6 +242,8 @@ export function AskPanel({ isVisible, onClose, onOpenMemoryById }: AskPanelProps
                             }} />
                         <div className="ask-form-footer">
                             <span className="ask-local-label">Local memories only</span>
+                            <button type="button" className="ask-investigate" disabled={!draft.trim() || asking}
+                                onClick={() => investigateGoal(draft)}>Investigate</button>
                             {asking ? <button type="button" className="ask-submit" onClick={stopWaiting}>Stop waiting</button>
                                 : <button type="submit" className="ask-submit" disabled={!draft.trim()} aria-label="Search & Ask">
                                     <span>Send</span><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true"><path d="M12 19V5m-6 6 6-6 6 6" /></svg>

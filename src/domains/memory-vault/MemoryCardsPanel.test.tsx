@@ -84,6 +84,24 @@ function renderVault() {
 }
 
 describe("MemoryCardsPanel", () => {
+    it("opens the requested memory after the permitted vault index loads", async () => {
+        vi.mocked(listMemoryCards).mockResolvedValue([card(1), card(2)]);
+        render(<MemoryCardsPanel isVisible onClose={() => {}} appNames={["VS Code"]} feature="vault" focusMemoryId="memory-2" />);
+
+        const details = await screen.findByRole("dialog", { name: "Expanded memory: Memory 2" });
+        expect(details).toBeInTheDocument();
+        fireEvent.click(within(details).getByRole("button", { name: "Close memory details" }));
+        expect(screen.queryByRole("dialog", { name: "Expanded memory: Memory 2" })).not.toBeInTheDocument();
+    });
+
+    it("does not open a requested memory absent from the current permitted index", async () => {
+        vi.mocked(listMemoryCards).mockResolvedValue([card(1)]);
+        render(<MemoryCardsPanel isVisible onClose={() => {}} appNames={["VS Code"]} feature="vault" focusMemoryId="memory-2" />);
+
+        await screen.findByText("Memory 1");
+        expect(screen.queryByRole("dialog", { name: "Expanded memory: Memory 2" })).not.toBeInTheDocument();
+    });
+
     it("shows an evidence-backed trace when the vault index finishes loading", async () => {
         vi.mocked(listMemoryCards).mockResolvedValue([card(1), card(2)]);
 

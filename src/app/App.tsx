@@ -278,13 +278,12 @@ function App() {
         }
         setShowCommandPalette(false);
         setIsSidebarOpen(false);
-        if (panel !== "memoryCards") {
-            setMemoryVaultFocusId(null);
-        }
+        setMemoryVaultFocusId(null);
         setActivePanel(panel);
     }, []);
 
     const closeActivePanel = useCallback(() => {
+        setMemoryVaultFocusId(null);
         setActivePanel(null);
         window.setTimeout(() => sidebarButtonRef.current?.focus(), 0);
     }, []);

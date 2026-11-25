@@ -1,10 +1,6 @@
 //! Memory repair, storage reclaim, and storage health Tauri commands.
 
 use super::common::shared_real_embedder;
-use crate::capture::{
-    continuity_anchor_for_memory, eligible_for_story_merge, merge_memory_records_with_policy,
-    passes_merge_threshold, score_memory_candidate,
-};
 use crate::embedding::prefixes::prefix_document_for_index;
 use crate::embedding::{select_salient_memory_chunks, Embedder, EmbeddingBackend, TextChunk};
 use crate::inference::model_config::{embedding_v5_contract, FNDR_MODEL_PROFILE};
@@ -20,7 +16,7 @@ use crate::storage::{MemoryChunkRecord, MemoryRecord, MEMORIES_TABLE, MEMORIES_V
 use crate::AppState;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -121,24 +117,6 @@ pub struct StorageReclaimProgress {
     pub timestamp_ms: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct MemoryRepairCheckpoint {
-    version: u32,
-    source_total: usize,
-    source_fingerprint: u64,
-    source_first_id: String,
-    source_last_id: String,
-    processed: usize,
-    merged_memories: Vec<MemoryRecord>,
-    id_redirect: HashMap<String, String>,
-    merged_count: usize,
-    anchor_merges: usize,
-    app_merge_counts: HashMap<String, usize>,
-}
-const MEMORY_REPAIR_CHECKPOINT_VERSION: u32 = 5;
-const MEMORY_REPAIR_SIMILARITY_SCAN_LIMIT: usize = 96;
-const MEMORY_REPAIR_CHECKPOINT_ITEM_STEP: usize = 300;
-const MEMORY_REPAIR_CHECKPOINT_MS: u64 = 12_000;
 const STORAGE_RECLAIM_HEARTBEAT_ITEM_STEP: usize = 72;
 const STORAGE_RECLAIM_HEARTBEAT_MS: u64 = 850;
 const STORAGE_RECLAIM_EMBED_BATCH: usize = 48;
@@ -728,6 +706,132 @@ fn should_skip_v5_reindex(memory: &MemoryRecord, existing: &HashSet<String>) -> 
 mod tests {
     use super::*;
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reclaim_preserves_separate_dated_memories_and_verbatim() {
+        check_reclaim_preserves_history(&Embedder::mock_for_tests()).await;
+    }
+
+    // Exercise the same store and maintenance path with the installed MiniLM model.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "requires the installed real embedding model"]
+    async fn reclaim_preserves_history_with_real_model() {
+        check_reclaim_preserves_history(shared_real_embedder().expect("real embedding model"))
+            .await;
+    }
+
+    async fn check_reclaim_preserves_history(embedder: &Embedder) {
+        use crate::config::Config;
+        use crate::graph::GraphStore;
+        use crate::storage::{StateStore, Store};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(tokio::task::block_in_place(|| Store::new(dir.path())).unwrap());
+        let state_store =
+            Arc::new(tokio::task::block_in_place(|| StateStore::new(dir.path())).unwrap());
+        let mut config = Config::default();
+        config.verbatim.enabled = true;
+        let state = Arc::new(AppState::new(
+            dir.path().to_path_buf(),
+            config.clone(),
+            store.clone(),
+            state_store,
+            GraphStore::new(store.clone()),
+            None,
+        ));
+        state.pause();
+        let make = |id: &str, timestamp: i64, text: &str, next_steps: Vec<String>| MemoryRecord {
+            id: id.into(),
+            timestamp,
+            app_name: "Google Chrome".into(),
+            window_title: "Smart Reminders launch checklist".into(),
+            url: Some("https://example.com/checklist".into()),
+            clean_text: text.into(),
+            snippet: text.into(),
+            display_summary: text.into(),
+            source_type: "screen".into(),
+            summary_source: "fallback".into(),
+            next_steps,
+            embedding: embedder.embed_batch(&[text.to_string()]).unwrap().remove(0),
+            ..Default::default()
+        };
+        let records = vec![
+            make(
+                "early",
+                1_700_000_000_000,
+                "The Smart Reminders launch checklist was drafted. Close LL-1482.",
+                vec!["Close LL-1482".into()],
+            ),
+            make(
+                "later",
+                1_700_086_400_000,
+                "The Smart Reminders launch checklist was reviewed. LL-1482 was closed.",
+                vec![],
+            ),
+        ];
+        store.add_batch_preserving_ids(&records).await.unwrap();
+        crate::verbatim::keep_batch(&store, &records, &config, false)
+            .await
+            .unwrap();
+        let chunk = MemoryChunkRecord {
+            id: "early-chunk".into(),
+            memory_id: "early".into(),
+            chunk_index: 0,
+            line_kind: "plain".into(),
+            text: "Original launch evidence".into(),
+            embedding: vec![0.01; 1024],
+            created_at: records[0].timestamp,
+            app_name: "Google Chrome".into(),
+            window_title: "Smart Reminders launch checklist".into(),
+            day_bucket: String::new(),
+            content_hash: "early-chunk-hash".into(),
+        };
+        store.upsert_memory_chunks(&[chunk]).await.unwrap();
+        let before = store.list_all_memories().await.unwrap();
+        assert_eq!(before.len(), 2);
+        assert!(store
+            .verbatim_text_unchecked("early")
+            .await
+            .unwrap()
+            .is_some());
+        assert!(store
+            .verbatim_text_unchecked("later")
+            .await
+            .unwrap()
+            .is_some());
+
+        reclaim_memory_storage_with_embedder(state, false, embedder)
+            .await
+            .unwrap();
+
+        let chunks = store.list_chunks_for_memory("early").await.unwrap();
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].text, "Original launch evidence");
+        let after = store.list_all_memories().await.unwrap();
+        assert_eq!(
+            after.len(),
+            2,
+            "maintenance must preserve separate observations"
+        );
+        for original in &before {
+            let actual = after
+                .iter()
+                .find(|row| row.id == original.id)
+                .expect("memory id preserved");
+            assert_eq!(actual.timestamp, original.timestamp);
+            assert_eq!(actual.next_steps, original.next_steps);
+            assert_eq!(actual.clean_text, original.clean_text);
+            assert!(
+                store
+                    .verbatim_text_unchecked(&original.id)
+                    .await
+                    .unwrap()
+                    .is_some(),
+                "verbatim preserved for {}",
+                original.id
+            );
+        }
+    }
+
     #[test]
     fn v5_reindex_identity_prefers_content_hash_for_idempotency() {
         let mut memory = MemoryRecord {
@@ -880,7 +984,13 @@ pub async fn run_memory_repair_backfill(
 async fn run_memory_repair_backfill_for_state(
     state: Arc<AppState>,
 ) -> Result<MemoryRepairSummary, String> {
-    let embedder = shared_real_embedder()?;
+    run_memory_repair_with_embedder(state, shared_real_embedder()?).await
+}
+
+async fn run_memory_repair_with_embedder(
+    state: Arc<AppState>,
+    embedder: &Embedder,
+) -> Result<MemoryRepairSummary, String> {
     if MEMORY_REPAIR_RUNNING.swap(true, Ordering::AcqRel) {
         return Err("Memory continuity repair is already running".to_string());
     }
@@ -912,601 +1022,128 @@ async fn run_memory_repair_backfill_for_state(
         should_resume: should_resume_capture,
     };
 
+    // Repair embeddings in place. A shared URL or similar text does not prove
+    // that observations from different times are duplicates. Combining them
+    // destroys their timestamps and can erase later completion evidence.
+    // Old merge checkpoints are deliberately left untouched for recovery and
+    // never resumed by this non-destructive repair.
     let progress_path = memory_repair_progress_path(state.as_ref());
-    let checkpoint_path = memory_repair_checkpoint_path(state.as_ref());
-    let mut all_memories = state
+    let mut memories = state
         .store
         .list_all_memories()
         .await
-        .map_err(|e: Box<dyn std::error::Error>| e.to_string())?;
-
-    if all_memories.is_empty() {
-        let _ = std::fs::remove_file(&checkpoint_path);
-        persist_memory_repair_progress(
-            &progress_path,
-            &MemoryRepairProgress {
-                is_running: false,
-                phase: "complete".to_string(),
-                processed: 0,
-                total: 0,
-                merged_count: 0,
-                anchor_merges: 0,
-                timestamp_ms: chrono::Utc::now().timestamp_millis(),
-            },
-        );
-        return Ok(MemoryRepairSummary {
-            total_before: 0,
-            total_after: 0,
-            merged_count: 0,
-            anchor_merges: 0,
-            task_reference_updates: 0,
-            screenshots_cleaned: 0,
-            embeddings_refreshed: 0,
-            chars_before: 0,
-            chars_after: 0,
-            chars_reclaimed: 0,
-            app_merges: Vec::new(),
-        });
-    }
-
-    all_memories.sort_by_key(|memory| memory.timestamp);
-    let before_count = all_memories.len();
-    let chars_before = all_memories
+        .map_err(|e| e.to_string())?;
+    let total = memories.len();
+    let chars_before = memories
         .iter()
         .map(|memory| memory.text.chars().count() + memory.clean_text.chars().count())
         .sum::<usize>();
-    let source_fingerprint = memory_repair_source_fingerprint(&all_memories);
-    let source_first_id = all_memories
-        .first()
-        .map(|memory| memory.id.clone())
-        .unwrap_or_default();
-    let source_last_id = all_memories
-        .last()
-        .map(|memory| memory.id.clone())
-        .unwrap_or_default();
-
-    let before_screenshots: HashSet<String> = all_memories
-        .iter()
-        .filter_map(|memory| memory.screenshot_path.clone())
-        .collect();
-
-    let backfill_engine: Option<&Arc<crate::inference::InferenceEngine>> = None;
-
-    let mut merged_memories: Vec<MemoryRecord> = Vec::with_capacity(before_count);
-    let mut anchor_index: HashMap<String, usize> = HashMap::new();
-    let mut app_index: HashMap<String, Vec<usize>> = HashMap::new();
-    let mut id_redirect: HashMap<String, String> = HashMap::new();
-    let mut processed = 0usize;
-    let mut resumed_from_checkpoint = false;
-
-    let mut merged_count = 0usize;
-    let mut anchor_merges = 0usize;
+    let mut progress = MemoryRepairProgress {
+        is_running: true,
+        phase: "scanning".into(),
+        processed: 0,
+        total,
+        merged_count: 0,
+        anchor_merges: 0,
+        timestamp_ms: chrono::Utc::now().timestamp_millis(),
+    };
+    persist_memory_repair_progress(&progress_path, &progress);
+    let mut updated = Vec::new();
     let mut embeddings_refreshed = 0usize;
-    let mut app_merge_counts: HashMap<String, usize> = HashMap::new();
-
-    if let Some(checkpoint) = load_memory_repair_checkpoint(&checkpoint_path) {
-        let checkpoint_valid = (checkpoint.version == MEMORY_REPAIR_CHECKPOINT_VERSION
-            || checkpoint.version == 4
-            || checkpoint.version == 1)
-            && checkpoint.source_total == before_count
-            && checkpoint.source_fingerprint == source_fingerprint
-            && checkpoint.source_first_id == source_first_id
-            && checkpoint.source_last_id == source_last_id
-            && checkpoint.processed <= before_count
-            && checkpoint.merged_memories.len() <= checkpoint.processed
-            && checkpoint.id_redirect.len() <= checkpoint.processed;
-
-        if checkpoint_valid {
-            merged_memories = checkpoint.merged_memories;
-            id_redirect = checkpoint.id_redirect;
-            processed = checkpoint.processed;
-            merged_count = checkpoint.merged_count;
-            anchor_merges = checkpoint.anchor_merges;
-            app_merge_counts = checkpoint.app_merge_counts;
-
-            for (index, memory) in merged_memories.iter().enumerate() {
-                if let Some(anchor) = continuity_anchor_for_memory(memory) {
-                    anchor_index.insert(anchor, index);
-                }
-                app_index
-                    .entry(memory.app_name.to_lowercase())
-                    .or_default()
-                    .push(index);
-            }
-
-            resumed_from_checkpoint = true;
-            tracing::info!(
-                "memory_repair_backfill: resumed from checkpoint at {}/{}",
-                processed,
-                before_count
-            );
-        } else {
-            let _ = std::fs::remove_file(&checkpoint_path);
-        }
-    }
-
-    persist_memory_repair_progress(
-        &progress_path,
-        &MemoryRepairProgress {
-            is_running: true,
-            phase: if resumed_from_checkpoint {
-                "resuming".to_string()
-            } else {
-                "scanning".to_string()
-            },
-            processed,
-            total: before_count,
-            merged_count,
-            anchor_merges,
-            timestamp_ms: chrono::Utc::now().timestamp_millis(),
-        },
-    );
-
     let mut last_heartbeat = Instant::now();
-    let heartbeat_interval = Duration::from_secs(1);
-    let heartbeat_count_step = 75usize;
-    let checkpoint_interval = Duration::from_millis(MEMORY_REPAIR_CHECKPOINT_MS);
-    let mut last_checkpoint = Instant::now();
-
-    for incoming in all_memories.into_iter().skip(processed) {
-        processed += 1;
-        let incoming_id = incoming.id.clone();
-        let normalized_app = incoming.app_name.to_lowercase();
-        let incoming_anchor = continuity_anchor_for_memory(&incoming);
-        let mut merged_into_idx: Option<usize> = None;
-
-        if eligible_for_story_merge(&incoming) {
-            if let Some(anchor) = incoming_anchor.as_ref() {
-                if let Some(index) = anchor_index.get(anchor).copied() {
-                    if merged_memories
-                        .get(index)
-                        .map(|existing| existing.app_name == incoming.app_name)
-                        .unwrap_or(false)
-                    {
-                        merged_into_idx = Some(index);
-                        anchor_merges += 1;
-                    }
-                }
-            }
-
-            if merged_into_idx.is_none() {
-                if let Some(candidates) = app_index.get(&normalized_app) {
-                    let mut best: Option<(usize, f32)> = None;
-                    for candidate_index in candidates
-                        .iter()
-                        .rev()
-                        .take(MEMORY_REPAIR_SIMILARITY_SCAN_LIMIT)
-                    {
-                        let existing = &merged_memories[*candidate_index];
-                        let score = score_memory_candidate(&incoming, existing);
-                        if !passes_merge_threshold(score) {
-                            continue;
-                        }
-                        if best
-                            .as_ref()
-                            .map(|(_, best_score)| score.score > *best_score)
-                            .unwrap_or(true)
-                        {
-                            best = Some((*candidate_index, score.score));
-                        }
-                    }
-                    merged_into_idx = best.map(|(index, _)| index);
-                }
-            }
-        }
-
-        if let Some(target_index) = merged_into_idx {
-            let existing_id = merged_memories[target_index].id.clone();
-            let merged = merge_memory_records_with_policy(
-                merged_memories[target_index].clone(),
-                incoming.clone(),
-                Some(embedder),
-                backfill_engine,
-                true,
-                false,
-            )
-            .await;
-            merged_memories[target_index] = merged.clone();
-            id_redirect.insert(incoming_id, existing_id);
-            merged_count += 1;
-
-            *app_merge_counts
-                .entry(incoming.app_name.clone())
-                .or_insert(0) += 1;
-
-            if let Some(anchor) = continuity_anchor_for_memory(&merged) {
-                anchor_index.insert(anchor, target_index);
-            }
-            if processed.is_multiple_of(heartbeat_count_step)
-                || last_heartbeat.elapsed() >= heartbeat_interval
-            {
-                tracing::info!(
-                    "memory_repair_backfill:progress processed={} total={} merged={} anchor_merges={}",
-                    processed,
-                    before_count,
-                    merged_count,
-                    anchor_merges
-                );
-                persist_memory_repair_progress(
-                    &progress_path,
-                    &MemoryRepairProgress {
-                        is_running: true,
-                        phase: "scanning".to_string(),
-                        processed,
-                        total: before_count,
-                        merged_count,
-                        anchor_merges,
-                        timestamp_ms: chrono::Utc::now().timestamp_millis(),
-                    },
-                );
-                last_heartbeat = Instant::now();
-            }
-
-            if processed.is_multiple_of(MEMORY_REPAIR_CHECKPOINT_ITEM_STEP)
-                || last_checkpoint.elapsed() >= checkpoint_interval
-            {
-                persist_memory_repair_checkpoint(
-                    &checkpoint_path,
-                    &MemoryRepairCheckpoint {
-                        version: MEMORY_REPAIR_CHECKPOINT_VERSION,
-                        source_total: before_count,
-                        source_fingerprint,
-                        source_first_id: source_first_id.clone(),
-                        source_last_id: source_last_id.clone(),
-                        processed,
-                        merged_memories: merged_memories.clone(),
-                        id_redirect: id_redirect.clone(),
-                        merged_count,
-                        anchor_merges,
-                        app_merge_counts: app_merge_counts.clone(),
-                    },
-                );
-                last_checkpoint = Instant::now();
-            }
-            continue;
-        }
-
-        let index = merged_memories.len();
-        if let Some(anchor) = incoming_anchor {
-            anchor_index.insert(anchor, index);
-        }
-        app_index.entry(normalized_app).or_default().push(index);
-        merged_memories.push(incoming);
-
-        if processed.is_multiple_of(heartbeat_count_step)
-            || last_heartbeat.elapsed() >= heartbeat_interval
-        {
-            tracing::info!(
-                "memory_repair_backfill:progress processed={} total={} merged={} anchor_merges={}",
-                processed,
-                before_count,
-                merged_count,
-                anchor_merges
-            );
-            persist_memory_repair_progress(
-                &progress_path,
-                &MemoryRepairProgress {
-                    is_running: true,
-                    phase: "scanning".to_string(),
-                    processed,
-                    total: before_count,
-                    merged_count,
-                    anchor_merges,
-                    timestamp_ms: chrono::Utc::now().timestamp_millis(),
-                },
-            );
-            last_heartbeat = Instant::now();
-        }
-
-        if processed.is_multiple_of(MEMORY_REPAIR_CHECKPOINT_ITEM_STEP)
-            || last_checkpoint.elapsed() >= checkpoint_interval
-        {
-            persist_memory_repair_checkpoint(
-                &checkpoint_path,
-                &MemoryRepairCheckpoint {
-                    version: MEMORY_REPAIR_CHECKPOINT_VERSION,
-                    source_total: before_count,
-                    source_fingerprint,
-                    source_first_id: source_first_id.clone(),
-                    source_last_id: source_last_id.clone(),
-                    processed,
-                    merged_memories: merged_memories.clone(),
-                    id_redirect: id_redirect.clone(),
-                    merged_count,
-                    anchor_merges,
-                    app_merge_counts: app_merge_counts.clone(),
-                },
-            );
-            last_checkpoint = Instant::now();
-        }
-    }
-
-    for memory in &mut merged_memories {
+    for memory in &mut memories {
         let chunking_config = state.config.read().chunking.clone();
         let document = compose_memory_embedding_document(memory, Some(&chunking_config));
-        if is_low_signal_embedding(&memory.embedding) {
-            let text_input = document.primary_text.clone();
-            if !text_input.is_empty() {
-                if let Ok(mut vectors) = embedder.embed_batch_with_context(&[(
-                    memory.app_name.clone(),
-                    memory.window_title.clone(),
-                    text_input,
-                )]) {
-                    if let Some(vector) = vectors.pop() {
-                        memory.embedding = vector;
-                        embeddings_refreshed += 1;
-                    }
-                }
-            }
-        }
-
-        if is_low_signal_embedding(&memory.snippet_embedding) {
-            let snippet_input = document.snippet_text.clone();
-            if !snippet_input.is_empty() {
-                if let Ok(mut vectors) = embedder.embed_batch_with_context(&[(
-                    memory.app_name.clone(),
-                    memory.window_title.clone(),
-                    snippet_input,
-                )]) {
-                    if let Some(vector) = vectors.pop() {
-                        memory.snippet_embedding = vector;
-                        embeddings_refreshed += 1;
-                    }
-                }
-            }
-        }
-
-        if is_low_signal_embedding(&memory.support_embedding) {
-            let support_inputs = document.support_texts.clone();
-            if !support_inputs.is_empty() {
-                let contexts = support_inputs
-                    .into_iter()
-                    .map(|text| (memory.app_name.clone(), memory.window_title.clone(), text))
-                    .collect::<Vec<_>>();
-                if let Ok(vectors) = embedder.embed_batch_with_context(&contexts) {
-                    memory.support_embedding = mean_pool_embeddings(&vectors);
+        let mut changed = false;
+        if is_low_signal_embedding(&memory.embedding) && !document.primary_text.is_empty() {
+            if let Ok(mut vectors) = embedder.embed_batch_with_context(&[(
+                memory.app_name.clone(),
+                memory.window_title.clone(),
+                document.primary_text,
+            )]) {
+                if let Some(vector) = vectors.pop() {
+                    memory.embedding = vector;
                     embeddings_refreshed += 1;
+                    changed = true;
                 }
             }
         }
-    }
-
-    let chars_after = merged_memories
-        .iter()
-        .map(compact_memory_record_payload)
-        .map(|memory| memory.text.chars().count() + memory.clean_text.chars().count())
-        .sum::<usize>();
-
-    persist_memory_repair_progress(
-        &progress_path,
-        &MemoryRepairProgress {
-            is_running: true,
-            phase: "writing".to_string(),
-            processed: before_count,
-            total: before_count,
-            merged_count,
-            anchor_merges,
-            timestamp_ms: chrono::Utc::now().timestamp_millis(),
-        },
-    );
-    persist_memory_repair_checkpoint(
-        &checkpoint_path,
-        &MemoryRepairCheckpoint {
-            version: MEMORY_REPAIR_CHECKPOINT_VERSION,
-            source_total: before_count,
-            source_fingerprint,
-            source_first_id: source_first_id.clone(),
-            source_last_id: source_last_id.clone(),
-            processed: before_count,
-            merged_memories: merged_memories.clone(),
-            id_redirect: id_redirect.clone(),
-            merged_count,
-            anchor_merges,
-            app_merge_counts: app_merge_counts.clone(),
-        },
-    );
-
-    if let Err(err) = state.store.delete_all().await {
-        persist_memory_repair_progress(
-            &progress_path,
-            &MemoryRepairProgress {
-                is_running: false,
-                phase: "error".to_string(),
-                processed,
-                total: before_count,
-                merged_count,
-                anchor_merges,
-                timestamp_ms: chrono::Utc::now().timestamp_millis(),
-            },
-        );
-        persist_memory_repair_checkpoint(
-            &checkpoint_path,
-            &MemoryRepairCheckpoint {
-                version: MEMORY_REPAIR_CHECKPOINT_VERSION,
-                source_total: before_count,
-                source_fingerprint,
-                source_first_id: source_first_id.clone(),
-                source_last_id: source_last_id.clone(),
-                processed,
-                merged_memories,
-                id_redirect,
-                merged_count,
-                anchor_merges,
-                app_merge_counts,
-            },
-        );
-        return Err(err.to_string());
-    }
-    state.invalidate_memory_derived_caches();
-    if let Err(err) = state.store.add_batch_preserving_ids(&merged_memories).await {
-        persist_memory_repair_progress(
-            &progress_path,
-            &MemoryRepairProgress {
-                is_running: false,
-                phase: "error".to_string(),
-                processed,
-                total: before_count,
-                merged_count,
-                anchor_merges,
-                timestamp_ms: chrono::Utc::now().timestamp_millis(),
-            },
-        );
-        persist_memory_repair_checkpoint(
-            &checkpoint_path,
-            &MemoryRepairCheckpoint {
-                version: MEMORY_REPAIR_CHECKPOINT_VERSION,
-                source_total: before_count,
-                source_fingerprint,
-                source_first_id: source_first_id.clone(),
-                source_last_id: source_last_id.clone(),
-                processed,
-                merged_memories,
-                id_redirect,
-                merged_count,
-                anchor_merges,
-                app_merge_counts,
-            },
-        );
-        return Err(err.to_string());
-    }
-    state.invalidate_memory_derived_caches();
-
-    let after_screenshots: HashSet<String> = merged_memories
-        .iter()
-        .map(compact_memory_record_payload)
-        .filter_map(|memory| memory.screenshot_path)
-        .collect();
-    let screenshots_cleaned = before_screenshots
-        .difference(&after_screenshots)
-        .filter(|path| std::fs::remove_file(path).is_ok())
-        .count();
-
-    let mut task_reference_updates = 0usize;
-    let mut tasks = state.store.list_tasks().await.map_err(|e| e.to_string())?;
-    for task in &mut tasks {
-        if let Some(source_id) = task.source_memory_id.clone() {
-            if let Some(new_id) = id_redirect.get(&source_id) {
-                if new_id != &source_id {
-                    task.source_memory_id = Some(new_id.clone());
-                    task_reference_updates += 1;
+        if is_low_signal_embedding(&memory.snippet_embedding) && !document.snippet_text.is_empty() {
+            if let Ok(mut vectors) = embedder.embed_batch_with_context(&[(
+                memory.app_name.clone(),
+                memory.window_title.clone(),
+                document.snippet_text,
+            )]) {
+                if let Some(vector) = vectors.pop() {
+                    memory.snippet_embedding = vector;
+                    embeddings_refreshed += 1;
+                    changed = true;
                 }
             }
         }
-
-        if !task.linked_memory_ids.is_empty() {
-            let before = task.linked_memory_ids.clone();
-            let mut seen = HashSet::new();
-            let rewritten: Vec<String> = before
-                .iter()
-                .map(|memory_id| {
-                    id_redirect
-                        .get(memory_id)
-                        .cloned()
-                        .unwrap_or_else(|| memory_id.clone())
-                })
-                .filter(|memory_id| seen.insert(memory_id.clone()))
-                .collect();
-            if rewritten != before {
-                task_reference_updates += before
-                    .iter()
-                    .zip(rewritten.iter())
-                    .filter(|(left, right)| left != right)
-                    .count()
-                    + before.len().saturating_sub(rewritten.len());
-                task.linked_memory_ids = rewritten;
+        if is_low_signal_embedding(&memory.support_embedding) && !document.support_texts.is_empty()
+        {
+            let contexts = document
+                .support_texts
+                .into_iter()
+                .map(|text| (memory.app_name.clone(), memory.window_title.clone(), text))
+                .collect::<Vec<_>>();
+            if let Ok(vectors) = embedder.embed_batch_with_context(&contexts) {
+                memory.support_embedding = mean_pool_embeddings(&vectors);
+                embeddings_refreshed += 1;
+                changed = true;
             }
         }
-    }
-
-    if task_reference_updates > 0 {
-        if let Err(err) = state.store.upsert_tasks(&tasks).await {
-            persist_memory_repair_progress(
-                &progress_path,
-                &MemoryRepairProgress {
-                    is_running: false,
-                    phase: "error".to_string(),
-                    processed: before_count,
-                    total: before_count,
-                    merged_count,
-                    anchor_merges,
-                    timestamp_ms: chrono::Utc::now().timestamp_millis(),
-                },
-            );
-            persist_memory_repair_checkpoint(
-                &checkpoint_path,
-                &MemoryRepairCheckpoint {
-                    version: MEMORY_REPAIR_CHECKPOINT_VERSION,
-                    source_total: before_count,
-                    source_fingerprint,
-                    source_first_id: source_first_id.clone(),
-                    source_last_id: source_last_id.clone(),
-                    processed: before_count,
-                    merged_memories,
-                    id_redirect,
-                    merged_count,
-                    anchor_merges,
-                    app_merge_counts,
-                },
-            );
-            return Err(err.to_string());
+        if changed {
+            updated.push(memory.clone());
+        }
+        progress.processed += 1;
+        if progress.processed.is_multiple_of(75)
+            || last_heartbeat.elapsed() >= Duration::from_secs(1)
+        {
+            progress.timestamp_ms = chrono::Utc::now().timestamp_millis();
+            persist_memory_repair_progress(&progress_path, &progress);
+            last_heartbeat = Instant::now();
         }
     }
-
-    persist_memory_repair_progress(
-        &progress_path,
-        &MemoryRepairProgress {
-            is_running: false,
-            phase: "complete".to_string(),
-            processed: before_count,
-            total: before_count,
-            merged_count,
-            anchor_merges,
-            timestamp_ms: chrono::Utc::now().timestamp_millis(),
-        },
-    );
-    let _ = std::fs::remove_file(&checkpoint_path);
-
-    let mut app_merges: Vec<AppMergeCount> = app_merge_counts
-        .into_iter()
-        .map(|(app_name, merged)| AppMergeCount { app_name, merged })
-        .collect();
-    app_merges.sort_by(|left, right| right.merged.cmp(&left.merged));
-
+    progress.phase = "writing".into();
+    progress.timestamp_ms = chrono::Utc::now().timestamp_millis();
+    persist_memory_repair_progress(&progress_path, &progress);
+    if let Err(err) = state
+        .store
+        .replace_memories_preserving_chunks(&updated)
+        .await
+    {
+        progress.is_running = false;
+        progress.phase = "error".into();
+        progress.timestamp_ms = chrono::Utc::now().timestamp_millis();
+        persist_memory_repair_progress(&progress_path, &progress);
+        return Err(err.to_string());
+    }
+    if !updated.is_empty() {
+        state.invalidate_memory_derived_caches();
+    }
+    progress.is_running = false;
+    progress.phase = "complete".into();
+    progress.timestamp_ms = chrono::Utc::now().timestamp_millis();
+    persist_memory_repair_progress(&progress_path, &progress);
     Ok(MemoryRepairSummary {
-        total_before: before_count,
-        total_after: merged_memories.len(),
-        merged_count,
-        anchor_merges,
-        task_reference_updates,
-        screenshots_cleaned,
+        total_before: total,
+        total_after: total,
+        merged_count: 0,
+        anchor_merges: 0,
+        task_reference_updates: 0,
+        screenshots_cleaned: 0,
         embeddings_refreshed,
         chars_before,
-        chars_after,
-        chars_reclaimed: chars_before.saturating_sub(chars_after),
-        app_merges,
+        chars_after: chars_before,
+        chars_reclaimed: 0,
+        app_merges: Vec::new(),
     })
-}
-fn memory_repair_source_fingerprint(memories: &[MemoryRecord]) -> u64 {
-    let mut hash: u64 = 0xcbf29ce484222325;
-    for memory in memories {
-        for byte in memory.id.as_bytes() {
-            hash ^= *byte as u64;
-            hash = hash.wrapping_mul(0x100000001b3);
-        }
-        for byte in memory.timestamp.to_le_bytes() {
-            hash ^= byte as u64;
-            hash = hash.wrapping_mul(0x100000001b3);
-        }
-    }
-    hash
 }
 
 fn memory_repair_progress_path(state: &AppState) -> PathBuf {
     state.store.data_dir().join("memory_repair_progress.json")
-}
-
-fn memory_repair_checkpoint_path(state: &AppState) -> PathBuf {
-    state.store.data_dir().join("memory_repair_checkpoint.json")
 }
 
 fn storage_reclaim_progress_path(state: &AppState) -> PathBuf {
@@ -1523,20 +1160,6 @@ fn persist_storage_reclaim_progress(path: &PathBuf, progress: &StorageReclaimPro
     if let Ok(serialized) = serde_json::to_string_pretty(progress) {
         let _ = std::fs::write(path, serialized);
     }
-}
-
-fn persist_memory_repair_checkpoint(path: &PathBuf, checkpoint: &MemoryRepairCheckpoint) {
-    let tmp = path.with_extension("json.tmp");
-    if let Ok(serialized) = serde_json::to_string(checkpoint) {
-        if std::fs::write(&tmp, serialized).is_ok() {
-            let _ = std::fs::rename(&tmp, path);
-        }
-    }
-}
-
-fn load_memory_repair_checkpoint(path: &PathBuf) -> Option<MemoryRepairCheckpoint> {
-    let content = std::fs::read_to_string(path).ok()?;
-    serde_json::from_str::<MemoryRepairCheckpoint>(&content).ok()
 }
 
 fn recursive_size(path: &Path) -> u64 {
@@ -1756,7 +1379,14 @@ async fn reclaim_memory_storage_for_state(
     state: Arc<AppState>,
     publish_progress: bool,
 ) -> Result<StorageReclaimSummary, String> {
-    shared_real_embedder()?;
+    reclaim_memory_storage_with_embedder(state, publish_progress, shared_real_embedder()?).await
+}
+
+async fn reclaim_memory_storage_with_embedder(
+    state: Arc<AppState>,
+    publish_progress: bool,
+    embedder: &Embedder,
+) -> Result<StorageReclaimSummary, String> {
     if STORAGE_RECLAIM_RUNNING.swap(true, Ordering::AcqRel) {
         return Err("Storage reclaim is already running".to_string());
     }
@@ -1791,7 +1421,7 @@ async fn reclaim_memory_storage_for_state(
     if publish_progress {
         persist_storage_reclaim_progress(&progress_path, &progress);
     }
-    if let Err(err) = run_memory_repair_backfill_for_state(state.clone()).await {
+    if let Err(err) = run_memory_repair_with_embedder(state.clone(), embedder).await {
         progress.is_running = false;
         progress.phase = "error".to_string();
         progress.timestamp_ms = chrono::Utc::now().timestamp_millis();
@@ -1830,7 +1460,6 @@ async fn reclaim_memory_storage_for_state(
 
     let reclaim_started = Instant::now();
     let bytes_before = memory_payload_bytes(state.as_ref());
-    let embedder = shared_real_embedder()?;
     let memories = match state.store.list_all_memories().await {
         Ok(memories) => memories,
         Err(err) => {

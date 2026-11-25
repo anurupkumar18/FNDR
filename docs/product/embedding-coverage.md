@@ -2,6 +2,8 @@
 
 Every code path that writes a memory row, which vectors and chunk rows it writes, from which text, and whether it goes through the standard composer. Read from the code on `origin/main` at commit `2bd496f6`. File and line numbers are for that commit; function names are stable across edits. The "Verified" section at the end says which claims were run and which were only read.
 
+**Update, 2026-11-25:** The R3 and G7 entries below describe the earlier implementation. Repair now preserves individual rows and uses a chunk-preserving update instead of `delete_all`; the maintenance regression exercises linked chunks and verbatim text. Existing missing chunks are not recreated by this change.
+
 Checked by `python3 scripts/audit/check_embedding_coverage.py`, which fails if a production file that writes memory or chunk rows is missing from the tables below.
 
 ## Vocabulary

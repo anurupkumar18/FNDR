@@ -171,6 +171,7 @@ export function MemoryCardsPanel({
     const [similarActivityById, setSimilarActivityById] = useState<Record<string, ActivityTraceSnapshot>>({});
     /** Currently-expanded card id (one modal at a time). */
     const [openExpandedId, setOpenExpandedId] = useState<string | null>(null);
+    const handledFocusId = useRef<string | null>(null);
     const [reopenStatusById, setReopenStatusById] = useState<Record<string, string>>({});
     const [reopenPhaseById, setReopenPhaseById] = useState<Record<string, VaultReopenPhase>>({});
     const [reopenNoteById, setReopenNoteById] = useState<Record<string, string>>({});
@@ -319,6 +320,7 @@ export function MemoryCardsPanel({
 
     useEffect(() => {
         if (!isVisible) {
+            handledFocusId.current = null;
             return;
         }
 
@@ -351,6 +353,10 @@ export function MemoryCardsPanel({
                     return;
                 }
                 setCards(items);
+                if (focusMemoryId && handledFocusId.current !== focusMemoryId && items.some((card) => card.id === focusMemoryId)) {
+                    handledFocusId.current = focusMemoryId;
+                    setOpenExpandedId(focusMemoryId);
+                }
                 const finishedAtMs = Date.now();
                 setVaultActivity((current) => recordActivityStep(current ?? startedTrace, {
                     id: "memory-index",
@@ -389,7 +395,7 @@ export function MemoryCardsPanel({
         return () => {
             cancelled = true;
         };
-    }, [isVisible, appFilter, reloadKey]);
+    }, [isVisible, appFilter, reloadKey, focusMemoryId]);
 
     useEffect(() => {
         if (!isVisible || !isVaultFeature) return;

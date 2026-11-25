@@ -4924,10 +4924,9 @@ async fn merge_or_append_memory_record(
                 )
                 .await;
                 tracing::info!(
-                    "Merged memory {} into in-flight continuity card {} via anchor {}",
+                    "Merged memory {} into in-flight continuity card {} via an anchor",
                     incoming.id,
-                    merged.id,
-                    anchor
+                    merged.id
                 );
                 if merged.screenshot_path != incoming.screenshot_path {
                     cleanup_screenshot_path(incoming.screenshot_path.clone());
@@ -4952,10 +4951,9 @@ async fn merge_or_append_memory_record(
                     merge_memory_records(existing.clone(), incoming.clone(), text_embedder, engine)
                         .await;
                 tracing::info!(
-                    "Merged memory {} into persisted continuity card {} via anchor {}",
+                    "Merged memory {} into persisted continuity card {} via an anchor",
                     incoming.id,
-                    merged.id,
-                    anchor
+                    merged.id
                 );
                 let carried_text = crate::verbatim::text_before_merge(state, &existing.id).await;
                 state
@@ -6294,16 +6292,12 @@ fn continuity_anchor(
     window_title: &str,
     snippet: &str,
 ) -> Option<String> {
-    if let Some(raw_url) = url {
-        if let Some(domain) = extract_domain(raw_url) {
-            let domain_key = domain.to_lowercase();
-            let path = extract_first_path_segments(raw_url, 3).unwrap_or_default();
-            if !path.is_empty() {
-                return Some(format!("url:{domain_key}:{path}"));
-            }
-            if !domain_key.is_empty() {
-                return Some(format!("url:{domain_key}"));
-            }
+    if let Some(mut parsed) = url.and_then(|value| url::Url::parse(value).ok()) {
+        if matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some() {
+            // A prefix such as /calendar/u/0 is shared by unrelated events.
+            // Keep the full path and query; fragments only identify a view within a page.
+            parsed.set_fragment(None);
+            return Some(format!("url:{parsed}"));
         }
     }
 
@@ -6320,22 +6314,6 @@ fn continuity_anchor(
     }
 
     None
-}
-
-fn extract_first_path_segments(url: &str, count: usize) -> Option<String> {
-    let without_scheme = url.split("://").nth(1).unwrap_or(url);
-    let mut parts = without_scheme.split('/');
-    let _host = parts.next()?;
-    let segments: Vec<String> = parts
-        .filter(|part| !part.trim().is_empty())
-        .map(|part| part.trim().to_lowercase())
-        .take(count)
-        .collect();
-    if segments.is_empty() {
-        None
-    } else {
-        Some(segments.join("/"))
-    }
 }
 
 fn normalize_app_key(app_name: &str) -> String {
@@ -6787,6 +6765,26 @@ fn should_text_heavy_override(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn calendar_event_urls_do_not_share_a_continuity_anchor() {
+        let hiring = "https://calendar.google.com/calendar/u/0/r/eventedit/onsite-imani-r-spd";
+        let launch = "https://calendar.google.com/calendar/u/0/r/eventedit/ssr-go-no-go";
+        assert_ne!(
+            super::continuity_anchor("Google Chrome", Some(hiring), "Hiring", ""),
+            super::continuity_anchor("Google Chrome", Some(launch), "Launch", "")
+        );
+    }
+
+    #[test]
+    fn continuity_anchor_preserves_query_identity_and_ignores_fragments() {
+        let event_a = "https://calendar.example.com/event?id=alpha";
+        let event_b = "https://calendar.example.com/event?id=beta";
+        let fragment = "https://calendar.example.com/event?id=alpha#details";
+        let anchor = |url| super::continuity_anchor("Google Chrome", Some(url), "Calendar", "");
+        assert_ne!(anchor(event_a), anchor(event_b));
+        assert_eq!(anchor(event_a), anchor(fragment));
+    }
+
     #[tokio::test]
     async fn maintenance_waits_for_idle_and_an_unoccupied_frame() {
         assert!(super::try_idle_maintenance_guard(true, 0.5).is_none());
