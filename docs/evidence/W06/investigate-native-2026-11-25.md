@@ -2,7 +2,7 @@
 
 ## Setup
 
-The current worktree combines GitHub main `58dea7a8` with the uncommitted Investigate port. A debug FNDR app was launched in a separate app bundle with `FNDR_DATA_DIR` pointing at a newly seeded office-PM profile. The profile used the installed MiniLM model and had screen capture paused. The native sidebar reported zero captured frames. The owner's vault was not opened by this app. No cloud model was used by Investigate.
+The initial test combined GitHub main `58dea7a8` with the Investigate port. A debug FNDR app was launched in a separate app bundle with `FNDR_DATA_DIR` pointing at a newly seeded office-PM profile. The profile used the installed MiniLM model and had screen capture paused. The native sidebar reported zero captured frames. The owner's vault was not opened by this app. No cloud model was used by Investigate.
 
 ## Native observations
 
@@ -26,8 +26,20 @@ Before the fix, the automatic maintenance pass merged 13 of 40 seeded rows. Two 
 - `npm test`: 1,060 passed in 136 files. `npm run typecheck`, `npm run build`, and targeted `rustfmt --check` passed. The frontend build reported a large-chunk warning; Rust emitted existing warnings.
 - `make qa-vault`: 12 checks passed against a disposable copy of the owner vault. `make qa-retrieval-check PERSONA=office-pm` passed on a fresh synthetic profile. The latter reported four real queries marked weak and one no-match query marked strong; those counts are reported, not gated.
 
-The app bundle and synthetic profile live under this worktree's ignored `src-tauri/target/` and are machine-local build artifacts. `scripts/demo/run-investigate-demo.sh` supplies the required isolated profile environment when reopening them. Do not open the app bundle directly without that environment. Neither the app nor the uncommitted port is a published release.
+The app bundle and synthetic profile live under this worktree's ignored `src-tauri/target/` and are machine-local build artifacts. `scripts/demo/run-investigate-demo.sh` supplies the required isolated profile environment when reopening them. Do not open the app bundle directly without that environment. The app bundle is not a published release.
 
 ## Maintenance preservation fix
 
-A real-model regression reproduced the loss with two dated memories sharing one URL: reclaim returned one row instead of two. Repair now leaves observations separate and updates only low-signal vectors in place. The same regression passes with a mock embedder in the normal suite and with the installed MiniLM model when run explicitly. Both runs used a real temporary LanceDB store and checked IDs, timestamps, next steps, clean text, retained verbatim and a linked chunk. Old merge checkpoints are not resumed, and already-merged observations cannot be reconstructed by this change. Capture-time merging and retrieval completeness remain separate limits.
+A real-model regression reproduced the loss with two dated memories sharing one URL: reclaim returned one row instead of two. Repair now leaves observations separate and updates only low-signal vectors in place. The same regression passes with a mock embedder in the normal suite and with the installed MiniLM model when run explicitly. Both runs used a real temporary LanceDB store and checked IDs, timestamps, next steps, clean text, retained verbatim, a linked chunk and a live frame. Conditional column-only writes were also tested against a deleted row, an edited row and competing vector updates. A non-finite snapshot vector is skipped. Old merge checkpoints are not resumed, and already-merged observations cannot be reconstructed by this change. Capture-time merging and retrieval completeness remain separate limits.
+
+### Native run after the preservation fix
+
+On the merged candidate, a new capture-paused office-PM profile was seeded with 40 records. The native app used the real MiniLM model. The Smart Reminders case showed 16 memories and three recorded completions before automatic repair. After a subsequent full automatic reclaim, whose native log reported 40 records scanned and completion, the same query again showed 16 memories and three recorded completions. Repair progress recorded 40 processed and zero merged. This verifies the observed synthetic case across that cycle, not every possible capture or a real vault. The older profile remains reduced from its earlier merge and was not rewritten.
+
+Merged-candidate checks: 36 Investigate Rust unit tests, three real-store integration tests, the regular maintenance regression and the real-model maintenance regression passed. Typecheck, frontend build and all 1,052 frontend tests passed. `make qa-vault` passed 12 checks on a disposable vault copy; script tests passed. Broader Rust library runs before and after the branch merge each reported 2,203 passed, six failed and 41 ignored: five unrelated mail-import fixtures dated October 14 fell outside their 30-day window on November 25, and the unrelated file-helper deadline test timed out both in the full run and when run alone. An earlier frontend run also failed the unrelated Notch cancel test; that test passed alone and the full merged-candidate frontend suite passed.
+
+### Final guarded maintenance revision
+
+The final native build repeated the same query after its automatic maintenance completed and returned 16 memories and three recorded completions. Guarded embedding updates preserve concurrent changes; the test uses a real temporary LanceDB store with a mock embedder, and the preservation test also runs separately with the installed model. The final Rust library run reported 2,204 passed, six failed and 41 ignored, including the same five unrelated expired mail fixtures and one file-helper timeout listed above. `make qa-vault` passed all 12 checks after the guarded revision.
+
+The full-table storage rewrite and automatic screenshot-file cleanup are deferred because they can race with user edits, deletion or file references. This can retain legacy screenshots, including files outside the app-owned directories, and reclaim less disk space until a safe cleanup path is implemented. The new guard skips non-finite legacy embeddings instead of aborting the pass. Investigate may also omit validated source-backed statements and matches found only in linked chunks; these limitations are not covered by the synthetic case.

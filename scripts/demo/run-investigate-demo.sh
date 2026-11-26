@@ -2,8 +2,8 @@
 # Open the locally built Investigate demonstration with its synthetic profile.
 set -euo pipefail
 repo="$(cd "$(dirname "$0")/../.." && pwd)"
-profile="$repo/src-tauri/target/investigate-demo-office-pm-v2"
-app="$repo/src-tauri/target/FNDR Investigate Demo Final.app"
+profile="$repo/src-tauri/target/investigate-demo-office-pm-v3"
+app="$repo/src-tauri/target/FNDR Investigate Demo v4.app"
 
 if [[ ! -d "$profile/lancedb" || ! -f "$profile/onboarding.json" || ! -f "$profile/models/all-MiniLM-L6-v2.onnx" ]]; then
   echo "The synthetic Investigate profile or its local model is missing: $profile" >&2

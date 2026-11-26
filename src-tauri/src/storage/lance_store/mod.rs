@@ -1170,6 +1170,125 @@ impl Store {
         Ok(())
     }
 
+    /// Refresh only embeddings when their source fields have not changed.
+    /// An update cannot insert a missing row, so a concurrent forget stays forgotten.
+    pub(crate) async fn refresh_embeddings_if_unchanged(
+        &self,
+        before: &MemoryRecord,
+        after: &MemoryRecord,
+    ) -> Result<bool, Box<dyn std::error::Error>> {
+        if before.id != after.id || before.id.trim().is_empty() {
+            return Err("Invalid maintenance memory id".into());
+        }
+        let quote = |value: &str| format!("'{}'", sql_escape(value));
+        let strings = [
+            ("app_name", &before.app_name),
+            ("window_title", &before.window_title),
+            ("clean_text", &before.clean_text),
+            ("snippet", &before.snippet),
+            ("display_summary", &before.display_summary),
+            ("summary_source", &before.summary_source),
+            ("lexical_shadow", &before.lexical_shadow),
+            ("embedding_text", &before.embedding_text),
+            ("user_intent", &before.user_intent),
+            ("project", &before.project),
+            ("topic", &before.topic),
+            ("workflow", &before.workflow),
+            ("memory_context", &before.memory_context),
+            ("insight_what_happened", &before.insight_what_happened),
+            ("insight_why_mattered", &before.insight_why_mattered),
+            ("insight_what_changed", &before.insight_what_changed),
+            ("insight_context_thread", &before.insight_context_thread),
+        ];
+        let lists = [
+            ("entities", &before.entities),
+            ("search_aliases", &before.search_aliases),
+            ("decisions", &before.decisions),
+            ("errors", &before.errors),
+            ("blockers", &before.blockers),
+            ("todos", &before.todos),
+            ("next_steps", &before.next_steps),
+            ("results", &before.results),
+            ("files_touched", &before.files_touched),
+            ("commands", &before.commands),
+        ];
+        let mut conditions = vec![
+            format!("id = {}", quote(&before.id)),
+            format!("timestamp = {}", before.timestamp),
+            "is_soft_deleted = false".into(),
+        ];
+        conditions.extend(
+            strings
+                .iter()
+                .map(|(name, value)| format!("{name} = {}", quote(value))),
+        );
+        conditions.push(match &before.url {
+            Some(url) => format!("url = {}", quote(url)),
+            None => "url IS NULL".into(),
+        });
+        for (name, values) in lists {
+            if values.is_empty() {
+                conditions.push(format!("array_length({name}) = 0"));
+                continue;
+            }
+            let items = values
+                .iter()
+                .map(|v| quote(v))
+                .collect::<Vec<_>>()
+                .join(", ");
+            conditions.push(format!("{name} = [{items}]"));
+        }
+        let vector = |values: &[f32]| -> Result<String, Box<dyn std::error::Error>> {
+            if values.len() != TEXT_EMBED_DIM as usize || values.iter().any(|v| !v.is_finite()) {
+                return Err("Invalid maintenance embedding".into());
+            }
+            Ok(format!(
+                "[{}]",
+                values
+                    .iter()
+                    .map(|v| format!("{v:?}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ))
+        };
+        let changed = [
+            ("embedding", &before.embedding, &after.embedding),
+            (
+                "snippet_embedding",
+                &before.snippet_embedding,
+                &after.snippet_embedding,
+            ),
+            (
+                "support_embedding",
+                &before.support_embedding,
+                &after.support_embedding,
+            ),
+        ]
+        .into_iter()
+        .filter(|(_, old, new)| old != new)
+        .collect::<Vec<_>>();
+        if changed.is_empty() {
+            return Ok(false);
+        }
+        // SQL cannot compare a non-finite vector safely. Leave this row alone
+        // rather than aborting all later maintenance or writing over a change.
+        if changed
+            .iter()
+            .any(|(_, old, _)| old.iter().any(|v| !v.is_finite()))
+        {
+            tracing::warn!(memory_id = %before.id, "maintenance:skipped_nonfinite_embedding");
+            return Ok(false);
+        }
+        for (name, old, _) in &changed {
+            conditions.push(format!("{name} = {}", vector(old)?));
+        }
+        let mut update = self.table.update().only_if(conditions.join(" AND "));
+        for (name, _, new) in changed {
+            update = update.column(name, vector(new)?);
+        }
+        Ok(update.execute().await?.rows_updated > 0)
+    }
+
     pub async fn add_v5_batch_preserving_ids(
         &self,
         records: &[MemoryRecord],

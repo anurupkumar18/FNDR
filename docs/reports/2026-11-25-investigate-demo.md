@@ -18,4 +18,4 @@ The launcher requires the local demo bundle and profile in this worktree's `src-
 4. Run `the Mars lander budget spreadsheet` to show the no-match result.
 5. If showing places, select **Open 6 places** and then **Not now**. The sample includes fictional paths on external domains. The actual opener was separately tested with a localhost-only fixture.
 
-A fresh seed produced 16 memories and three recorded completions. After FNDR's automatic maintenance merged some same-source memories, the observed case contained 10 memories and one recorded completion. Counts can change as the profile is processed. Present the case as a synthetic demonstration, not as proof of complete long-term recall or real-vault quality.
+The fresh synthetic profile produced 16 memories and three recorded completions before and after automatic repair and reclaim. The earlier maintenance implementation reduced this case to 10 and one; the repair now preserves separate observations. Present this as a synthetic demonstration, not proof of complete recall on a real vault. Capture-time merging and retrieval can still limit what is available.

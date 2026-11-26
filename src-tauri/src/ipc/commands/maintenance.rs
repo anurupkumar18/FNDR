@@ -117,9 +117,6 @@ pub struct StorageReclaimProgress {
     pub timestamp_ms: i64,
 }
 
-const STORAGE_RECLAIM_HEARTBEAT_ITEM_STEP: usize = 72;
-const STORAGE_RECLAIM_HEARTBEAT_MS: u64 = 850;
-const STORAGE_RECLAIM_EMBED_BATCH: usize = 48;
 /// Bound queued source text and 1024-d vectors on the 8 GB-safe profile.
 /// The embedder further splits every text queue by the BGE contract limit (4).
 const V5_REINDEX_PARENT_BATCH_SIZE: usize = 8;
@@ -786,6 +783,9 @@ mod tests {
             content_hash: "early-chunk-hash".into(),
         };
         store.upsert_memory_chunks(&[chunk]).await.unwrap();
+        let frame = store.frames_dir().join("live-frame.png");
+        std::fs::create_dir_all(store.frames_dir()).unwrap();
+        std::fs::write(&frame, b"synthetic frame").unwrap();
         let before = store.list_all_memories().await.unwrap();
         assert_eq!(before.len(), 2);
         assert!(store
@@ -803,6 +803,7 @@ mod tests {
             .await
             .unwrap();
 
+        assert!(frame.exists(), "maintenance must not purge live frames");
         let chunks = store.list_chunks_for_memory("early").await.unwrap();
         assert_eq!(chunks.len(), 1);
         assert_eq!(chunks[0].text, "Original launch evidence");
@@ -830,6 +831,95 @@ mod tests {
                 original.id
             );
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stale_maintenance_write_preserves_deletes_and_edits() {
+        use crate::storage::Store;
+        let dir = tempfile::tempdir().unwrap();
+        let store = tokio::task::block_in_place(|| Store::new(dir.path())).unwrap();
+        let row = |id: &str| MemoryRecord {
+            id: id.into(),
+            timestamp: 1_700_000_000_000,
+            app_name: "Notes".into(),
+            window_title: "Launch".into(),
+            clean_text: "Original launch note".into(),
+            snippet: "Original launch note".into(),
+            summary_source: "fallback".into(),
+            ..Default::default()
+        };
+        store
+            .add_batch_preserving_ids(&[row("removed"), row("edited")])
+            .await
+            .unwrap();
+        let stale = store.list_all_memories().await.unwrap();
+        store.delete_memory_by_id("removed").await.unwrap();
+        let mut edited = store.get_memory_by_id("edited").await.unwrap().unwrap();
+        edited.next_steps = vec!["Keep this new edit".into()];
+        store
+            .replace_memory_preserving_chunks(&edited)
+            .await
+            .unwrap();
+        for before in &stale {
+            let mut after = before.clone();
+            after.embedding = vec![0.1; crate::embedding::EMBEDDING_DIM];
+            assert!(!store
+                .refresh_embeddings_if_unchanged(before, &after)
+                .await
+                .unwrap());
+        }
+        assert!(
+            store.get_memory_by_id("removed").await.unwrap().is_none(),
+            "deleted memory must stay deleted"
+        );
+        assert_eq!(
+            store
+                .get_memory_by_id("edited")
+                .await
+                .unwrap()
+                .unwrap()
+                .next_steps,
+            vec!["Keep this new edit"]
+        );
+        let current = store.get_memory_by_id("edited").await.unwrap().unwrap();
+        let mut replacement = current.clone();
+        replacement.embedding = vec![0.1; crate::embedding::EMBEDDING_DIM];
+        assert!(store
+            .refresh_embeddings_if_unchanged(&current, &replacement)
+            .await
+            .unwrap());
+        let written = store.get_memory_by_id("edited").await.unwrap().unwrap();
+        assert_eq!(written.embedding, replacement.embedding);
+        assert_eq!(written.next_steps, vec!["Keep this new edit"]);
+        let mut competing = current.clone();
+        competing.embedding = vec![0.2; crate::embedding::EMBEDDING_DIM];
+        assert!(!store
+            .refresh_embeddings_if_unchanged(&current, &competing)
+            .await
+            .unwrap());
+        assert_eq!(
+            store
+                .get_memory_by_id("edited")
+                .await
+                .unwrap()
+                .unwrap()
+                .embedding,
+            replacement.embedding
+        );
+        let mut bad = row("nonfinite");
+        bad.embedding[0] = f32::NAN;
+        let mut healed = bad.clone();
+        healed.embedding = vec![0.3; crate::embedding::EMBEDDING_DIM];
+        assert!(!store
+            .refresh_embeddings_if_unchanged(&bad, &healed)
+            .await
+            .unwrap());
+        let mut another = written.clone();
+        another.embedding = vec![0.4; crate::embedding::EMBEDDING_DIM];
+        assert!(store
+            .refresh_embeddings_if_unchanged(&written, &another)
+            .await
+            .unwrap());
     }
 
     #[test]
@@ -1052,6 +1142,7 @@ async fn run_memory_repair_with_embedder(
     let mut embeddings_refreshed = 0usize;
     let mut last_heartbeat = Instant::now();
     for memory in &mut memories {
+        let before = memory.clone();
         let chunking_config = state.config.read().chunking.clone();
         let document = compose_memory_embedding_document(memory, Some(&chunking_config));
         let mut changed = false;
@@ -1063,7 +1154,6 @@ async fn run_memory_repair_with_embedder(
             )]) {
                 if let Some(vector) = vectors.pop() {
                     memory.embedding = vector;
-                    embeddings_refreshed += 1;
                     changed = true;
                 }
             }
@@ -1076,7 +1166,6 @@ async fn run_memory_repair_with_embedder(
             )]) {
                 if let Some(vector) = vectors.pop() {
                     memory.snippet_embedding = vector;
-                    embeddings_refreshed += 1;
                     changed = true;
                 }
             }
@@ -1090,12 +1179,11 @@ async fn run_memory_repair_with_embedder(
                 .collect::<Vec<_>>();
             if let Ok(vectors) = embedder.embed_batch_with_context(&contexts) {
                 memory.support_embedding = mean_pool_embeddings(&vectors);
-                embeddings_refreshed += 1;
                 changed = true;
             }
         }
         if changed {
-            updated.push(memory.clone());
+            updated.push((before, memory.clone()));
         }
         progress.processed += 1;
         if progress.processed.is_multiple_of(75)
@@ -1109,18 +1197,33 @@ async fn run_memory_repair_with_embedder(
     progress.phase = "writing".into();
     progress.timestamp_ms = chrono::Utc::now().timestamp_millis();
     persist_memory_repair_progress(&progress_path, &progress);
-    if let Err(err) = state
-        .store
-        .replace_memories_preserving_chunks(&updated)
-        .await
-    {
-        progress.is_running = false;
-        progress.phase = "error".into();
-        progress.timestamp_ms = chrono::Utc::now().timestamp_millis();
-        persist_memory_repair_progress(&progress_path, &progress);
-        return Err(err.to_string());
+    let mut written = 0usize;
+    for (before, after) in &updated {
+        match state
+            .store
+            .refresh_embeddings_if_unchanged(before, after)
+            .await
+        {
+            Ok(true) => {
+                written += 1;
+                embeddings_refreshed += usize::from(before.embedding != after.embedding)
+                    + usize::from(before.snippet_embedding != after.snippet_embedding)
+                    + usize::from(before.support_embedding != after.support_embedding);
+            }
+            Ok(false) => {}
+            Err(err) => {
+                if written > 0 {
+                    state.invalidate_memory_derived_caches();
+                }
+                progress.is_running = false;
+                progress.phase = "error".into();
+                progress.timestamp_ms = chrono::Utc::now().timestamp_millis();
+                persist_memory_repair_progress(&progress_path, &progress);
+                return Err(err.to_string());
+            }
+        }
     }
-    if !updated.is_empty() {
+    if written > 0 {
         state.invalidate_memory_derived_caches();
     }
     progress.is_running = false;
@@ -1184,34 +1287,6 @@ fn recursive_size(path: &Path) -> u64 {
                 stack.push(child);
             } else if let Ok(meta) = entry.metadata() {
                 total = total.saturating_add(meta.len());
-            }
-        }
-    }
-    total
-}
-
-fn recursive_file_count(path: &Path) -> usize {
-    if !path.exists() {
-        return 0;
-    }
-
-    if path.is_file() {
-        return 1;
-    }
-
-    let mut total = 0usize;
-    let mut stack = vec![path.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let entries = match std::fs::read_dir(&dir) {
-            Ok(entries) => entries,
-            Err(_) => continue,
-        };
-        for entry in entries.flatten() {
-            let child = entry.path();
-            if child.is_dir() {
-                stack.push(child);
-            } else {
-                total = total.saturating_add(1);
             }
         }
     }
@@ -1390,18 +1465,18 @@ async fn reclaim_memory_storage_with_embedder(
     if STORAGE_RECLAIM_RUNNING.swap(true, Ordering::AcqRel) {
         return Err("Storage reclaim is already running".to_string());
     }
-    struct StorageReclaimRunGuard;
-    impl Drop for StorageReclaimRunGuard {
+    struct Guard;
+    impl Drop for Guard {
         fn drop(&mut self) {
             STORAGE_RECLAIM_RUNNING.store(false, Ordering::Release);
         }
     }
-    let _run_guard = StorageReclaimRunGuard;
-
-    let progress_path = storage_reclaim_progress_path(state.as_ref());
+    let _guard = Guard;
+    let path = storage_reclaim_progress_path(state.as_ref());
+    let bytes_before = memory_payload_bytes(state.as_ref());
     let mut progress = StorageReclaimProgress {
         is_running: true,
-        phase: "starting".to_string(),
+        phase: "repairing_prerequisite".into(),
         processed: 0,
         total: 0,
         records_rewritten: 0,
@@ -1413,437 +1488,48 @@ async fn reclaim_memory_storage_with_embedder(
         timestamp_ms: chrono::Utc::now().timestamp_millis(),
     };
     if publish_progress {
-        persist_storage_reclaim_progress(&progress_path, &progress);
+        persist_storage_reclaim_progress(&path, &progress);
     }
-
-    progress.phase = "repairing_prerequisite".to_string();
-    progress.timestamp_ms = chrono::Utc::now().timestamp_millis();
-    if publish_progress {
-        persist_storage_reclaim_progress(&progress_path, &progress);
-    }
-    if let Err(err) = run_memory_repair_with_embedder(state.clone(), embedder).await {
-        progress.is_running = false;
-        progress.phase = "error".to_string();
-        progress.timestamp_ms = chrono::Utc::now().timestamp_millis();
-        if publish_progress {
-            persist_storage_reclaim_progress(&progress_path, &progress);
-        }
-        return Err(err);
-    }
-
-    let should_resume_capture = !state.is_paused.load(Ordering::SeqCst);
-    if should_resume_capture {
-        state.pause();
-    }
-    struct CaptureResumeGuard {
-        state: Arc<AppState>,
-        should_resume: bool,
-    }
-    impl Drop for CaptureResumeGuard {
-        fn drop(&mut self) {
-            if self.should_resume {
-                self.state.resume();
-            }
-        }
-    }
-    let _capture_resume_guard = CaptureResumeGuard {
-        state: state.clone(),
-        should_resume: should_resume_capture,
-    };
-
-    tracing::info!("storage_reclaim:start");
-    progress.phase = "loading".to_string();
-    progress.timestamp_ms = chrono::Utc::now().timestamp_millis();
-    if publish_progress {
-        persist_storage_reclaim_progress(&progress_path, &progress);
-    }
-
-    let reclaim_started = Instant::now();
-    let bytes_before = memory_payload_bytes(state.as_ref());
-    let memories = match state.store.list_all_memories().await {
-        Ok(memories) => memories,
+    // A full-table rewrite and unconditional screenshot deletion can race with
+    // edits, deletes and new captures. Defer that reclamation until it has a
+    // safe reference and concurrency protocol; still repair low-signal vectors.
+    let repair = match run_memory_repair_with_embedder(state.clone(), embedder).await {
+        Ok(summary) => summary,
         Err(err) => {
             progress.is_running = false;
-            progress.phase = "error".to_string();
+            progress.phase = "error".into();
             progress.timestamp_ms = chrono::Utc::now().timestamp_millis();
             if publish_progress {
-                persist_storage_reclaim_progress(&progress_path, &progress);
+                persist_storage_reclaim_progress(&path, &progress);
             }
-            return Err(err.to_string());
+            return Err(err);
         }
     };
-
-    let mut rewritten_memories = Vec::with_capacity(memories.len());
-    let mut changed_flags = Vec::with_capacity(memories.len());
-    let mut records_rewritten = 0usize;
-    let mut screenshot_paths_cleared = 0usize;
-    let mut screenshot_files_deleted = 0usize;
-    let mut embeddings_refreshed = 0usize;
-    let mut snippet_embeddings_refreshed = 0usize;
-    let mut support_embeddings_refreshed = 0usize;
-    let mut chars_before = 0usize;
-    let mut chars_after = 0usize;
-    let mut text_embedding_jobs: Vec<(usize, (String, String, String))> = Vec::new();
-    let mut snippet_embedding_jobs: Vec<(usize, (String, String, String))> = Vec::new();
-    let mut support_embedding_jobs: Vec<(usize, String, String, Vec<String>)> = Vec::new();
-
-    let frames_dir = state.store.frames_dir();
-    let mut external_screenshot_paths: HashSet<PathBuf> = HashSet::new();
-
-    progress.phase = "compacting".to_string();
-    progress.total = memories.len();
-    progress.processed = 0;
-    progress.timestamp_ms = chrono::Utc::now().timestamp_millis();
-    if publish_progress {
-        persist_storage_reclaim_progress(&progress_path, &progress);
-    }
-    let mut last_heartbeat = Instant::now();
-    let heartbeat_interval = Duration::from_millis(STORAGE_RECLAIM_HEARTBEAT_MS);
-
-    for memory in memories {
-        chars_before = chars_before
-            .saturating_add(memory.text.chars().count() + memory.clean_text.chars().count());
-
-        let compacted = compact_memory_record_payload(&memory);
-        let chunking_config = state.config.read().chunking.clone();
-        let document = compose_memory_embedding_document(&compacted, Some(&chunking_config));
-        let mut changed = compacted.text != memory.text
-            || compacted.clean_text != memory.clean_text
-            || compacted.screenshot_path != memory.screenshot_path;
-
-        if let Some(path) = memory.screenshot_path.as_deref() {
-            screenshot_paths_cleared = screenshot_paths_cleared.saturating_add(1);
-            let screenshot_path = PathBuf::from(path);
-            if !screenshot_path.starts_with(&frames_dir) {
-                external_screenshot_paths.insert(screenshot_path);
-            }
-            changed = true;
-        }
-
-        if is_low_signal_embedding(&compacted.embedding) {
-            let embedding_text = document.primary_text.clone();
-            if !embedding_text.is_empty() {
-                text_embedding_jobs.push((
-                    rewritten_memories.len(),
-                    (
-                        memory.app_name.clone(),
-                        memory.window_title.clone(),
-                        embedding_text,
-                    ),
-                ));
-            }
-        }
-
-        let snippet_input = document.snippet_text.clone();
-        if !snippet_input.is_empty() {
-            snippet_embedding_jobs.push((
-                rewritten_memories.len(),
-                (
-                    compacted.app_name.clone(),
-                    compacted.window_title.clone(),
-                    snippet_input,
-                ),
-            ));
-        }
-
-        if is_low_signal_embedding(&compacted.support_embedding) {
-            let support_inputs = document.support_texts.clone();
-            if !support_inputs.is_empty() {
-                support_embedding_jobs.push((
-                    rewritten_memories.len(),
-                    compacted.app_name.clone(),
-                    compacted.window_title.clone(),
-                    support_inputs,
-                ));
-            }
-        }
-
-        chars_after = chars_after
-            .saturating_add(compacted.text.chars().count() + compacted.clean_text.chars().count());
-        rewritten_memories.push(compacted);
-
-        changed_flags.push(changed);
-        if changed {
-            records_rewritten = records_rewritten.saturating_add(1);
-        }
-
-        progress.processed = rewritten_memories.len();
-        progress.records_rewritten = records_rewritten;
-        progress.screenshot_paths_cleared = screenshot_paths_cleared;
-        if progress
-            .processed
-            .is_multiple_of(STORAGE_RECLAIM_HEARTBEAT_ITEM_STEP)
-            || last_heartbeat.elapsed() >= heartbeat_interval
-        {
-            progress.timestamp_ms = chrono::Utc::now().timestamp_millis();
-            if publish_progress {
-                persist_storage_reclaim_progress(&progress_path, &progress);
-            }
-            last_heartbeat = Instant::now();
-        }
-    }
-
-    tracing::info!(
-        "storage_reclaim:compacted records={} rewritten={} text_jobs={} snippet_jobs={} support_jobs={} elapsed_ms={}",
-        rewritten_memories.len(),
-        records_rewritten,
-        text_embedding_jobs.len(),
-        snippet_embedding_jobs.len(),
-        support_embedding_jobs.len(),
-        reclaim_started.elapsed().as_millis()
-    );
-
-    let total_embedding_jobs =
-        text_embedding_jobs.len() + snippet_embedding_jobs.len() + support_embedding_jobs.len();
-    if total_embedding_jobs > 0 {
-        progress.phase = "embedding".to_string();
-        progress.total = total_embedding_jobs;
-        progress.processed = 0;
-        progress.timestamp_ms = chrono::Utc::now().timestamp_millis();
-        if publish_progress {
-            persist_storage_reclaim_progress(&progress_path, &progress);
-        }
-
-        let mut embedded_jobs = 0usize;
-
-        for chunk in text_embedding_jobs.chunks(STORAGE_RECLAIM_EMBED_BATCH) {
-            let contexts = chunk
-                .iter()
-                .map(|(_, context)| context.clone())
-                .collect::<Vec<_>>();
-            match embedder.embed_batch_with_context(&contexts) {
-                Ok(vectors) => {
-                    let vector_count = vectors.len();
-                    for ((record_index, _), vector) in chunk.iter().zip(vectors.into_iter()) {
-                        rewritten_memories[*record_index].embedding = vector;
-                        if !changed_flags[*record_index] {
-                            changed_flags[*record_index] = true;
-                            records_rewritten = records_rewritten.saturating_add(1);
-                        }
-                        embeddings_refreshed = embeddings_refreshed.saturating_add(1);
-                    }
-                    if vector_count != chunk.len() {
-                        tracing::warn!(
-                            "storage_reclaim:text embedding chunk mismatch vectors={} chunk={}",
-                            vector_count,
-                            chunk.len()
-                        );
-                    }
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        "storage_reclaim:text embedding chunk failed ({} items): {}",
-                        chunk.len(),
-                        err
-                    );
-                }
-            }
-
-            embedded_jobs = embedded_jobs.saturating_add(chunk.len());
-            progress.processed = embedded_jobs;
-            progress.records_rewritten = records_rewritten;
-            progress.embeddings_refreshed = embeddings_refreshed;
-            progress.timestamp_ms = chrono::Utc::now().timestamp_millis();
-            if publish_progress {
-                persist_storage_reclaim_progress(&progress_path, &progress);
-            }
-        }
-
-        for chunk in snippet_embedding_jobs.chunks(STORAGE_RECLAIM_EMBED_BATCH) {
-            let contexts = chunk
-                .iter()
-                .map(|(_, context)| context.clone())
-                .collect::<Vec<_>>();
-            match embedder.embed_batch_with_context(&contexts) {
-                Ok(vectors) => {
-                    let vector_count = vectors.len();
-                    for ((record_index, _), vector) in chunk.iter().zip(vectors.into_iter()) {
-                        rewritten_memories[*record_index].snippet_embedding = vector;
-                        if !changed_flags[*record_index] {
-                            changed_flags[*record_index] = true;
-                            records_rewritten = records_rewritten.saturating_add(1);
-                        }
-                        snippet_embeddings_refreshed =
-                            snippet_embeddings_refreshed.saturating_add(1);
-                    }
-                    if vector_count != chunk.len() {
-                        tracing::warn!(
-                            "storage_reclaim:snippet embedding chunk mismatch vectors={} chunk={}",
-                            vector_count,
-                            chunk.len()
-                        );
-                    }
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        "storage_reclaim:snippet embedding chunk failed ({} items): {}",
-                        chunk.len(),
-                        err
-                    );
-                }
-            }
-
-            embedded_jobs = embedded_jobs.saturating_add(chunk.len());
-            progress.processed = embedded_jobs;
-            progress.records_rewritten = records_rewritten;
-            progress.snippet_embeddings_refreshed = snippet_embeddings_refreshed;
-            progress.timestamp_ms = chrono::Utc::now().timestamp_millis();
-            if publish_progress {
-                persist_storage_reclaim_progress(&progress_path, &progress);
-            }
-        }
-
-        for (record_index, app_name, window_title, support_inputs) in support_embedding_jobs {
-            let contexts = support_inputs
-                .into_iter()
-                .map(|text| (app_name.clone(), window_title.clone(), text))
-                .collect::<Vec<_>>();
-            match embedder.embed_batch_with_context(&contexts) {
-                Ok(vectors) => {
-                    rewritten_memories[record_index].support_embedding =
-                        mean_pool_embeddings(&vectors);
-                    if !changed_flags[record_index] {
-                        changed_flags[record_index] = true;
-                        records_rewritten = records_rewritten.saturating_add(1);
-                    }
-                    support_embeddings_refreshed = support_embeddings_refreshed.saturating_add(1);
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        "storage_reclaim:support embedding failed for {} inputs: {}",
-                        contexts.len(),
-                        err
-                    );
-                }
-            }
-
-            embedded_jobs = embedded_jobs.saturating_add(1);
-            progress.processed = embedded_jobs;
-            progress.records_rewritten = records_rewritten;
-            progress.support_embeddings_refreshed = support_embeddings_refreshed;
-            progress.timestamp_ms = chrono::Utc::now().timestamp_millis();
-            if publish_progress {
-                persist_storage_reclaim_progress(&progress_path, &progress);
-            }
-        }
-    }
-
-    if !external_screenshot_paths.is_empty() {
-        progress.phase = "purging_external_files".to_string();
-        progress.total = external_screenshot_paths.len();
-        progress.processed = 0;
-        progress.timestamp_ms = chrono::Utc::now().timestamp_millis();
-        if publish_progress {
-            persist_storage_reclaim_progress(&progress_path, &progress);
-        }
-
-        for path in external_screenshot_paths {
-            if std::fs::remove_file(path).is_ok() {
-                screenshot_files_deleted = screenshot_files_deleted.saturating_add(1);
-            }
-            progress.processed = progress.processed.saturating_add(1);
-            progress.screenshot_files_deleted = screenshot_files_deleted;
-            progress.timestamp_ms = chrono::Utc::now().timestamp_millis();
-            if publish_progress {
-                persist_storage_reclaim_progress(&progress_path, &progress);
-            }
-        }
-    }
-
-    progress.phase = "writing".to_string();
-    progress.total = rewritten_memories.len();
-    progress.processed = 0;
-    progress.records_rewritten = records_rewritten;
-    progress.embeddings_refreshed = embeddings_refreshed;
-    progress.snippet_embeddings_refreshed = snippet_embeddings_refreshed;
-    progress.support_embeddings_refreshed = support_embeddings_refreshed;
-    progress.timestamp_ms = chrono::Utc::now().timestamp_millis();
-    if publish_progress {
-        persist_storage_reclaim_progress(&progress_path, &progress);
-    }
-
-    let write_result = if records_rewritten > 0 {
-        state
-            .store
-            .replace_all_memories_preserving_ids(&rewritten_memories)
-            .await
-    } else {
-        Ok(())
-    };
-    if let Err(err) = write_result {
-        progress.is_running = false;
-        progress.phase = "error".to_string();
-        progress.timestamp_ms = chrono::Utc::now().timestamp_millis();
-        if publish_progress {
-            persist_storage_reclaim_progress(&progress_path, &progress);
-        }
-        return Err(err);
-    }
-
-    progress.processed = rewritten_memories.len();
-    progress.timestamp_ms = chrono::Utc::now().timestamp_millis();
-    if publish_progress {
-        persist_storage_reclaim_progress(&progress_path, &progress);
-    }
-
-    progress.phase = "purging_frames".to_string();
-    progress.total = 1;
-    progress.processed = 0;
-    progress.timestamp_ms = chrono::Utc::now().timestamp_millis();
-    if publish_progress {
-        persist_storage_reclaim_progress(&progress_path, &progress);
-    }
-
-    let frame_files_before = recursive_file_count(&frames_dir);
-    if frames_dir.exists() && std::fs::remove_dir_all(&frames_dir).is_ok() {
-        screenshot_files_deleted = screenshot_files_deleted.saturating_add(frame_files_before);
-    }
-    let _ = std::fs::create_dir_all(&frames_dir);
-
-    progress.processed = 1;
-    progress.screenshot_files_deleted = screenshot_files_deleted;
-    progress.timestamp_ms = chrono::Utc::now().timestamp_millis();
-    if publish_progress {
-        persist_storage_reclaim_progress(&progress_path, &progress);
-    }
-
-    let bytes_after = memory_payload_bytes(state.as_ref());
-
-    tracing::info!(
-        "storage_reclaim:complete scanned={} rewritten={} screenshots_deleted={} bytes_reclaimed={} elapsed_ms={}",
-        rewritten_memories.len(),
-        records_rewritten,
-        screenshot_files_deleted,
-        bytes_before.saturating_sub(bytes_after),
-        reclaim_started.elapsed().as_millis()
-    );
-
     progress.is_running = false;
-    progress.phase = "complete".to_string();
-    progress.total = rewritten_memories.len();
-    progress.processed = rewritten_memories.len();
-    progress.records_rewritten = records_rewritten;
-    progress.screenshot_paths_cleared = screenshot_paths_cleared;
-    progress.screenshot_files_deleted = screenshot_files_deleted;
-    progress.embeddings_refreshed = embeddings_refreshed;
-    progress.snippet_embeddings_refreshed = snippet_embeddings_refreshed;
-    progress.support_embeddings_refreshed = support_embeddings_refreshed;
+    progress.phase = "complete".into();
+    progress.processed = repair.total_after;
+    progress.total = repair.total_before;
+    progress.embeddings_refreshed = repair.embeddings_refreshed;
     progress.timestamp_ms = chrono::Utc::now().timestamp_millis();
     if publish_progress {
-        persist_storage_reclaim_progress(&progress_path, &progress);
+        persist_storage_reclaim_progress(&path, &progress);
     }
-
+    let bytes_after = memory_payload_bytes(state.as_ref());
+    tracing::info!(
+        "storage_reclaim:complete scanned={} history_preserved=true",
+        repair.total_before
+    );
     Ok(StorageReclaimSummary {
-        records_scanned: rewritten_memories.len(),
-        records_rewritten,
-        screenshot_paths_cleared,
-        screenshot_files_deleted,
-        embeddings_refreshed,
-        snippet_embeddings_refreshed,
-        support_embeddings_refreshed,
-        chars_before,
-        chars_after,
-        chars_reclaimed: chars_before.saturating_sub(chars_after),
+        records_scanned: repair.total_before,
+        records_rewritten: 0,
+        screenshot_paths_cleared: 0,
+        screenshot_files_deleted: 0,
+        embeddings_refreshed: repair.embeddings_refreshed,
+        snippet_embeddings_refreshed: 0,
+        support_embeddings_refreshed: 0,
+        chars_before: repair.chars_before,
+        chars_after: repair.chars_after,
+        chars_reclaimed: 0,
         bytes_before,
         bytes_after,
         bytes_reclaimed: bytes_before.saturating_sub(bytes_after),
