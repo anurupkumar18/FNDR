@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-pub(crate) const PIPELINE_VERSION: &str = "retained_source_review_v3";
+pub(crate) const PIPELINE_VERSION: &str = "retained_source_review_v4";
 pub(crate) const LEASE_MS: i64 = 10 * 60 * 1000;
 pub(crate) const MAX_ATTEMPTS: u8 = 3;
 pub(crate) const MAX_BACKOFF_MS: i64 = 30 * 60 * 1000;
@@ -217,6 +217,18 @@ mod tests {
             .unwrap()
             .unwrap();
         (dir, store, before)
+    }
+
+    #[tokio::test]
+    async fn previous_pipeline_checkpoint_is_due_for_new_representation() {
+        let (_dir, store, before) = fixture().await;
+        let claimed = try_claim(&store, &before, 1000).await.unwrap().unwrap();
+        assert!(finish_claim(&store, &claimed, claimed.clone(), WorkOutcome::NoChange, 1001).await.unwrap());
+        let mut row = store.get_memory_by_id(&before.id).await.unwrap().unwrap();
+        let mut work = read_work(&row).unwrap();
+        work.pipeline_version = "retained_source_review_v3".into();
+        write_work(&mut row, &work);
+        assert!(ready(&row, 1002));
     }
 
     #[tokio::test]

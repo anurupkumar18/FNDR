@@ -6,7 +6,7 @@ use crate::{
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::Ordering;
 
 const MAX_SOURCE_CHARS: usize = 4000;
@@ -59,41 +59,74 @@ pub(crate) fn host_source(record: &MemoryRecord) -> Result<Option<SourceInput>, 
             return Err("Unsupported source metadata".into());
         }
     }
-    let mut quotes = Vec::new();
-    let mut provenance = Vec::new();
-    let mut count = 0;
+    let mut components = Vec::new();
     for evidence in crate::inference::extraction_evidence::source_evidence_sets_from_raw(raw) {
+        let mut lines = BTreeMap::<u32, String>::new();
+        let mut refs = Vec::new();
+        let mut source_end = None;
         for statement in &evidence.statements {
-            if quotes.contains(&statement.quote) {
-                continue;
+            let parts = statement.quote.split('\n').collect::<Vec<_>>();
+            let start = statement.line.saturating_sub(2) + 1;
+            let end = start.checked_add(u32::try_from(parts.len().saturating_sub(1)).map_err(|_| "Invalid source window")?)
+                .ok_or("Invalid source window")?;
+            if parts.is_empty() || parts.len() > 3 || end > 4000 || statement.line < start
+                || statement.line > end || end.saturating_sub(statement.line) > 1
+                || (statement.line > 1 && parts.len() < 2)
+                || parts[(statement.line - start) as usize].trim().is_empty()
+            {
+                return Err("Invalid source window".into());
             }
-            let length = statement.quote.chars().count();
-            if count + length + if quotes.is_empty() { 0 } else { 2 } > MAX_SOURCE_CHARS {
-                break;
+            if end == statement.line {
+                if source_end.is_some_and(|prior| prior != end) { return Err("Conflicting source boundaries".into()); }
+                source_end = Some(end);
             }
-            count += length + if quotes.is_empty() { 0 } else { 2 };
-            quotes.push(statement.quote.clone());
-            provenance.push(json!({"source_sha256": evidence.source_sha256, "kind": statement.kind, "line": statement.line, "quote": statement.quote}));
+            for (offset, text) in parts.iter().enumerate() {
+                let line = start.checked_add(u32::try_from(offset).map_err(|_| "Invalid source window")?)
+                    .ok_or("Invalid source window")?;
+                if let Some(previous) = lines.get(&line) {
+                    if previous != text { return Err("Conflicting source windows".into()); }
+                } else {
+                    lines.insert(line, (*text).to_string());
+                }
+            }
+            refs.push((start, end, json!({"kind": statement.kind, "line": statement.line, "quote": statement.quote})));
+        }
+        if source_end.is_some_and(|end| lines.keys().any(|line| *line > end)) {
+            return Err("Conflicting source boundaries".into());
+        }
+        let mut iter = lines.into_iter().peekable();
+        while let Some((start, first)) = iter.next() {
+            let mut end = start;
+            let mut physical_lines = vec![first];
+            while iter.peek().is_some_and(|(line, _)| end.checked_add(1) == Some(*line)) {
+                let (line, text) = iter.next().unwrap();
+                end = line;
+                physical_lines.push(text);
+            }
+            let references = refs.iter().filter(|(first, last, _)| *first <= end && *last >= start)
+                .map(|(_, _, value)| value.clone()).collect::<Vec<_>>();
+            components.push((physical_lines.join("\n"), json!({"source_sha256": evidence.source_sha256, "start": start, "end": end, "lines": physical_lines, "references": references})));
         }
     }
-    if quotes.is_empty() {
-        return Ok(None);
+    let mut selected = Vec::new();
+    let mut provenance = Vec::new();
+    let mut count = 0;
+    for (text, component) in components {
+        let next = text.chars().count() + if selected.is_empty() { 0 } else { 2 };
+        if count + next > MAX_SOURCE_CHARS {
+            if selected.is_empty() { return Err("Source component exceeds budget".into()); }
+            break;
+        }
+        count += next;
+        selected.push(text);
+        provenance.push(component);
     }
-    let text = quotes.join("\n\n");
-    let digest = format!(
-        "{:x}",
-        Sha256::digest(
-            json!({"kind":"host_quotes_v1", "provenance":provenance})
-                .to_string()
-                .as_bytes()
-        )
-    );
-    Ok(Some(SourceInput {
-        kind: "host_quotes_v1",
-        text,
-        digest,
-        captured_at: None,
-    }))
+    if selected.is_empty() { return Ok(None); }
+    let text = selected.join("\n\n");
+    let digest = format!("{:x}", Sha256::digest(
+        json!({"kind":"host_quotes_v2", "components":provenance}).to_string().as_bytes()
+    ));
+    Ok(Some(SourceInput { kind: "host_quotes_v2", text, digest, captured_at: None }))
 }
 
 fn from_entry(
@@ -301,6 +334,87 @@ mod tests {
         .is_some());
     }
 
+    fn evidence(hash: char, statements: Vec<Value>) -> Value {
+        json!({"version":1, "source_sha256":hash.to_string().repeat(64), "statements":statements, "issues":[]})
+    }
+
+    fn reference(line: u32, quote: &str) -> Value {
+        json!({"kind":"observation", "line":line, "quote":quote})
+    }
+
+    #[test]
+    fn overlapping_host_windows_preserve_physical_lines_and_qualifiers() {
+        let record = MemoryRecord { raw_evidence: json!({"source_evidence":evidence('a', vec![
+            reference(1, "cargo test --lib\nMira: Do not ship"),
+            reference(2, "cargo test --lib\nMira: Do not ship\n"),
+            reference(4, "\nPending verification"),
+        ])}).to_string(), ..Default::default() };
+        let result = host_source(&record).unwrap().unwrap();
+        assert_eq!(result.text, "cargo test --lib\nMira: Do not ship\n\nPending verification");
+        assert_eq!(result.text.matches("cargo test --lib").count(), 1);
+        let mut changed = record.clone();
+        let mut raw: Value = serde_json::from_str(&changed.raw_evidence).unwrap();
+        raw["source_evidence"]["statements"][0]["kind"] = json!("intent");
+        changed.raw_evidence = raw.to_string();
+        assert_ne!(result.digest, host_source(&changed).unwrap().unwrap().digest);
+    }
+
+    #[test]
+    fn real_extraction_windows_reconstruct_one_cargo_run() {
+        let input = "$ cargo test --lib\nrunning 12 tests\ntest parser::case ... ok\ntest result: ok";
+        let mut draft = crate::inference::StructuredMemoryExtraction::default();
+        draft.source_refs.intent = vec![json!(1), json!(2)];
+        draft.source_refs.actions = vec![json!(3)];
+        crate::inference::extraction_evidence::finalize_extraction(&mut draft, input);
+        let record = MemoryRecord { raw_evidence: json!({"source_evidence":draft.source_evidence}).to_string(), ..Default::default() };
+        let source = host_source(&record).unwrap().unwrap();
+        assert_eq!(source.text, input);
+        assert_eq!(source.text.matches("$ cargo test --lib").count(), 1);
+        assert_eq!(source.text.matches("running 12 tests").count(), 1);
+    }
+
+    #[test]
+    fn host_windows_retain_distinct_positions_and_snapshots_and_reject_conflicts() {
+        let mut record = MemoryRecord { raw_evidence: json!({
+            "source_evidence":evidence('a', vec![reference(1, "Repeated line\nQualifier"), reference(5, "Previous\nRepeated line\nQualifier")]),
+            "source_evidence_history":[evidence('b', vec![reference(1, "Repeated line\nQualifier")])]
+        }).to_string(), ..Default::default() };
+        let result = host_source(&record).unwrap().unwrap();
+        assert_eq!(result.text.matches("Repeated line").count(), 3);
+        record.raw_evidence = json!({"source_evidence":evidence('a', vec![
+            reference(1, "One\nTwo"), reference(2, "One\nChanged\nThree")
+        ])}).to_string();
+        assert!(host_source(&record).is_err());
+        record.raw_evidence = json!({"source_evidence":evidence('a', vec![reference(3, "only one line")])}).to_string();
+        assert!(host_source(&record).is_err());
+        record.raw_evidence = json!({"source_evidence":evidence('a', vec![reference(1, "end"), reference(3, "later\nline\nlast")])}).to_string();
+        assert!(host_source(&record).is_err());
+        record.raw_evidence = json!({"source_evidence":evidence('a', vec![reference(4001, "before\nafter")])}).to_string();
+        assert!(host_source(&record).is_err());
+    }
+
+    #[test]
+    fn host_windows_use_whole_components_within_budget() {
+        let a = "a".repeat(1000);
+        let b = "b".repeat(1000);
+        let c = "c".repeat(1000);
+        let d = "d".repeat(1000);
+        let record = MemoryRecord { raw_evidence: json!({
+            "source_evidence": evidence('a', vec![reference(1, &a)]),
+            "source_evidence_history": [evidence('b', vec![reference(1, &b)]), evidence('c', vec![reference(1, &c)]), evidence('d', vec![reference(1, &d)])]
+        }).to_string(), ..Default::default() };
+        let result = host_source(&record).unwrap().unwrap();
+        assert_eq!(result.text, format!("{a}\n\n{b}\n\n{c}"));
+        let line = "x".repeat(340);
+        let mut connected = vec![reference(1, &format!("{line}\n{line}"))];
+        for anchor in [4, 6, 8, 10] {
+            connected.push(reference(anchor, &format!("{line}\n{line}\n{line}")));
+        }
+        connected.push(reference(12, &format!("{line}\n{line}")));
+        let too_large = MemoryRecord { raw_evidence: json!({"source_evidence":evidence('a', connected)}).to_string(), ..Default::default() };
+        assert!(host_source(&too_large).is_err());
+    }
+
     #[test]
     fn host_quotes_are_bounded_and_unsupported_metadata_fails_closed() {
         let mut record = MemoryRecord {
@@ -310,7 +424,7 @@ mod tests {
         seed_test_source(&mut record);
         let source = host_source(&record).unwrap().unwrap();
         assert!(source.text.contains("do not ship"));
-        assert_eq!(source.kind, "host_quotes_v1");
+        assert_eq!(source.kind, "host_quotes_v2");
         record.clean_text = "Generated snippet says ship.".into();
         assert_eq!(host_source(&record).unwrap().unwrap(), source);
         let first = source.digest.clone();
