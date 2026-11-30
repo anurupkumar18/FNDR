@@ -28,8 +28,10 @@
 mod backfill;
 mod daily;
 mod inference_provider;
+mod jobs;
 mod pipeline;
 mod queue;
+pub(crate) mod settings;
 mod repair_truncated;
 mod worker;
 
@@ -43,6 +45,7 @@ pub use pipeline::{
     review_one_memory, review_one_memory_with_mode, MemoryReviewOutcome, ReviewError, ReviewInput,
     ReviewProvider, ReviewWriteMode, ReviewedMemory, SameDayCandidate,
 };
+pub use settings::RetryReviewSummary;
 pub use queue::{MemoryReviewJob, MemoryReviewQueue};
 pub use repair_truncated::{
     relabel_activity, repair_record, repair_truncated_summaries, reword_narration, RepairExample,
@@ -82,7 +85,8 @@ pub const MAX_RELATED_MEMORY_IDS: usize = 3;
 /// when the model pipeline lock is already held by capture or by an explicit
 /// IPC call.
 pub fn allows_memory_review_worker(state: &AppState) -> bool {
-    if state.is_paused.load(Ordering::Relaxed)
+    if !state.config.read().memory_review_enabled
+        || state.is_paused.load(Ordering::Relaxed)
         || state.is_incognito.load(Ordering::SeqCst)
         || state.privacy_policy.snapshot().is_err()
     {

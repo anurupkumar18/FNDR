@@ -667,6 +667,7 @@ impl AppState {
     /// relaunch preference.
     pub fn pause(&self) {
         self.is_paused.store(true, Ordering::SeqCst);
+        self.pending_memory_reviews.cancel_active();
         tracing::info!("Capture paused");
     }
 
@@ -691,6 +692,7 @@ impl AppState {
         if paused {
             self.user_capture_paused.store(true, Ordering::SeqCst);
             self.is_paused.store(true, Ordering::SeqCst);
+            self.pending_memory_reviews.cancel_active();
         }
 
         self.state_store

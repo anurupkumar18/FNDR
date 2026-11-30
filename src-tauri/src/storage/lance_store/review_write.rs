@@ -5,6 +5,33 @@ use arrow_array::{BooleanArray, FixedSizeListArray, ListArray, UInt32Array};
 use arrow_schema::DataType;
 
 impl Store {
+    /// A bounded scheduling scan; offsets may shift after compaction. Row claims,
+    /// not this best-effort cursor, determine whether work may run again.
+    pub(crate) async fn scan_review_rows(
+        &self,
+        start_ms: i64,
+        end_ms: i64,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<MemoryRecord>, Box<dyn std::error::Error>> {
+        let mut filters = vec!["is_soft_deleted = false".to_string()];
+        // The pinned SQL planner parses the negated i64 minimum through f64.
+        // Unbounded endpoints need no predicate and avoid that precision loss.
+        if start_ms != i64::MIN { filters.push(format!("timestamp >= {start_ms}")); }
+        if end_ms != i64::MAX { filters.push(format!("timestamp <= {end_ms}")); }
+        let batches: Vec<RecordBatch> = self
+            .table
+            .query()
+            .only_if(filters.join(" AND "))
+            .offset(offset)
+            .limit(limit.min(64))
+            .execute()
+            .await?
+            .try_collect()
+            .await?;
+        Ok(batches.iter().flat_map(batch_to_memory_records).collect())
+    }
+
     /// One Lance UPDATE checks the observed row and changes only revised columns.
     /// It has no insert branch: deletion and competing edits win over stale review.
     pub(crate) async fn replace_review_if_unchanged(

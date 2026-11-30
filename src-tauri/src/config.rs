@@ -797,6 +797,9 @@ pub struct Config {
     pub dedupe_threshold: u32,
     /// Force capture every N seconds even if duplicate
     pub forced_capture_interval: u64,
+    /// Allow bounded background review while this Mac is awake.
+    #[serde(default = "default_true")]
+    pub memory_review_enabled: bool,
     /// Days to retain records
     pub retention_days: u32,
     /// Days to keep imported rows (browser history, files, mail, and so on),
@@ -1390,6 +1393,7 @@ impl Default for Config {
             idle_fps: 0.2,
             dedupe_threshold: 5,
             forced_capture_interval: 60,
+            memory_review_enabled: true,
             retention_days: 7,
             import_retention_days: default_import_retention_days(),
             blocklist: vec![
@@ -1591,6 +1595,18 @@ pub fn fndr_app_data_dir<R: tauri::Runtime>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn memory_review_preference_defaults_on_and_round_trips_off() {
+        let mut config = Config::default();
+        let old = toml::to_string(&config).unwrap().lines()
+            .filter(|line| !line.starts_with("memory_review_enabled"))
+            .collect::<Vec<_>>().join("\n");
+        assert!(toml::from_str::<Config>(&old).unwrap().memory_review_enabled);
+        config.memory_review_enabled = false;
+        let saved = toml::to_string(&config).unwrap();
+        assert!(!toml::from_str::<Config>(&saved).unwrap().memory_review_enabled);
+    }
 
     #[test]
     fn default_config_validates() {

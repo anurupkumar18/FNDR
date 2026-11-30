@@ -856,6 +856,8 @@ fn main() {
             ipc::commands::get_fun_greeting,
             ipc::commands::get_status,
             ipc::commands::get_memory_review_status,
+            ipc::commands::set_memory_review_enabled,
+            ipc::commands::retry_memory_reviews,
             ipc::commands::run_daily_memory_review_cmd,
             ipc::commands::backfill_memory_review,
             // MCP

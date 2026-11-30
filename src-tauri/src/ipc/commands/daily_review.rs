@@ -68,6 +68,30 @@ fn build_provider(
     Ok(Box::new(InferenceReviewProvider::new(inference)))
 }
 
+#[tauri::command]
+pub async fn set_memory_review_enabled(
+    state: State<'_, Arc<AppState>>,
+    enabled: bool,
+) -> Result<crate::memory_review::MemoryReviewWorkerStatus, String> {
+    let state = state.inner().clone();
+    let owner = state.clone();
+    tokio::task::spawn_blocking(move || {
+        crate::memory_review::settings::set_enabled_with_save(&owner, enabled, |next| {
+            next.save().map_err(|e| e.to_string())
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    Ok(crate::memory_review::worker_status(&state))
+}
+
+#[tauri::command]
+pub async fn retry_memory_reviews(
+    state: State<'_, Arc<AppState>>,
+) -> Result<crate::memory_review::RetryReviewSummary, String> {
+    crate::memory_review::settings::retry_failed_reviews(state.inner()).await
+}
+
 #[cfg(test)]
 mod tests {
     //! Argument-marshalling smoke tests. The full pipeline behavior is covered
