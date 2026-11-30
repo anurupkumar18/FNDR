@@ -64,6 +64,27 @@ pub use worker::{
 use crate::AppState;
 use std::sync::atomic::Ordering;
 
+/// Withhold unverified prior descriptions from public raw evidence views.
+pub(crate) fn redact_review_history(raw: &str) -> Option<serde_json::Value> {
+    let mut value: serde_json::Value = serde_json::from_str(raw).ok()?;
+    value.as_object_mut()?.remove("review_history");
+    Some(value)
+}
+
+#[cfg(test)]
+mod history_redaction_tests {
+    #[test]
+    fn malformed_or_non_object_raw_never_falls_back() {
+        assert!(super::redact_review_history(r#"{"review_history":"PRIVATE""#).is_none());
+        assert!(super::redact_review_history(r#""PRIVATE""#).is_none());
+        let value =
+            super::redact_review_history(r#"{"current":"visible","review_history":["PRIVATE"]}"#)
+                .unwrap();
+        assert_eq!(value["current"], "visible");
+        assert!(value.get("review_history").is_none());
+    }
+}
+
 /// Lifecycle status strings. Persisted in `MemoryRecord::enrichment_status`.
 pub const STATUS_PENDING: &str = "pending";
 pub const STATUS_PENDING_VISUAL_SEMANTICS: &str = "pending_visual_semantics";

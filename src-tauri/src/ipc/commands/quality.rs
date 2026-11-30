@@ -218,20 +218,6 @@ fn dedupe_trimmed_strings(values: impl IntoIterator<Item = String>, limit: usize
     out
 }
 
-fn raw_evidence_json(raw_evidence: &str) -> Option<Value> {
-    let trimmed = raw_evidence.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    serde_json::from_str::<Value>(trimmed).ok()
-}
-
-fn inspector_evidence_json(raw: &str) -> Option<Value> {
-    let mut value = raw_evidence_json(raw)?;
-    value.as_object_mut()?.remove("review_history");
-    Some(value)
-}
-
 fn derive_grounding_confidence(memory: &MemoryRecord, evidence: Option<&Value>) -> f32 {
     evidence
         .and_then(|value| {
@@ -720,7 +706,7 @@ async fn memory_debug_inspector(
             })
         })
         .collect();
-    let evidence = inspector_evidence_json(&memory.raw_evidence);
+    let evidence = crate::memory_review::redact_review_history(&memory.raw_evidence);
     let inspector_raw = evidence.as_ref().map(Value::to_string).unwrap_or_default();
     let visual_semantics = evidence.clone().unwrap_or_else(|| serde_json::json!({}));
     let grounding_confidence = derive_grounding_confidence(&memory, evidence.as_ref());
@@ -1694,8 +1680,11 @@ mod tests {
         assert!(!serde_json::to_string(&inspector)
             .unwrap()
             .contains("BLOCKED_NEIGHBOR"));
-        assert!(inspector_evidence_json(r#"{"review_history": "BLOCKED_NEIGHBOR""#).is_none());
-        assert!(inspector_evidence_json(r#""BLOCKED_NEIGHBOR""#).is_none());
+        assert!(crate::memory_review::redact_review_history(
+            r#"{"review_history": "BLOCKED_NEIGHBOR""#
+        )
+        .is_none());
+        assert!(crate::memory_review::redact_review_history(r#""BLOCKED_NEIGHBOR""#).is_none());
     }
 
     #[test]

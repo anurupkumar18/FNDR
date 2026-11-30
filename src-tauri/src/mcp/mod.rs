@@ -3193,10 +3193,13 @@ async fn run_memory_source_evidence(
             "added_by": memory.added_by(),
         });
         if args.include_raw {
+            let raw_evidence = crate::memory_review::redact_review_history(&memory.raw_evidence)
+                .map(|value| value.to_string())
+                .unwrap_or_default();
             row["raw"] = json!({
                 "text": trim_chars(&memory.text, 1200),
                 "clean_text": trim_chars(&memory.clean_text, 1200),
-                "raw_evidence": trim_chars(&memory.raw_evidence, 1500),
+                "raw_evidence": trim_chars(&raw_evidence, 1500),
             });
         }
         memories.push(row);
@@ -4391,6 +4394,45 @@ mod tests {
             memory_context: text.into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn mcp_raw_evidence_withholds_unauthorized_prior_descriptions() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let dir = tempdir().unwrap();
+        let state = related_test_state(dir.path());
+        let mut visible = related_test_record("visible-raw");
+        visible.raw_evidence = json!({"current_marker":"CURRENT_SOURCE",
+            "review_history":[{"previous":{"memory_context":"BLOCKED_NEIGHBOR"}}]})
+        .to_string();
+        runtime
+            .block_on(state.store.add_batch_preserving_ids(&[visible]))
+            .unwrap();
+        let response = runtime
+            .block_on(run_memory_source_evidence(
+                state.clone(),
+                SourceEvidenceArgs {
+                    memory_id: Some("visible-raw".into()),
+                    page_id: None,
+                    limit: 12,
+                    include_raw: true,
+                },
+            ))
+            .unwrap();
+        let rows = response["structuredContent"]["evidence"]
+            .as_array()
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0]["raw"]["raw_evidence"]
+            .as_str()
+            .unwrap()
+            .contains("CURRENT_SOURCE"));
+        assert!(!response.to_string().contains("BLOCKED_NEIGHBOR"));
+        let stored = runtime
+            .block_on(state.store.get_memory_by_id("visible-raw"))
+            .unwrap()
+            .unwrap();
+        assert!(stored.raw_evidence.contains("BLOCKED_NEIGHBOR"));
     }
 
     #[test]
