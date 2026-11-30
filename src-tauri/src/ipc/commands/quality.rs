@@ -915,6 +915,21 @@ async fn persist_quality_repair(
     state.store.replace_review_if_unchanged_admitted(before, &after).await.map_err(|error| error.to_string())
 }
 
+async fn resolve_repair_in_range(
+    state: &AppState,
+    id: &str,
+    stamp: &crate::privacy::policy::PolicyStamp,
+    start: i64,
+    end: i64,
+) -> Result<Option<(MemoryRecord, crate::memory_review::source::SourceInput)>, String> {
+    let resolved = crate::memory_review::source::resolve_state(
+        state, id, stamp, chrono::Utc::now().timestamp_millis(),
+    ).await?;
+    Ok(resolved.filter(|(current, _)| {
+        (start..=end).contains(&current.timestamp) && repair_allowed(state, current, stamp)
+    }))
+}
+
 /// Both manual repair commands share source admission, vector contracts,
 /// retained history and a conditional row update. No full-table snapshot writes.
 async fn repair_quality_range(
@@ -955,8 +970,7 @@ async fn repair_quality_range(
                 continue;
             }
             scanned += 1;
-            let Some((current, source)) = crate::memory_review::source::resolve_state(state, &before.id, &stamp, chrono::Utc::now().timestamp_millis()).await? else { continue; };
-            if !repair_allowed(state, &current, &stamp) { continue; }
+            let Some((current, source)) = resolve_repair_in_range(state, &before.id, &stamp, start, end).await? else { continue; };
             let before = current;
             let mut rebuilt = before.clone();
             if rebuild_context {
@@ -1274,6 +1288,29 @@ mod tests {
             .previews
             .iter()
             .all(|row| matches!(row.memory_id.as_str(), "page-064" | "page-065")));
+    }
+
+    #[test]
+    fn repair_rechecks_current_parent_range_after_snapshot() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let state = inspector_state(dir.path());
+        let mut row = inspector_memory("moving");
+        row.timestamp = 15;
+        runtime.block_on(state.store.add_batch_preserving_ids(&[row])).unwrap();
+        let mut stream = runtime.block_on(state.store.stream_review_rows(10, 20)).unwrap();
+        let snapshot = runtime.block_on(stream.try_next()).unwrap().unwrap();
+        assert_eq!(snapshot[0].timestamp, 15);
+        let stamp = state.privacy_policy.snapshot().unwrap();
+        for (timestamp, admitted) in [(9, false), (10, true), (20, true), (21, false)] {
+            let before = runtime.block_on(state.store.get_memory_by_id("moving")).unwrap().unwrap();
+            let mut moved = before.clone();
+            moved.timestamp = timestamp;
+            runtime.block_on(state.store.delete_memory_by_id("moving")).unwrap();
+            runtime.block_on(state.store.add_batch_preserving_ids(&[moved])).unwrap();
+            let result = runtime.block_on(resolve_repair_in_range(&state, &snapshot[0].id, &stamp, 10, 20)).unwrap();
+            assert_eq!(result.is_some(), admitted, "timestamp {timestamp}");
+        }
     }
 
     #[test]
