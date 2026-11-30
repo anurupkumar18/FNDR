@@ -89,6 +89,8 @@ These carry an "Accepted" status line and still shape the code. They predate the
 
 | 2026-11-30 | Pixel models and MTMD contexts have a lexical native owner; global close covers loading/live text and pixel owners, and explicit installs use a pinned matching 2B bundle while main-only text remains usable. | Leaked static native state; unsafe reclamation or exit bypass; mixing smaller context into ownership; forcing projector installation for text inference | Kunj delegated engineering choices; team review not recorded | [ADR 052](../decisions/052-owned-pixel-runtime.md) |
 
+| 2026-11-30 | Size the pixel owner context from checked token/position demand, reuse equal buckets and drop before grow/shrink; preserve fixed32768 compatibility fallback and unchanged generation semantics. | Fixed capacity, grow-only cache, per-request allocation, idle shrink timer and input/output truncation | Kunj delegated engineering choices; separate measured candidate, team review not recorded | [ADR 056](../decisions/056-pixel-owner-context-sizing.md) |
+
 ## Open: not decided, do not treat as agreed
 
 | Item | State | Where |
