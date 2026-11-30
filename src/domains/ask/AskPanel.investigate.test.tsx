@@ -3,7 +3,7 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { AskPanel } from "./AskPanel";
 import { fndrAnswer, type ComposedAnswer } from "@/shared/ipc/tauri";
 
-vi.mock("@/shared/ipc/tauri", () => ({ fndrAnswer: vi.fn() }));
+vi.mock("@/shared/ipc/tauri", () => ({ fndrAnswer: vi.fn(), fndrAnswerStop: vi.fn().mockResolvedValue(undefined), listenPrivacyPolicyChanges: vi.fn().mockResolvedValue(() => {}) }));
 // The run itself is covered in Investigation.test.tsx; here only the wiring.
 vi.mock("./Investigation", () => ({
     Investigation: ({ goal, onDismiss }: { goal: string; onDismiss: () => void }) => (
