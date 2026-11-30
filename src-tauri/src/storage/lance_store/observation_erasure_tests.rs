@@ -70,3 +70,27 @@ async fn queued_capture_rechecks_original_policy_after_writer_admission() {
     assert_eq!(write.await.unwrap(), 0);
     assert!(store.get_memory_by_id(&row.id).await.unwrap().is_none());
 }
+
+#[tokio::test]
+async fn capture_returns_only_exact_admitted_ids_after_deduplication() {
+    let (_dir, store, mut allowed) = fixture().await;
+    allowed.id = "admitted".into();
+    allowed.clean_text = "Reviewed parser regression coverage for retained native document paths.".into();
+    allowed.text = allowed.clean_text.clone();
+    allowed.display_summary = allowed.clean_text.clone();
+    let mut duplicate = allowed.clone();
+    duplicate.id = "duplicate".into();
+    let mut denied = allowed.clone();
+    denied.id = "denied".into();
+    denied.window_title = "Unrelated forbidden document".into();
+    denied.clean_text = "A different private source rejected at final capture admission.".into();
+    denied.text = denied.clean_text.clone();
+    denied.display_summary = denied.clean_text.clone();
+    let rows = [allowed, duplicate, denied];
+    let ids = store.add_batch_ids_if_admitted(&rows, |row| row.id != "denied").await.unwrap();
+    assert_eq!(ids.len(), 1);
+    assert_ne!(ids[0], "denied");
+    let candidates = rows.iter().map(|row| row.id.clone()).collect::<Vec<_>>();
+    let landed = store.persisted_memory_ids(&candidates).await.unwrap();
+    assert_eq!(landed, ids.into_iter().collect());
+}
