@@ -5354,7 +5354,7 @@ mod tests {
         );
     }
 
-    /// Synthetic memories for the search contract, including a Friday observation.
+    /// Four synthetic memories a few minutes old, for the search contract.
     fn build_seeded_search_state(runtime: &tokio::runtime::Runtime) -> Arc<AppState> {
         std::env::set_var("FNDR_ALLOW_MOCK_EMBEDDER", "1");
         let temp_dir = tempdir().expect("tempdir");
@@ -5410,13 +5410,6 @@ mod tests {
             .embed_batch(&texts)
             .expect("embeddings");
         let now = chrono::Utc::now().timestamp_millis();
-        let friday = crate::context_runtime::query_filters::parse_query_filters(
-            "team lunch on Friday",
-            chrono::Local::now(),
-            &[],
-        )
-        .time
-        .expect("Friday filter");
         let records = rows
             .iter()
             .zip(embeddings)
@@ -5424,11 +5417,7 @@ mod tests {
             .map(
                 |(index, ((id, app, title, text), embedding))| MemoryRecord {
                     id: id.to_string(),
-                    timestamp: if *id == "lunch" {
-                        friday.start_ms
-                    } else {
-                        now - (index as i64 + 1) * 60_000
-                    },
+                    timestamp: now - (index as i64 + 1) * 60_000,
                     app_name: app.to_string(),
                     window_title: title.to_string(),
                     session_id: format!("session-{id}"),
