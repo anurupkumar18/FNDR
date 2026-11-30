@@ -927,6 +927,7 @@ fn main() {
             ipc::commands::resume_work,
             ipc::commands::what_changed_since,
             ipc::commands::mark_thread_seen,
+            ipc::commands::privacy_policy_stamp,
             ipc::commands::calendar_meeting_prep_state,
             ipc::commands::set_calendar_meeting_prep,
             ipc::commands::open_calendar_privacy_settings,

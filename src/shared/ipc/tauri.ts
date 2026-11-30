@@ -249,6 +249,10 @@ export type VerifyOutcome =
 
 export interface PrivacyPolicyStamp { session: string; generation: number }
 
+export function getPrivacyPolicyStamp(): Promise<PrivacyPolicyStamp> {
+    return invoke("privacy_policy_stamp");
+}
+
 export function listenPrivacyPolicyChanges(handler: (stamp: PrivacyPolicyStamp) => void): Promise<() => void> {
     return listen<PrivacyPolicyStamp>("privacy-policy-changed", (event) => handler(event.payload));
 }
