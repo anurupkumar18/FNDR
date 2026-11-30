@@ -87,7 +87,9 @@ function marked(text: string, words: string[]) {
 export function FilePreview({ hit, query = "", onClose }: { hit: FileHit; query?: string; onClose: () => void }) {
     const [image, setImage] = useState<string | null>(null);
     const [failed, setFailed] = useState(false);
-    const [passage, setPassage] = useState<string | null>(null);
+    const [passageResult, setPassageResult] = useState<{ hit: FileHit; text: string } | null>(null);
+    const passage = passageResult?.hit === hit ? passageResult.text : null;
+    const [passageUnavailable, setPassageUnavailable] = useState(false);
     const [clip, setClip] = useState<string | null>(null);
     const [clipState, setClipState] = useState<"idle" | "loading" | "failed">("idle");
     const moment = hitMoment(hit);
@@ -100,16 +102,17 @@ export function FilePreview({ hit, query = "", onClose }: { hit: FileHit; query?
         setFailed(false);
         setClip(null);
         setClipState("idle");
-        setPassage(null);
+        setPassageResult(null);
+        setPassageUnavailable(false);
         if (hasPreview(hit.kind)) {
             filesPreview(hit.path, hit.kind, hitPage(hit), moment)
                 .then((url) => live && setImage(url))
                 .catch(() => live && setFailed(true));
         }
         if (textual) {
-            filesPassage(hit.path, hit.segment_id)
-                .then((text) => live && setPassage(text))
-                .catch(() => undefined);
+            filesPassage(hit.path, hit.segment_id, hit.provenance)
+                .then((text) => { if (live) { setPassageResult(text === null ? null : { hit, text }); setPassageUnavailable(text === null); } })
+                .catch(() => { if (live) setPassageUnavailable(true); });
         }
         return () => {
             live = false;
@@ -182,7 +185,10 @@ export function FilePreview({ hit, query = "", onClose }: { hit: FileHit; query?
             ) : passage ? (
                 <p className="file-preview-text">{marked(passage, words)}</p>
             ) : null}
-            {failed && !passage && !playable && (
+            {textual && passageUnavailable && (
+                <p className="file-preview-text">This passage is no longer available. Search again for the current file.</p>
+            )}
+            {failed && !passage && !playable && !textual && (
                 <p className="file-preview-text">
                     {hit.excerpt ? excerptParts(hit.excerpt).map((part) => part.text).join("") : "No preview for this file."}
                 </p>
@@ -198,7 +204,7 @@ export function FilePreview({ hit, query = "", onClose }: { hit: FileHit; query?
                 </button>
                 <span>{fileDetails(hit)}</span>
                 <span className="file-preview-why">{matchReason(hit)}</span>
-                {hit.excerpt && hit.kind !== "code" && !passage && (
+                {hit.excerpt && !textual && !passage && (
                     <span className="file-preview-excerpt">
                         {excerptParts(hit.excerpt).map((part, index) =>
                             part.marked ? <mark key={index}>{part.text}</mark> : <span key={index}>{part.text}</span>,

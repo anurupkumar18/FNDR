@@ -6,6 +6,18 @@ export type FileKind = "screenshot" | "image" | "pdf" | "doc" | "audio" | "video
 export type SegmentKind =
     | "name" | "image" | "ocr" | "page" | "page_image" | "chunk" | "audio" | "frame" | "lines" | "cells";
 
+export interface FileEvidenceProvenance {
+    contract_version: number;
+    source_namespace: string;
+    resource_id: string;
+    revision: Record<string, unknown>;
+    observation_id: string;
+    observed_at_ms: number;
+    acquisition: string;
+    anchor: Record<string, unknown>;
+    dependencies: unknown[];
+}
+
 export interface FileHit {
     path: string;
     kind: FileKind;
@@ -17,6 +29,8 @@ export interface FileHit {
     keyword_rank: number | null;
     segment: SegmentKind;
     segment_id: number;
+    provenance?: FileEvidenceProvenance | null;
+    evidence_availability?: "unknown_legacy" | "current_only";
     /** PDF page, or seconds into a recording or video. */
     loc: number | null;
     loc_end: number | null;
@@ -35,6 +49,7 @@ export interface FilesSearchResult {
     strong: number;
     /** False when the search used words only. */
     meaning: boolean;
+    semantic_status?: "words_only" | "ready" | "index_contract_unknown" | "helper_contract_mismatch" | "helper_unavailable";
 }
 
 export type FilesState =
@@ -243,8 +258,8 @@ export function filesOpenPrivacySettings(): Promise<void> {
 }
 
 /** The text a hit matched in: a page, a stretch of a document, the lines of code. */
-export function filesPassage(path: string, segmentId: number): Promise<string | null> {
-    return invoke("files_passage", { path, segmentId });
+export function filesPassage(path: string, segmentId: number, provenance?: FileEvidenceProvenance | null): Promise<string | null> {
+    return invoke("files_passage", { path, segmentId, provenance: provenance ?? null });
 }
 
 /** A stretch of a recording or video from `seconds`, as a data URL to play. */

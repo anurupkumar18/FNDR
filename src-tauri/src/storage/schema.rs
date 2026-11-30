@@ -1202,6 +1202,68 @@ pub enum PrivacyClass {
     Ephemeral,
 }
 
+/// Identity metadata only. Permission and availability must be resolved against
+/// the current source and policy each time evidence is used.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EvidenceProvenance {
+    pub contract_version: u32,
+    pub source_namespace: String,
+    pub resource_id: String,
+    pub revision: EvidenceRevision,
+    pub observation_id: String,
+    pub observed_at_ms: i64,
+    pub acquisition: String,
+    pub anchor: EvidenceAnchor,
+    #[serde(default)]
+    pub dependencies: Vec<EvidenceDependency>,
+}
+
+/// A digest identifies only the explicitly named input, not a source's truth.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum EvidenceRevision {
+    FileBytesSha256 {
+        digest: String,
+    },
+    ExtractionTextSha256 {
+        digest: String,
+        extractor_contract: String,
+        input_scope: String,
+    },
+    ExtractionObservation {
+        observation_id: String,
+        extractor_contract: String,
+        coverage: String,
+    },
+}
+
+/// Coordinate basis belongs to a versioned extraction, not to an assumed
+/// current copy of the source.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum EvidenceAnchor {
+    SourceLines {
+        version: u32,
+        first: u32,
+        last: u32,
+    },
+    FileSegment {
+        version: u32,
+        segment_kind: String,
+        coordinate_basis: String,
+        start: Option<String>,
+        end: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EvidenceDependency {
+    pub source_namespace: String,
+    pub resource_id: String,
+    pub revision: EvidenceRevision,
+    pub observation_id: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct EvidenceRef {
     pub id: String,
@@ -1215,6 +1277,41 @@ pub struct EvidenceRef {
     pub timestamp: i64,
     #[serde(default)]
     pub privacy_class: PrivacyClass,
+    /// Missing on legacy evidence; absence never asserts an exact revision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<EvidenceProvenance>,
+}
+
+#[cfg(test)]
+mod evidence_contract_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_evidence_has_unknown_provenance() {
+        let evidence: EvidenceRef =
+            serde_json::from_str(r#"{"id":"e","source_type":"screen","source_id":"m"}"#).unwrap();
+        assert!(evidence.provenance.is_none());
+        assert!(serde_json::to_value(evidence)
+            .unwrap()
+            .get("provenance")
+            .is_none());
+    }
+
+    #[test]
+    fn extraction_digest_declares_its_bounded_input() {
+        let revision = EvidenceRevision::ExtractionTextSha256 {
+            digest: "abc".into(),
+            extractor_contract: "memory-extraction-v1".into(),
+            input_scope: "first_4000_characters".into(),
+        };
+        let value = serde_json::to_value(&revision).unwrap();
+        assert_eq!(value["kind"], "extraction_text_sha256");
+        assert_eq!(value["input_scope"], "first_4000_characters");
+        assert_eq!(
+            serde_json::from_value::<EvidenceRevision>(value).unwrap(),
+            revision
+        );
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

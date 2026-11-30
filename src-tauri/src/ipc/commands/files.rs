@@ -671,16 +671,22 @@ pub async fn files_open_privacy_settings() -> Result<(), String> {
 
 /// The text a hit matched in, for the preview: a page, a stretch of a document, lines of code.
 #[tauri::command]
-pub async fn files_passage(path: String, segment_id: i64) -> Result<Option<String>, String> {
+pub async fn files_passage(
+    path: String,
+    segment_id: i64,
+    provenance: Option<crate::storage::schema::EvidenceProvenance>,
+) -> Result<Option<String>, String> {
     let service = service()?;
     tauri::async_runtime::spawn_blocking(move || {
-        service.passage(&path, segment_id).map(|text| {
-            const MOST: usize = 6000;
-            match text.char_indices().nth(MOST) {
-                Some((cut, _)) => format!("{}…", &text[..cut]),
-                None => text,
-            }
-        })
+        service
+            .passage(&path, segment_id, provenance.as_ref())
+            .map(|text| {
+                const MOST: usize = 6000;
+                match text.char_indices().nth(MOST) {
+                    Some((cut, _)) => format!("{}…", &text[..cut]),
+                    None => text,
+                }
+            })
     })
     .await
     .map_err(|error| error.to_string())

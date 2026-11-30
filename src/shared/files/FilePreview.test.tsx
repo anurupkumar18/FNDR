@@ -60,7 +60,14 @@ describe("FilePreview", () => {
         const pdf = hit({ path: "/synthetic/lease.pdf", kind: "pdf", segment: "page", loc: 3 });
         render(<FilePreview hit={pdf} query="written notice" onClose={() => undefined} />);
         expect(await screen.findByText(/Either party may end the lease/)).toBeInTheDocument();
-        expect(files.filesPassage).toHaveBeenCalledWith(pdf.path, pdf.segment_id);
+        expect(files.filesPassage).toHaveBeenCalledWith(pdf.path, pdf.segment_id, pdf.provenance);
+    });
+
+    it("does not show a stale excerpt when the passage cannot be resolved", async () => {
+        const old = hit({ path: "/synthetic/old.md", kind: "doc", segment: "chunk", excerpt: "stale confidential text" });
+        render(<FilePreview hit={old} onClose={() => undefined} />);
+        expect(await screen.findByText("This passage is no longer available. Search again for the current file.")).toBeInTheDocument();
+        expect(screen.queryByText("stale confidential text")).not.toBeInTheDocument();
     });
 
     it("shows code with line numbers and the line it opens at", async () => {

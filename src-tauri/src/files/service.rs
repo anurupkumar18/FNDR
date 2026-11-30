@@ -31,6 +31,9 @@ use std::time::{Duration, Instant};
 
 /// Files read per batch before the worker looks at holds and settings again.
 const BATCH: usize = 4;
+/// Pinned model and preprocessing space for Files, not the memory vector space.
+const VECTOR_CONTRACT: &str =
+    "embeddinggemma2-bfcd298-q8-text2188ac1d-media-c4a8a526-vector1-dim768-l2-prompts1";
 /// A sync this long after the last change the watcher saw.
 const QUIET: Duration = Duration::from_secs(3);
 /// How often an idle worker looks around anyway.
@@ -143,6 +146,17 @@ pub struct FilesSearch {
     pub strong: usize,
     /// False when the search used words only (no model yet, or it would not start).
     pub meaning: bool,
+    pub semantic_status: SemanticStatus,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SemanticStatus {
+    WordsOnly,
+    Ready,
+    IndexContractUnknown,
+    HelperContractMismatch,
+    HelperUnavailable,
 }
 
 #[derive(Default)]
@@ -189,6 +203,23 @@ pub struct FilesService {
     watcher: Mutex<Option<(Vec<PathBuf>, notify::RecommendedWatcher)>>,
     programs: Programs,
     hooks: Hooks,
+}
+
+fn known_vector_contract(path: &Path) -> bool {
+    use rusqlite::OptionalExtension;
+    rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .and_then(|db| {
+            db.query_row(
+                "SELECT value FROM meta WHERE key = 'vector_contract'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+        })
+        .ok()
+        .flatten()
+        .as_deref()
+        == Some(VECTOR_CONTRACT)
 }
 
 impl FilesService {
@@ -470,7 +501,15 @@ impl FilesService {
 
     /// The text a hit matched in (a page, a stretch of a document, the lines
     /// of code), when segment `segment` is the file at `path`'s.
-    pub fn passage(&self, path: &str, segment: i64) -> Option<String> {
+    pub fn passage(
+        &self,
+        path: &str,
+        segment: i64,
+        provenance: Option<&crate::storage::schema::EvidenceProvenance>,
+    ) -> Option<String> {
+        let provenance =
+            provenance.filter(|p| p.contract_version == 1 && p.dependencies.is_empty())?;
+        let revision = serde_json::to_string(&provenance.revision).ok()?;
         [self.index_file(), self.code_index_file()]
             .iter()
             .enumerate()
@@ -478,19 +517,28 @@ impl FilesService {
             .filter_map(|(side, file)| FilesStore::open(file).ok().map(|store| (side, store)))
             .find_map(|(side, store)| {
                 if !self.source_is_current(&store, path, side == 1) { return None; }
-                let owner: Option<String> = store
-                    .db
-                    .query_row(
-                        "SELECT f.path FROM segments s JOIN files f ON f.id = s.file WHERE s.id = ?",
-                        [segment],
-                        |row| row.get(0),
-                    )
-                    .ok();
-                if owner.as_deref() != Some(path) {
-                    return None;
-                }
-                let text = searcher::segment_text(&store, segment).ok().flatten();
-                self.source_is_current(&store, path, side == 1).then_some(text).flatten()
+                let found: Option<(String, String, Option<f64>, Option<f64>)> = store.db.query_row(
+                    "SELECT coalesce(fts.original, fts.body), s.kind, s.loc, s.loc_end
+                     FROM segments s JOIN fts ON fts.rowid = s.id
+                     JOIN files f ON f.id = s.file
+                     JOIN observations o ON o.id = s.observation_id AND o.file = f.id
+                     JOIN meta m ON m.key = 'index_namespace'
+                     WHERE s.id = ? AND f.path = ? AND f.resource_uuid = ? AND m.value = ?
+                       AND o.id = ? AND o.revision_json = ? AND o.observed_at_ms = ? AND o.acquisition = ?",
+                    rusqlite::params![segment, path, provenance.resource_id, provenance.source_namespace,
+                        provenance.observation_id, revision, provenance.observed_at_ms, provenance.acquisition],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                ).ok();
+                let (text, kind, start, end) = found?;
+                let expected = crate::storage::schema::EvidenceAnchor::FileSegment {
+                    version: 1,
+                    segment_kind: kind,
+                    coordinate_basis: "files_index_segment".into(),
+                    start: start.map(|value| value.to_string()),
+                    end: end.map(|value| value.to_string()),
+                };
+                if provenance.anchor != expected { return None; }
+                self.source_is_current(&store, path, side == 1).then_some(text)
             })
     }
 
@@ -520,6 +568,7 @@ impl FilesService {
             hits: Vec::new(),
             strong: 0,
             meaning: false,
+            semantic_status: SemanticStatus::WordsOnly,
         };
         if !self.settings.read().enabled {
             return Ok(nothing());
@@ -540,10 +589,18 @@ impl FilesService {
         }
         // A model startup or query may take seconds. Words-only requests
         // must still reach the index while the helper is busy.
-        let vector = if words_only {
-            None
+        let (mut vector, mut semantic_status) = if words_only {
+            (None, SemanticStatus::WordsOnly)
+        } else if !known_vector_contract(&file) {
+            (None, SemanticStatus::IndexContractUnknown)
         } else {
-            self.query_vector(text, code)
+            match self.query_vector(text, code) {
+                Ok(vector) => (Some(vector), SemanticStatus::Ready),
+                Err(error) if error.contains("vector contract") => {
+                    (None, SemanticStatus::HelperContractMismatch)
+                }
+                Err(_) => (None, SemanticStatus::HelperUnavailable),
+            }
         };
         let mut side = self.search_side.lock();
         // Consent or the index may have changed while inference was waiting.
@@ -583,6 +640,17 @@ impl FilesService {
             ..SearchOptions::default()
         };
         let index = &side.indexes[usize::from(code)];
+        let store = index.store.as_ref().expect("opened above");
+        if vector.is_some()
+            && store
+                .meta("vector_contract")
+                .map_err(|error| error.to_string())?
+                .as_deref()
+                != Some(VECTOR_CONTRACT)
+        {
+            vector = None;
+            semantic_status = SemanticStatus::IndexContractUnknown;
+        }
         let (searcher, _) = index.searcher.as_ref().expect("loaded above");
         let store = index.store.as_ref().expect("opened above");
         let mut hits = searcher
@@ -594,42 +662,52 @@ impl FilesService {
             hits,
             strong,
             meaning: vector.is_some(),
+            semantic_status,
         })
     }
 
     /// The query's vector from a text-only helper, started on first use. `None`
     /// (words only) when the model or the helper is missing or fails.
-    fn query_vector(&self, text: &str, code: bool) -> Option<Vec<f32>> {
+    fn query_vector(&self, text: &str, code: bool) -> Result<Vec<f32>, String> {
         let mut side = self.query_side.lock();
         if !self.settings.read().enabled {
-            return None;
+            return Err("Files disabled".into());
         }
         side.last_used = Some(Instant::now());
         if side.helper.is_none() {
-            let program = self.programs.helper.as_ref()?;
+            let program = self
+                .programs
+                .helper
+                .as_ref()
+                .ok_or("Files helper unavailable")?;
             let text_model = self.model_dir().join(model::TEXT.name);
             if !text_model.is_file() {
-                return None;
+                return Err("Files model unavailable".into());
             }
             match FilesHelper::start(program, &text_model, None) {
                 Ok(helper) => side.helper = Some(helper),
                 Err(error) => {
                     tracing::warn!("Files search runs on words only: {error}");
-                    return None;
+                    return Err(error);
                 }
             }
         }
         // Helper startup can outlive a settings change too.
         if !self.settings.read().enabled {
             side.helper = None;
-            return None;
+            return Err("Files disabled".into());
         }
-        let vector = match side.helper.as_mut()?.embed_query(text, code) {
-            Ok(vector) => Some(vector),
+        let vector = match side
+            .helper
+            .as_mut()
+            .expect("started above")
+            .embed_query(text, code)
+        {
+            Ok(vector) => Ok(vector),
             Err(error) => {
                 tracing::warn!("Files search query embedding failed: {error}");
                 side.helper = None; // started again next time
-                None
+                Err(error)
             }
         };
         side.last_used = Some(Instant::now());
@@ -806,6 +884,21 @@ impl FilesService {
             };
             *tools = Some((helper, reader));
         }
+        let contract = store
+            .meta("vector_contract")
+            .map_err(|error| error.to_string())?;
+        if contract.as_deref() != Some(VECTOR_CONTRACT) {
+            if counts.vectors > 0 || contract.is_some() {
+                self.set_status(
+                    FilesState::Error,
+                    Some("Files index needs a rebuild for its vector contract".into()),
+                );
+                return Ok(false);
+            }
+            store
+                .set_meta("vector_contract", VECTOR_CONTRACT)
+                .map_err(|error| error.to_string())?;
+        }
         self.set_status(FilesState::Indexing, None);
         // Recheck the next batch after helper startup, which can take seconds.
         let pending = if counts.pending > 0 {
@@ -841,7 +934,7 @@ impl FilesService {
         .map_err(|error| error.to_string())?;
         self.generation.fetch_add(1, Ordering::SeqCst);
         // Kinds no reader here can open stay queued; when that is all that is left, stop.
-        let progressed = run.done + run.partial + run.skipped + run.failed > 0;
+        let progressed = run.done + run.partial + run.skipped + run.failed + run.retry > 0;
         if !progressed {
             self.set_status(
                 FilesState::Idle,
@@ -1380,12 +1473,66 @@ mod tests {
             .unwrap();
         wait_for(&service, FilesState::Idle);
         let hit = service.search("K7Q2LM", None, 10, false).unwrap().hits[0].clone();
-        let text = service.passage(&hit.path, hit.segment_id).unwrap();
+        let text = service
+            .passage(&hit.path, hit.segment_id, hit.provenance.as_ref())
+            .unwrap();
         assert!(text.contains("K7Q2LM"), "{text}");
         assert_eq!(
-            service.passage("/elsewhere/invoice.md", hit.segment_id),
+            service.passage(
+                "/elsewhere/invoice.md",
+                hit.segment_id,
+                hit.provenance.as_ref()
+            ),
             None
         );
+        service.stop();
+    }
+
+    #[test]
+    fn reused_segment_id_never_resolves_a_stale_passage() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = documents(dir.path());
+        let (service, _) = service(dir.path(), None);
+        service
+            .set_settings(FilesSettings {
+                enabled: true,
+                folders: vec![folder.to_string_lossy().into()],
+                ..FilesSettings::default()
+            })
+            .unwrap();
+        wait_for(&service, FilesState::Idle);
+        let hit = service.search("K7Q2LM", None, 10, true).unwrap().hits[0].clone();
+        let provenance = hit.provenance.as_ref().expect("indexed observation");
+        assert!(service
+            .passage(&hit.path, hit.segment_id, Some(provenance))
+            .is_some());
+        let store = FilesStore::open(&service.index_file()).unwrap();
+        let file: i64 = store
+            .db
+            .query_row("SELECT id FROM files WHERE path = ?", [&hit.path], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        store.clear_segments(file).unwrap();
+        store
+            .db
+            .execute(
+                "UPDATE files SET resource_uuid = ? WHERE id = ?",
+                rusqlite::params![uuid::Uuid::new_v4().to_string(), file],
+            )
+            .unwrap();
+        store.db.execute("INSERT INTO segments(id, file, kind, modality, loc) VALUES(?, ?, 'chunk', 'none', 1)", rusqlite::params![hit.segment_id, file]).unwrap();
+        store
+            .db
+            .execute(
+                "INSERT INTO fts(rowid, name, body) VALUES(?, '', 'unrelated replacement')",
+                [hit.segment_id],
+            )
+            .unwrap();
+        assert!(service
+            .passage(&hit.path, hit.segment_id, Some(provenance))
+            .is_none());
+        assert!(service.passage(&hit.path, hit.segment_id, None).is_none());
         service.stop();
     }
 
@@ -1479,7 +1626,9 @@ mod tests {
         settings.enabled = false;
         service.set_settings(settings.clone()).unwrap();
         assert!(!service.is_indexed(&hit.path));
-        assert!(service.passage(&hit.path, hit.segment_id).is_none());
+        assert!(service
+            .passage(&hit.path, hit.segment_id, hit.provenance.as_ref())
+            .is_none());
         settings.enabled = true;
         settings.paused = true;
         settings.excluded_types = "md".into();
@@ -1494,7 +1643,9 @@ mod tests {
         service.set_settings(settings).unwrap();
         std::fs::remove_file(&hit.path).unwrap();
         assert!(!service.is_indexed(&hit.path));
-        assert!(service.passage(&hit.path, hit.segment_id).is_none());
+        assert!(service
+            .passage(&hit.path, hit.segment_id, hit.provenance.as_ref())
+            .is_none());
         service.stop();
     }
 
