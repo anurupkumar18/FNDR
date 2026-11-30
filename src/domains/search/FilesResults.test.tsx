@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 
 const fileMocks = vi.hoisted(() => ({
     filesSearch: vi.fn(),
@@ -38,7 +38,55 @@ describe("FilesResults", () => {
         fileMocks.filesQuickLook.mockImplementation((path?: string) => Promise.resolve(Boolean(path)));
     });
 
-    afterEach(() => cleanup());
+    afterEach(() => {
+        cleanup();
+        vi.useRealTimers();
+    });
+
+    it("shows words immediately, debounces meaning, and reuses All and Code results", async () => {
+        vi.useFakeTimers();
+        const view = render(<FilesResults query="lease" />);
+        await act(async () => undefined);
+        expect(screen.getByRole("option", { name: /lease\.pdf/ })).toBeInTheDocument();
+        expect(fileMocks.filesSearch.mock.calls).toEqual([
+            ["lease", undefined, 40, true],
+            ["code: lease", undefined, 40, true],
+        ]);
+
+        view.rerender(<FilesResults query="lease notes" />);
+        await act(async () => undefined);
+        await act(async () => vi.advanceTimersByTime(249));
+        expect(fileMocks.filesSearch.mock.calls.every((call) => call[3] === true)).toBe(true);
+        await act(async () => vi.advanceTimersByTime(1));
+        expect(fileMocks.filesSearch.mock.calls.filter((call) => call[3] !== true)).toEqual([
+            ["lease notes", undefined, 40],
+            ["code: lease notes", undefined, 40],
+        ]);
+
+        fireEvent.click(screen.getByRole("tab", { name: /Code/ }));
+        await act(async () => vi.advanceTimersByTime(250));
+        expect(fileMocks.filesSearch).toHaveBeenCalledTimes(6);
+    });
+
+    it("searches the selected kind independently of the truncated All list", async () => {
+        vi.useFakeTimers();
+        fileMocks.filesSearch.mockImplementation((_query: string, kinds?: string[]) => Promise.resolve({
+            hits: kinds?.includes("pdf")
+                ? [hit("/d/filtered-only.pdf", "pdf", "page", 7)]
+                : [hit("/d/lease.pdf", "pdf", "page", 3)],
+            strong: 1,
+            meaning: true,
+        }));
+        render(<FilesResults query="lease" />);
+        await act(async () => undefined);
+        fireEvent.click(screen.getByRole("tab", { name: "PDFs 1" }));
+        await act(async () => undefined);
+        expect(fileMocks.filesSearch).toHaveBeenLastCalledWith("lease", ["pdf"], 40, true);
+        expect(screen.getByRole("option", { name: /filtered-only\.pdf/ })).toHaveTextContent("p. 7");
+        expect(screen.getByRole("tab", { name: "All 1" })).toBeInTheDocument();
+        await act(async () => vi.advanceTimersByTime(250));
+        expect(fileMocks.filesSearch).toHaveBeenLastCalledWith("lease", ["pdf"], 40);
+    });
 
     it("shows pictures as a grid and other files as a list, and acts on them", async () => {
         render(<FilesResults query="dog lease" />);
@@ -58,9 +106,9 @@ describe("FilesResults", () => {
         expect(screen.getByRole("tab", { name: "PDFs 1" })).toBeInTheDocument();
         expect(screen.queryByRole("tab", { name: /Videos/ })).not.toBeInTheDocument();
         fireEvent.click(screen.getByRole("tab", { name: "PDFs 1" }));
-        await waitFor(() => expect(fileMocks.filesSearch).toHaveBeenLastCalledWith("lease", ["pdf"], 40));
+        await waitFor(() => expect(fileMocks.filesSearch).toHaveBeenCalledWith("lease", ["pdf"], 40, true));
         fireEvent.keyDown(screen.getByRole("region", { name: "Files" }), { key: "8", metaKey: true });
-        await waitFor(() => expect(fileMocks.filesSearch).toHaveBeenLastCalledWith("code: lease", undefined, 40));
+        await waitFor(() => expect(screen.getByRole("tab", { name: /Code/ })).toHaveAttribute("aria-selected", "true"));
     });
 
     it("adds nothing to a search that found no files", async () => {
@@ -97,13 +145,14 @@ describe("FilesResults", () => {
 
     it("takes the filter Quick Find handed over", async () => {
         render(<FilesResults query="lease" opened={{ query: "lease", kinds: ["pdf"] }} />);
-        await waitFor(() => expect(fileMocks.filesSearch).toHaveBeenCalledWith("lease", ["pdf"], 40));
+        await waitFor(() => expect(fileMocks.filesSearch).toHaveBeenCalledWith("lease", ["pdf"], 40, true));
     });
 
     it("honors typed code and file scopes as well as filter clicks", async () => {
         const view = render(<FilesResults query="code: refreshAccessToken" />);
-        await waitFor(() => expect(fileMocks.filesSearch).toHaveBeenLastCalledWith("code: refreshAccessToken", undefined, 40));
+        await waitFor(() => expect(screen.getByRole("tab", { name: /Code/ })).toHaveAttribute("aria-selected", "true"));
         view.rerender(<FilesResults query="file: lease" />);
-        await waitFor(() => expect(fileMocks.filesSearch).toHaveBeenLastCalledWith("lease", undefined, 40));
+        await waitFor(() => expect(fileMocks.filesSearch).toHaveBeenCalledWith("lease", undefined, 40, true));
+        expect(screen.getByRole("tab", { name: /All/ })).toHaveAttribute("aria-selected", "true");
     });
 });

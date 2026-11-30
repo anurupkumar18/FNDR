@@ -4,6 +4,7 @@
 //! runtime do not compete over Metal/CPU runtime initialization. Prompt text
 //! lives in `prompts.rs`.
 
+use crate::model_admission::{AdmissionGate, Priority};
 use llama_cpp_2::context::params::LlamaContextParams;
 use llama_cpp_2::context::LlamaContext;
 use llama_cpp_2::llama_backend::LlamaBackend;
@@ -860,6 +861,8 @@ pub struct InferenceEngine {
     chat_template: Option<LlamaChatTemplate>,
     apple: Option<Arc<Mutex<foundation::Client>>>,
     last_backend: Arc<Mutex<Option<foundation::Backend>>>,
+    local_admission: Arc<AdmissionGate>,
+    apple_admission: Arc<AdmissionGate>,
     model_id: String,
     model_path: PathBuf,
     /// `<app data dir>/llm_traces.jsonl`; `None` when the engine has no app data dir (tests, evals).
@@ -922,6 +925,69 @@ fn inference_should_stop(control: Option<&InferenceRunControl>) -> bool {
             control.cancelled.load(Ordering::SeqCst) || Instant::now() >= control.deadline
         })
         .unwrap_or(false)
+}
+
+/// Priority describes the caller's workflow, not model size or backend.
+/// Daily narrative and output polish are explicitly requested in their panels;
+/// capture, import enrichment, review and evaluation may wait behind them.
+fn inference_priority(task: &str) -> Priority {
+    match task {
+        "answer"
+        | "screen_guide"
+        | "query_expansion"
+        | "query_plan"
+        | "card_synthesis"
+        | "meeting_breakdown"
+        | "todo_extraction"
+        | "daily_summary_narrative"
+        | "output_line" => Priority::Foreground,
+        _ => Priority::Background,
+    }
+}
+
+/// Admit one backend attempt without changing its model or evidence contract.
+/// Timings separate admission wait from admitted work; service includes native
+/// mutex access, prompt preparation and decode, not just token generation.
+fn with_model_admission<T>(
+    gate: &AdmissionGate,
+    priority: Priority,
+    control: Option<&InferenceRunControl>,
+    backend: &'static str,
+    run: impl FnOnce() -> T,
+) -> Option<T> {
+    let queued = Instant::now();
+    let permit = match control {
+        Some(control) => gate.enter_cancellable(priority, || inference_should_stop(Some(control))),
+        None => gate.enter(priority).map(Some),
+    };
+    let (queue_metric, service_metric) = match priority {
+        Priority::Foreground => ("llm.foreground.queue_ms", "llm.foreground.service_ms"),
+        Priority::Background => ("llm.background.queue_ms", "llm.background.service_ms"),
+    };
+    crate::telemetry::runtime_metrics::record_ms_with_meta(
+        queue_metric,
+        queued.elapsed().as_millis() as u64,
+        Some(backend),
+    );
+    let _permit = match permit {
+        Ok(Some(permit)) => permit,
+        Ok(None) => {
+            crate::telemetry::runtime_metrics::bump("llm.admission.cancelled");
+            return None;
+        }
+        Err(error) => {
+            tracing::warn!(backend, error, "Model admission failed");
+            return None;
+        }
+    };
+    let started = Instant::now();
+    let result = run();
+    crate::telemetry::runtime_metrics::record_ms_with_meta(
+        service_metric,
+        started.elapsed().as_millis() as u64,
+        Some(backend),
+    );
+    Some(result)
 }
 
 unsafe impl Send for InferenceEngine {}
@@ -1000,6 +1066,8 @@ impl InferenceEngine {
                 chat_template: None,
                 apple,
                 last_backend: Arc::new(Mutex::new(None)),
+                local_admission: Arc::new(AdmissionGate::default()),
+                apple_admission: Arc::new(AdmissionGate::default()),
                 model_id: "apple-foundation".to_string(),
                 model_path: PathBuf::new(),
                 trace_path,
@@ -1082,6 +1150,8 @@ impl InferenceEngine {
             chat_template: Some(chat_template),
             apple,
             last_backend: Arc::new(Mutex::new(None)),
+            local_admission: Arc::new(AdmissionGate::default()),
+            apple_admission: Arc::new(AdmissionGate::default()),
             model_id,
             model_path,
             trace_path,
@@ -1284,6 +1354,7 @@ impl InferenceEngine {
         if q.is_empty() {
             return Vec::new();
         }
+        let deadline = Instant::now() + Duration::from_millis(600);
         let prompt = match self.build_prompt(
             prompts::QUERY_EXPANSION_SYSTEM,
             &format!(
@@ -1294,7 +1365,21 @@ impl InferenceEngine {
             Err(_) => return vec![q.to_ascii_lowercase()],
         };
 
-        let raw = self.complete_task("query_expansion", &prompt, 80).await;
+        // The retrieval timeout drops its waiter, not the blocking native job.
+        // Carry the same budget through queueing, prefill and token decoding.
+        let raw = crate::telemetry::llm_trace::with_task(
+            "query_expansion",
+            prompts::LLM_PROMPT_VERSION,
+            self.complete_with_control(
+                &prompt,
+                80,
+                Some(InferenceRunControl {
+                    cancelled: Arc::new(AtomicBool::new(false)),
+                    deadline,
+                }),
+            ),
+        )
+        .await;
         let mut terms = parse_expansion_terms(&raw);
         let q_lower = q.to_ascii_lowercase();
         if !terms.iter().any(|t| t == &q_lower) {
@@ -1930,6 +2015,11 @@ impl InferenceEngine {
         let started = Instant::now();
 
         tokio::task::spawn_blocking(move || {
+            crate::telemetry::runtime_metrics::record_ms(
+                "llm.dispatch_ms",
+                started.elapsed().as_millis() as u64,
+            );
+            let priority = inference_priority(task);
             let mut usage = TokenUsage::default();
             let mut backend = foundation::Backend::LocalGguf;
             let parts = worker_engine
@@ -1946,17 +2036,26 @@ impl InferenceEngine {
             {
                 worker_engine.apple.as_ref().and_then(|client| {
                     let parts = parts.as_ref()?;
-                    match client
-                        .lock()
-                        .generate(task, &parts.system, &parts.user, max_tokens)
-                    {
-                        Ok(output) if !output.trim().is_empty() => Some(output),
-                        Ok(_) => None,
-                        Err(error) => {
-                            tracing::warn!(task, error, "Apple model generation failed");
-                            None
-                        }
-                    }
+                    with_model_admission(
+                        &worker_engine.apple_admission,
+                        priority,
+                        control.as_ref(),
+                        "apple_foundation",
+                        || match client.lock().generate(
+                            task,
+                            &parts.system,
+                            &parts.user,
+                            max_tokens,
+                        ) {
+                            Ok(output) if !output.trim().is_empty() => Some(output),
+                            Ok(_) => None,
+                            Err(error) => {
+                                tracing::warn!(task, error, "Apple model generation failed");
+                                None
+                            }
+                        },
+                    )
+                    .flatten()
                 })
             } else {
                 None
@@ -1965,18 +2064,29 @@ impl InferenceEngine {
                 backend = foundation::Backend::AppleFoundation;
                 output
             } else {
-                let local_prompt = parts
-                    .as_ref()
-                    .map(|parts| worker_engine.local_prompt(&parts.system, &parts.user))
-                    .unwrap_or_else(|| Ok(prompt_owned.clone()))
-                    .unwrap_or_default();
-                worker_engine.complete_blocking(
-                    &local_prompt,
-                    max_tokens,
+                // The Apple attempt has released its permit before a fallback
+                // enters the independent GGUF queue. Never hold both permits.
+                with_model_admission(
+                    &worker_engine.local_admission,
+                    priority,
                     control.as_ref(),
-                    &mut usage,
-                    task,
+                    "local_gguf",
+                    || {
+                        let local_prompt = parts
+                            .as_ref()
+                            .map(|parts| worker_engine.local_prompt(&parts.system, &parts.user))
+                            .unwrap_or_else(|| Ok(prompt_owned.clone()))
+                            .unwrap_or_default();
+                        worker_engine.complete_blocking(
+                            &local_prompt,
+                            max_tokens,
+                            control.as_ref(),
+                            &mut usage,
+                            task,
+                        )
+                    },
                 )
+                .unwrap_or_default()
             };
             worker_engine.record_trace(
                 task,
@@ -2234,6 +2344,8 @@ mod tests {
             chat_template: None,
             apple: Some(Arc::new(Mutex::new(foundation::Client::new(helper)))),
             last_backend: Arc::new(Mutex::new(None)),
+            local_admission: Arc::new(AdmissionGate::default()),
+            apple_admission: Arc::new(AdmissionGate::default()),
             model_id: "apple-foundation".to_string(),
             model_path: PathBuf::new(),
             trace_path: Some(trace_path.clone()),
@@ -2255,6 +2367,104 @@ mod tests {
 
         assert_eq!(engine.answer("REFUSE", "Synthetic context.").await, "");
         assert_eq!(engine.last_text_backend(), "unavailable");
+    }
+
+    #[test]
+    fn inference_task_priorities_follow_foreground_and_capture_workflows() {
+        for task in [
+            "answer",
+            "screen_guide",
+            "query_expansion",
+            "query_plan",
+            "card_synthesis",
+            "meeting_breakdown",
+            "todo_extraction",
+            "daily_summary_narrative",
+            "output_line",
+        ] {
+            assert_eq!(inference_priority(task), Priority::Foreground, "{task}");
+        }
+        for task in [
+            "memory_extraction",
+            "memory_extraction_repair",
+            "memory_snippet",
+            "memory_review",
+            "memory_review_repair",
+            "task_suggestion",
+            "vision_description",
+            "eval_judge",
+            "unlabeled",
+        ] {
+            assert_eq!(inference_priority(task), Priority::Background, "{task}");
+        }
+    }
+
+    fn unavailable_engine() -> InferenceEngine {
+        InferenceEngine {
+            model: None,
+            context: None,
+            _backend: None,
+            chat_template: None,
+            apple: None,
+            last_backend: Arc::new(Mutex::new(None)),
+            local_admission: Arc::new(AdmissionGate::default()),
+            apple_admission: Arc::new(AdmissionGate::default()),
+            model_id: "none".to_string(),
+            model_path: PathBuf::new(),
+            trace_path: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn cloned_engines_share_local_admission_but_backends_remain_independent() {
+        let engine = unavailable_engine();
+        let cloned = engine.clone();
+        assert!(Arc::ptr_eq(
+            &engine.local_admission,
+            &cloned.local_admission
+        ));
+        assert!(Arc::ptr_eq(
+            &engine.apple_admission,
+            &cloned.apple_admission
+        ));
+        assert!(!Arc::ptr_eq(
+            &engine.local_admission,
+            &engine.apple_admission
+        ));
+        let held = engine.local_admission.enter(Priority::Background).unwrap();
+        let apple = cloned.apple_admission.enter(Priority::Foreground).unwrap();
+        drop(apple);
+        let mut completion = Box::pin(cloned.complete_task("answer", "synthetic", 1));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut completion)
+                .await
+                .is_err()
+        );
+        drop(held);
+        assert!(completion.await.is_empty());
+    }
+
+    #[test]
+    fn cancelled_admission_never_calls_the_backend_and_releases_the_queue() {
+        let gate = AdmissionGate::default();
+        let ran = AtomicBool::new(false);
+        let control = InferenceRunControl {
+            cancelled: Arc::new(AtomicBool::new(true)),
+            deadline: Instant::now() + Duration::from_secs(5),
+        };
+        assert!(with_model_admission(
+            &gate,
+            Priority::Foreground,
+            Some(&control),
+            "local_gguf",
+            || ran.store(true, Ordering::SeqCst),
+        )
+        .is_none());
+        assert!(!ran.load(Ordering::SeqCst));
+        assert_eq!(
+            with_model_admission(&gate, Priority::Background, None, "local_gguf", || 7),
+            Some(7)
+        );
     }
 
     #[test]
@@ -2361,6 +2571,91 @@ mod tests {
             weak_context.upgrade().is_none(),
             "last owner releases context"
         );
+    }
+
+    #[tokio::test]
+    async fn query_expansion_preserves_local_only_routing_and_versioned_trace() {
+        let dir = tempfile::tempdir().expect("isolated traces");
+        let trace_path = dir.path().join("llm_traces.jsonl");
+        let engine = InferenceEngine {
+            model: None,
+            context: None,
+            _backend: None,
+            chat_template: None,
+            // This path must never be started: query expansion has no Apple route.
+            apple: Some(Arc::new(Mutex::new(foundation::Client::new(
+                dir.path().join("absent-helper"),
+            )))),
+            last_backend: Arc::new(Mutex::new(None)),
+            local_admission: Arc::new(AdmissionGate::default()),
+            apple_admission: Arc::new(AdmissionGate::default()),
+            model_id: "apple-foundation".to_string(),
+            model_path: PathBuf::new(),
+            trace_path: Some(trace_path.clone()),
+        };
+        assert_eq!(engine.expand_search_query("Sport").await, vec!["sport"]);
+        let text = std::fs::read_to_string(trace_path).expect("completion trace");
+        let trace: crate::telemetry::llm_trace::LlmTrace =
+            serde_json::from_str(text.trim()).expect("valid trace");
+        assert_eq!(trace.task, "query_expansion");
+        assert_eq!(trace.prompt_version, prompts::LLM_PROMPT_VERSION);
+        assert_eq!(trace.backend, "unavailable");
+        assert_eq!(trace.max_tokens, 80);
+        assert_eq!(trace.output_tokens, 0);
+    }
+
+    /// Uses installed weights and synthetic text only. The held context must
+    /// remain locked until the bounded expansion has already returned.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "loads the real GGUF; known Metal teardown abort after test completion"]
+    async fn query_expansion_deadline_expires_while_context_is_busy() {
+        let model_dir = std::env::var_os("FNDR_INFERENCE_TEST_APP_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| dirs::data_dir().expect("data dir").join("com.fndr.app"));
+        let mut engine = InferenceEngine::new(Some(model_dir), None)
+            .await
+            .expect("installed text model");
+        let dir = tempfile::tempdir().expect("isolated traces");
+        let trace_path = dir.path().join("llm_traces.jsonl");
+        engine.trace_path = Some(trace_path.clone());
+        let context = Arc::clone(engine.context.as_ref().expect("GGUF context"));
+        let guard = context.lock();
+        let started = Instant::now();
+        let result = tokio::time::timeout(
+            Duration::from_millis(1500),
+            engine.expand_search_query("sport"),
+        )
+        .await;
+        let elapsed = started.elapsed();
+        let still_locked = context.try_lock().is_none();
+        drop(guard);
+
+        assert!(
+            still_locked,
+            "expansion waited until the context was released"
+        );
+        assert_eq!(
+            result.expect("expansion exceeded queue deadline"),
+            vec!["sport"]
+        );
+        let text = std::fs::read_to_string(trace_path).expect("completion trace");
+        let trace: crate::telemetry::llm_trace::LlmTrace =
+            serde_json::from_str(text.trim()).expect("valid trace");
+        assert_eq!(trace.task, "query_expansion");
+        assert_eq!(trace.prompt_version, prompts::LLM_PROMPT_VERSION);
+        assert_eq!(trace.max_tokens, 80);
+        assert_eq!(
+            trace.prompt_tokens, 0,
+            "expired queued work must not tokenize"
+        );
+        assert_eq!(
+            trace.output_tokens, 0,
+            "expired queued work must not decode"
+        );
+        println!("QUERY_EXPANSION_QUEUE_MS={}", elapsed.as_millis());
+        // Retain the test context like the process-resident production model.
+        // The dependency's global Metal destructor can still abort at exit.
+        std::mem::forget(engine);
     }
 
     #[test]

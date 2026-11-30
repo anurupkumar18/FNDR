@@ -88,6 +88,12 @@ The skills are tool-neutral and name default folders. In this repo use these ins
 
 ## Runtime prompts and model behavior
 
+Read the relevant task guide before changing this area:
+
+| File | When to read |
+| --- | --- |
+| `agent_docs/research_workflow.md` | Inference performance experiments and retrieval quality evaluation |
+
 The strings FNDR sends to its own models are product behavior, not agent guidance. They all live in `src-tauri/src/inference/prompts.rs`; the inventory, with callers and limits, is `docs/product/llm-task-catalog.md`.
 
 - When a prompt string changes, bump `LLM_PROMPT_VERSION` (or `EXTRACTION_PROMPT_VERSION`) in the same change and update the catalog row, so traces and eval rows stay comparable. The fingerprint test in `prompts.rs` fails until you do.

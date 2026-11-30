@@ -164,6 +164,12 @@ struct IndexSide {
 struct SearchSide {
     /// The Files index, then the code index.
     indexes: [IndexSide; 2],
+    last_used: Option<Instant>,
+}
+
+/// Query inference never holds the index/search snapshot lock.
+#[derive(Default)]
+struct QuerySide {
     helper: Option<FilesHelper>,
     last_used: Option<Instant>,
 }
@@ -177,6 +183,7 @@ pub struct FilesService {
     /// Bumped whenever the index changes, so search reloads its vectors.
     generation: AtomicU64,
     search_side: Mutex<SearchSide>,
+    query_side: Mutex<QuerySide>,
     /// Serializes worker writes, settings changes and index deletion.
     worker: Mutex<()>,
     watcher: Mutex<Option<(Vec<PathBuf>, notify::RecommendedWatcher)>>,
@@ -218,6 +225,7 @@ impl FilesService {
             wakeup: Condvar::new(),
             generation: AtomicU64::new(0),
             search_side: Mutex::new(SearchSide::default()),
+            query_side: Mutex::new(QuerySide::default()),
             worker: Mutex::new(()),
             watcher: Mutex::new(None),
             programs,
@@ -327,6 +335,9 @@ impl FilesService {
             }
         }
         self.generation.fetch_add(1, Ordering::SeqCst);
+        // Never wait for an in-flight helper while holding the index lock.
+        drop(side);
+        *self.query_side.lock() = QuerySide::default();
         self.poke(true);
         Ok(())
     }
@@ -527,7 +538,19 @@ impl FilesService {
         if text.is_empty() || !file.exists() {
             return Ok(nothing());
         }
+        // A model startup or query may take seconds. Words-only requests
+        // must still reach the index while the helper is busy.
+        let vector = if words_only {
+            None
+        } else {
+            self.query_vector(text, code)
+        };
         let mut side = self.search_side.lock();
+        // Consent or the index may have changed while inference was waiting.
+        // Read the generation only now, so a stale vector snapshot is reloaded.
+        if !self.settings.read().enabled || !file.exists() {
+            return Ok(nothing());
+        }
         side.last_used = Some(Instant::now());
         let generation = self.generation.load(Ordering::SeqCst);
         {
@@ -547,11 +570,6 @@ impl FilesService {
                 ));
             }
         }
-        let vector = if words_only {
-            None
-        } else {
-            self.query_vector(&mut side, text, code)
-        };
         let options = SearchOptions {
             kinds,
             limit,
@@ -581,7 +599,12 @@ impl FilesService {
 
     /// The query's vector from a text-only helper, started on first use. `None`
     /// (words only) when the model or the helper is missing or fails.
-    fn query_vector(&self, side: &mut SearchSide, text: &str, code: bool) -> Option<Vec<f32>> {
+    fn query_vector(&self, text: &str, code: bool) -> Option<Vec<f32>> {
+        let mut side = self.query_side.lock();
+        if !self.settings.read().enabled {
+            return None;
+        }
+        side.last_used = Some(Instant::now());
         if side.helper.is_none() {
             let program = self.programs.helper.as_ref()?;
             let text_model = self.model_dir().join(model::TEXT.name);
@@ -596,23 +619,41 @@ impl FilesService {
                 }
             }
         }
-        match side.helper.as_mut()?.embed_query(text, code) {
+        // Helper startup can outlive a settings change too.
+        if !self.settings.read().enabled {
+            side.helper = None;
+            return None;
+        }
+        let vector = match side.helper.as_mut()?.embed_query(text, code) {
             Ok(vector) => Some(vector),
             Err(error) => {
                 tracing::warn!("Files search query embedding failed: {error}");
                 side.helper = None; // started again next time
                 None
             }
-        }
+        };
+        side.last_used = Some(Instant::now());
+        vector
     }
 
     fn release_idle_search(&self) {
-        let mut side = self.search_side.lock();
-        if side
-            .last_used
-            .is_some_and(|used| used.elapsed() > SEARCH_IDLE)
         {
-            *side = SearchSide::default();
+            let mut side = self.search_side.lock();
+            if side
+                .last_used
+                .is_some_and(|used| used.elapsed() > SEARCH_IDLE)
+            {
+                *side = SearchSide::default();
+            }
+        }
+        // A busy model must not stall the worker or keep the index lock held.
+        if let Some(mut side) = self.query_side.try_lock() {
+            if side
+                .last_used
+                .is_some_and(|used| used.elapsed() > SEARCH_IDLE)
+            {
+                *side = QuerySide::default();
+            }
         }
     }
 
@@ -1139,6 +1180,159 @@ mod tests {
             "code stays out of other searches"
         );
         assert!(service.is_indexed(&repo.join("auth.ts").to_string_lossy()));
+        service.stop();
+    }
+
+    /// Uses the real JSON-line protocol. Only query embedding waits for a
+    /// release byte; indexing still uses the fast synthetic vector fixture.
+    fn block_query_helper(dir: &Path) -> std::os::unix::net::UnixListener {
+        let socket = dir.join("query-helper.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let socket_path = serde_json::to_string(&socket.to_string_lossy()).unwrap();
+        let answer = format!(
+            "(lambda sock: (sock.connect({socket_path}), sock.sendall(b'1'), sock.recv(1), sock.close(), {HELPER_ANSWER})[-1])(__import__('socket').socket(__import__('socket').AF_UNIX, __import__('socket').SOCK_STREAM)) if request.get('texts', [''])[0].startswith('task:') else {HELPER_ANSWER}"
+        );
+        fake(dir, "helper", HELPER_READY, &answer);
+        listener
+    }
+
+    fn accepted_query(
+        listener: &std::os::unix::net::UnixListener,
+    ) -> std::os::unix::net::UnixStream {
+        use std::io::Read;
+
+        let started = Instant::now();
+        loop {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(5)))
+                        .unwrap();
+                    let mut accepted = [0];
+                    stream.read_exact(&mut accepted).unwrap();
+                    assert_eq!(accepted, [b'1']);
+                    return stream;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(
+                        started.elapsed() < Duration::from_secs(5),
+                        "query helper never accepted an embedding"
+                    );
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("query barrier failed: {error}"),
+            }
+        }
+    }
+
+    #[test]
+    fn words_and_code_search_finish_while_query_embedding_is_blocked() {
+        use std::io::Write;
+        use std::sync::mpsc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let folder = documents(dir.path());
+        let repo = dir.path().join("app");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(repo.join("package.json"), "{}").unwrap();
+        std::fs::write(
+            repo.join("auth.ts"),
+            "export function refreshAccessToken(user) { return user; }\n",
+        )
+        .unwrap();
+        let (service, _) = service(dir.path(), None);
+        service
+            .set_settings(FilesSettings {
+                enabled: true,
+                folders: vec![folder.to_string_lossy().into_owned()],
+                code_folders: vec![repo.to_string_lossy().into_owned()],
+                ..FilesSettings::default()
+            })
+            .unwrap();
+        wait_for(&service, FilesState::Idle);
+        let listener = block_query_helper(dir.path());
+        let semantic_service = Arc::clone(&service);
+        let semantic =
+            std::thread::spawn(move || semantic_service.search("K7Q2LM", None, 10, false));
+        let mut release = accepted_query(&listener);
+        let (words_tx, words_rx) = mpsc::channel();
+        let words_service = Arc::clone(&service);
+        let words = std::thread::spawn(move || {
+            let found = vec![
+                words_service.search(
+                    "file: invoi",
+                    Some(HashSet::from([FileKind::Doc])),
+                    10,
+                    true,
+                ),
+                words_service.search("code: refreshAccessToken", None, 10, true),
+                words_service.search("refreshAccessToken", None, 10, true),
+            ];
+            words_tx.send(found).unwrap();
+        });
+        let before_release = words_rx.recv_timeout(Duration::from_secs(2));
+        // Release and join before asserting, so a regression cannot leave a
+        // fake helper or blocked Rust search behind after a failed test.
+        release.write_all(b"1").unwrap();
+        let semantic = semantic.join().unwrap().unwrap();
+        words.join().unwrap();
+        let found = before_release.expect("words search waited for the model");
+        assert!(semantic.meaning);
+        let ordinary = found[0].as_ref().unwrap();
+        assert!(!ordinary.meaning);
+        assert!(ordinary.hits[0].path.ends_with("invoice.md"));
+        assert!(found[1].as_ref().unwrap().hits[0].path.ends_with("auth.ts"));
+        assert!(
+            found[2].as_ref().unwrap().hits.is_empty(),
+            "code leaked into ordinary files"
+        );
+        service.stop();
+    }
+
+    #[test]
+    fn revocation_and_forget_during_embedding_cannot_reopen_the_index() {
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().unwrap();
+        let folder = documents(dir.path());
+        let (service, _) = service(dir.path(), None);
+        let mut settings = FilesSettings {
+            enabled: true,
+            folders: vec![folder.to_string_lossy().into_owned()],
+            ..FilesSettings::default()
+        };
+        service.set_settings(settings.clone()).unwrap();
+        wait_for(&service, FilesState::Idle);
+        let listener = block_query_helper(dir.path());
+        let semantic_service = Arc::clone(&service);
+        let semantic =
+            std::thread::spawn(move || semantic_service.search("K7Q2LM", None, 10, false));
+        let mut release = accepted_query(&listener);
+        settings.enabled = false;
+        service.set_settings(settings).unwrap();
+        let forget_service = Arc::clone(&service);
+        let forget = std::thread::spawn(move || forget_service.forget());
+        let started = Instant::now();
+        while service.index_file().exists() && started.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let removed_before_release = !service.index_file().exists();
+        release.write_all(b"1").unwrap();
+        let found = semantic.join().unwrap().unwrap();
+        forget.join().unwrap().unwrap();
+        assert!(
+            removed_before_release,
+            "forget held the index behind inference"
+        );
+        assert!(found.hits.is_empty());
+        assert!(!found.meaning);
+        assert!(
+            !service.index_file().exists(),
+            "the late query recreated a forgotten index"
+        );
+        assert!(!service.code_index_file().exists());
+        assert!(service.query_side.lock().helper.is_none());
         service.stop();
     }
 

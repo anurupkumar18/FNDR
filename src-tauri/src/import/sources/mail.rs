@@ -406,6 +406,21 @@ mod tests {
     use std::fs;
 
     const DATE: &str = "Wed, 14 Oct 2026 10:00:00 +0000";
+    // These fixtures exercise decoding and mailbox selection. An unbounded
+    // lookback keeps their fixed dates from expiring as the real clock advances;
+    // the exact temporal cutoff is tested independently below.
+    const PARSING_WINDOW_DAYS: u32 = u32::MAX;
+
+    #[test]
+    fn message_date_cutoff_is_inclusive_and_excludes_older_messages() {
+        let message = format!("From: A <a@example.test>\nSubject: Cutoff\nDate: {DATE}\nMessage-ID: <cutoff@example.test>\n\nRetained body\n");
+        let timestamp = chrono::DateTime::parse_from_rfc2822(DATE)
+            .unwrap()
+            .timestamp_millis();
+        assert!(parse_message(message.as_bytes(), timestamp - 1, false).is_some());
+        assert!(parse_message(message.as_bytes(), timestamp, false).is_some());
+        assert!(parse_message(message.as_bytes(), timestamp + 1, false).is_none());
+    }
 
     #[test]
     fn imports_eml_with_mime_decoding_and_strips_reply_and_signature() {
@@ -417,7 +432,7 @@ mod tests {
             selected_mailboxes: vec![],
             include_bulk: false,
         };
-        let batch = source.scan(None, 30, 10).unwrap();
+        let batch = source.scan(None, PARSING_WINDOW_DAYS, 10).unwrap();
         assert_eq!(batch.items.len(), 1);
         let item = &batch.items[0];
         assert_eq!(item.external_id, "one@example.test");
@@ -448,7 +463,7 @@ mod tests {
             selected_mailboxes: vec![],
             include_bulk: false,
         };
-        let batch = source.scan(None, 30, 10).unwrap();
+        let batch = source.scan(None, PARSING_WINDOW_DAYS, 10).unwrap();
         assert_eq!(batch.items.len(), 2);
         assert!(batch
             .items
@@ -505,7 +520,7 @@ mod tests {
         assert!(found
             .iter()
             .any(|mailbox| mailbox.name == "Private" && mailbox.count == 1));
-        let batch = source.scan(None, 30, 10).unwrap();
+        let batch = source.scan(None, PARSING_WINDOW_DAYS, 10).unwrap();
         assert_eq!(batch.items.len(), 1);
         assert_eq!(batch.items[0].external_id, "keep@example.test");
         let opted_in = MailImport {
@@ -513,7 +528,7 @@ mod tests {
             selected_mailboxes: vec!["Private".into()],
             include_bulk: true,
         };
-        let opted_in_batch = opted_in.scan(None, 30, 10).unwrap();
+        let opted_in_batch = opted_in.scan(None, PARSING_WINDOW_DAYS, 10).unwrap();
         assert_eq!(opted_in_batch.items.len(), 3);
     }
 
@@ -535,7 +550,7 @@ mod tests {
             selected_mailboxes: vec![],
             include_bulk: false,
         };
-        let batch = source.scan(None, 30, 10).unwrap();
+        let batch = source.scan(None, PARSING_WINDOW_DAYS, 10).unwrap();
         assert_eq!(batch.items.len(), 1);
         assert_eq!(batch.items[0].text.chars().count(), 20_000);
         let error = super::map_mail_io(std::io::Error::from_raw_os_error(13), true);
@@ -558,11 +573,13 @@ mod tests {
             selected_mailboxes: vec![],
             include_bulk: false,
         };
-        let first_page = source.scan(None, 30, 1).unwrap();
+        let first_page = source.scan(None, PARSING_WINDOW_DAYS, 1).unwrap();
         assert_eq!(first_page.items.len(), 1);
         assert!(!first_page.items[0].text.contains("Private old reply"));
         assert!(!first_page.items[0].text.contains("hidden"));
-        let second_page = source.scan(first_page.next, 30, 1).unwrap();
+        let second_page = source
+            .scan(first_page.next, PARSING_WINDOW_DAYS, 1)
+            .unwrap();
         assert_eq!(second_page.items[0].external_id, "second@example.test");
         assert!(second_page.done);
     }
@@ -577,6 +594,10 @@ mod tests {
             selected_mailboxes: vec![],
             include_bulk: false,
         };
-        assert!(source.scan(None, 30, 10).unwrap().items.is_empty());
+        assert!(source
+            .scan(None, PARSING_WINDOW_DAYS, 10)
+            .unwrap()
+            .items
+            .is_empty());
     }
 }
