@@ -142,5 +142,22 @@
     "Long-run RSS plateau",
     "8 GB concurrent text/pixel operation",
     "Vision accuracy"
-  ]
+  ],
+  "addon_progress_validation": [
+    {
+      "stage": "pixel-addon-progress-tests",
+      "exit": 0,
+      "elapsed_seconds": 42.603
+    },
+    {
+      "stage": "pixel-addon-main-check",
+      "exit": 0,
+      "elapsed_seconds": 19.484
+    }
+  ],
+  "download_progress_scope": {
+    "fresh_bundle_bytes": 1552463168,
+    "main_only_addon_bytes": 445053216,
+    "existing_verified_files_credited": 0
+  }
 }
