@@ -2200,7 +2200,7 @@ pub async fn run_capture_loop(state: Arc<AppState>) -> Result<(), Box<dyn std::e
             let flush_start = Instant::now();
             match state
                 .store
-                .add_batch_if_admitted(&batch, |record| {
+                .add_batch_ids_if_admitted(&batch, |record| {
                     let current = state.config.read();
                     state.privacy_policy.is_current(&capture_stamp)
                         && !state.is_incognito.load(Ordering::SeqCst)
@@ -2221,36 +2221,65 @@ pub async fn run_capture_loop(state: Arc<AppState>) -> Result<(), Box<dyn std::e
                 })
                 .await
             {
-                Ok(inserted_count) => {
-                    if inserted_count > 0 {
+                Ok(inserted_ids) => {
+                    let inserted_count = inserted_ids.len();
+                    let mut persisted = Vec::with_capacity(inserted_count);
+                    let mut original = Vec::with_capacity(inserted_count);
+                    for id in &inserted_ids {
+                        let Some((record, outcome)) = batch
+                            .iter()
+                            .zip(batch_outcomes.iter())
+                            .find(|(record, _)| &record.id == id)
+                        else {
+                            continue;
+                        };
+                        let guard = state.store.source_projection_guard().await;
+                        let parent = state.store.get_memory_by_id(id).await.ok().flatten();
+                        if let Some(parent) = parent {
+                            let current = state.config.read();
+                            if parent.id == *id
+                                && state.privacy_policy.is_current(&capture_stamp)
+                                && !state.is_incognito.load(Ordering::SeqCst)
+                                && context_runtime::context_memory_is_visible(
+                                    &parent,
+                                    &current.blocklist,
+                                )
+                                && observed_targets::targets_permitted(
+                                    &parent.raw_evidence,
+                                    &current.blocklist,
+                                )
+                            {
+                                state.enqueue_graph_from_flushed_memory(&parent);
+                                state.enqueue_memory_review_from_flushed_memory(&parent);
+                                state.capture_stats.record_store(*outcome);
+                                original.push(record.clone());
+                                persisted.push(parent);
+                            }
+                        }
+                        drop(guard);
+                    }
+                    if !persisted.is_empty() {
                         let _ = crate::verbatim::keep_flushed_batch_at_policy(
                             state.as_ref(),
-                            &batch,
+                            &original,
                             &capture_stamp,
                         )
                         .await;
-                        for record in &batch {
+                        for record in &persisted {
                             if let Err(error) =
                                 state.store.index_observations_after_commit(record).await
                             {
                                 tracing::warn!("Observation index update incomplete: {}", error);
                             }
                         }
-                        for outcome in batch_outcomes.iter() {
-                            state.capture_stats.record_store(*outcome);
-                        }
                         if let Err(err) = context_runtime::sync_memory_records(
                             state.as_ref(),
-                            &batch,
+                            &persisted,
                             Some("screen"),
                         )
                         .await
                         {
                             tracing::warn!("Context runtime batch sync failed: {}", err);
-                        }
-                        for rec in batch.iter() {
-                            state.enqueue_graph_from_flushed_memory(rec);
-                            state.enqueue_memory_review_from_flushed_memory(rec);
                         }
                         if let Err(err) =
                             crate::ipc::commands::commit_graph_updates_now(state.clone()).await
