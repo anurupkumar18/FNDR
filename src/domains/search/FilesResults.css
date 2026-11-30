@@ -1,5 +1,12 @@
 .files-results {
-    margin-top: 20px;
+    box-sizing: border-box;
+    width: min(760px, 100%);
+    margin: 20px auto 0;
+    padding: 16px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+    background: var(--surface);
+    color: var(--text-primary);
     display: flex;
     flex-direction: column;
     gap: 10px;
@@ -36,8 +43,8 @@
 }
 
 .files-results-filter[aria-selected="true"] {
-    background: var(--fg-1, #222);
-    color: var(--bg-1, #fff);
+    background: var(--text-primary);
+    color: var(--surface);
 }
 
 .files-results-grid {
@@ -90,7 +97,7 @@
 }
 
 .files-results-list .file-result[data-selected="true"] {
-    background: var(--bg-2, rgba(127, 127, 127, 0.12));
+    background: var(--surface-elevated);
 }
 
 .files-results-actions {
@@ -113,7 +120,7 @@
 .files-results-empty {
     margin: 0;
     font-size: 12px;
-    opacity: 0.7;
+    opacity: 1;
 }
 
 .files-results:focus {
@@ -128,11 +135,19 @@
 
 .files-results-count {
     margin-left: 6px;
-    opacity: 0.65;
+    opacity: 1;
     font-variant-numeric: tabular-nums;
 }
 
 .files-results-tile[data-selected="true"] {
     outline: 2px solid var(--accent, #4a7dff);
     outline-offset: 1px;
+}
+
+.files-results .file-result[data-weaker],
+.files-results .file-result-kind,
+.files-results .file-result-place,
+.files-results .file-result-excerpt,
+.files-results .file-result-folder {
+    opacity: 1;
 }

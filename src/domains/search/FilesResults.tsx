@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { filesQuickLook, type FileHit, type FileKind, type FilesOpenSearch } from "@/shared/ipc/files";
 import { FilePreview, FileResult } from "@/shared/files/FileResult";
 import { copyFileHit, openFileHit, revealFileHit } from "@/shared/files/fileActions";
-import { fileName, hitPlace } from "@/shared/files/fileHit";
+import { fileName, hitPlace, isFileQuery } from "@/shared/files/fileHit";
 import { useThumbnails } from "@/shared/files/useThumbnails";
 import { useFileSearch } from "@/shared/files/useFileSearch";
 import { dragOutHandlers } from "@/shared/files/dragOut";
@@ -133,7 +133,7 @@ export function FilesResults({ query, opened, timeFilter, appFilter }: { query: 
         setPreview((open) => (open ? current : open));
     }, [current?.path]);
 
-    if (!text || (!all.length && !code.length && filter === 0 && !contractNotice && !selectedSearch.observationCoverageIncomplete)) {
+    if (!text || (!isFileQuery(query) && !all.length && !code.length && filter === 0 && !contractNotice && !selectedSearch.observationCoverageIncomplete)) {
         return null;
     }
 
@@ -281,7 +281,7 @@ export function FilesResults({ query, opened, timeFilter, appFilter }: { query: 
                 </div>
             )}
 
-            {!hits.length && <p className="files-results-empty">No {FILTERS[filter].label.toLowerCase()} match.</p>}
+            {!hits.length && <p className="files-results-empty" role="status">{selectedSearch.searching ? "Searching files…" : selectedSearch.phase === null ? "Files search did not return results." : `No ${filter === 0 ? "files" : FILTERS[filter].label.toLowerCase()} match.`}</p>}
 
             {current && (
                 <div className="files-results-actions">

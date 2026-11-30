@@ -18,7 +18,7 @@ import {
     type ActivityTraceSnapshot,
     type ActivityTraceStep,
 } from "@/shared/activity/activityTrace";
-import { ActivityTrace } from "@/shared/components/ActivityTrace";
+import { isFileQuery } from "@/shared/files/fileHit";
 import { VoiceButton } from "@/shared/voice/VoiceButton";
 import { VoiceStatus } from "@/shared/voice/VoiceStatus";
 import { useVoice } from "@/shared/voice/useVoice";
@@ -586,14 +586,14 @@ export function SearchBar({
                         </div>
                     </div>
 
-                    <div
+                    {!isFileQuery(submittedValue) && <div
                         className="result-count"
                         role="status"
                         aria-live="polite"
                         aria-label="Search result count"
                     >
                         {resultCount === 1 ? "1 result" : `${resultCount} results`}
-                    </div>
+                    </div>}
                 </div>
             )}
 
@@ -612,12 +612,8 @@ export function SearchBar({
                 />
             )}
 
-            {hasQuery && resultCount > 0 && summaryActivityTrace && (
-                <ActivityTrace
-                    trace={summaryActivityTrace}
-                    className="search-summary-trace"
-                    announce={!summary}
-                />
+            {hasQuery && resultCount > 0 && summaryActivityTrace?.status === "failed" && (
+                <p className="summary-bubble summary-error" role="status">Summary unavailable. Search results are still shown.</p>
             )}
 
             {hasQuery && resultCount > 0 && summary && (

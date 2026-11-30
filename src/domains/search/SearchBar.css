@@ -18,9 +18,13 @@
   border-radius: var(--radius-md);
   background: var(--surface);
   border: 1px solid var(--border);
-  color: var(--text-secondary);
+  color: var(--text-primary);
   box-shadow: 0 12px 24px var(--shadow-color);
   overflow-wrap: anywhere;
+}
+
+.summary-error {
+  margin: 0;
 }
 
 .summary-text {
@@ -212,12 +216,12 @@
   margin-top: 1px;
 }
 
-/* Mic uses global .fndr-os-chrome-btn — only recording pulse here */
+/* The voice control sits on the search surface rather than the wallpaper. */
+.search-bar .voice-btn,
 [data-theme="light"] .search-bar .voice-btn,
 [data-theme="paper"] .search-bar .voice-btn {
-  /* The shared OS-chrome circle intentionally stays dark over a light
-     wallpaper. Use inverse ink here just like the fixed shell controls. */
-  color: var(--cp-text-inverse, #ffffff);
+  color: var(--text-primary);
+  background: var(--surface-elevated);
 }
 
 .voice-btn.recording {
@@ -253,18 +257,18 @@
   left: 11px;
   width: 14px;
   height: 14px;
-  color: var(--text-secondary);
+  color: var(--text-primary);
   pointer-events: none;
 }
 
 .filter-select {
-  background: var(--surface-translucent);
+  background: var(--surface);
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
   padding: 7px 30px 7px 32px;
   font-size: 0.8rem;
   font-weight: 500;
-  color: var(--text-secondary);
+  color: var(--text-primary);
   cursor: pointer;
   outline: none;
   appearance: none;
@@ -279,7 +283,7 @@
   right: 10px;
   width: 10px;
   height: 10px;
-  color: var(--text-secondary);
+  color: var(--text-primary);
   pointer-events: none;
 }
 
@@ -294,12 +298,15 @@
 .filter-select.active {
   color: var(--text-primary);
   border-color: var(--accent);
-  background: var(--accent-light);
+  background: var(--surface-elevated);
 }
 
 .result-count {
   font-size: 0.74rem;
-  color: var(--text-secondary);
+  color: var(--text-primary);
+  background: var(--surface);
+  border-radius: var(--radius-sm);
+  padding: 5px 8px;
   min-width: 56px;
   text-align: right;
 }
@@ -334,10 +341,6 @@
 }
 
 .search-voice-trace {
-  margin: 0;
-}
-
-.search-summary-trace {
   margin: 0;
 }
 
@@ -387,9 +390,9 @@
 
 /* ===== Light Theme ===== */
 [data-theme="light"] .filter-select {
-  background: var(--surface-translucent);
+  background: var(--surface);
   border-color: var(--border);
-  color: var(--text-secondary);
+  color: var(--text-primary);
 }
 
 [data-theme="light"] .filter-select:hover:not(:disabled) {
@@ -399,12 +402,12 @@
 [data-theme="light"] .filter-select.active {
   color: var(--text-primary);
   border-color: var(--accent);
-  background: var(--accent-light);
+  background: var(--surface-elevated);
 }
 
 [data-theme="light"] .filter-icon,
 [data-theme="light"] .select-arrow {
-  color: var(--text-secondary);
+  color: var(--text-primary);
 }
 
 [data-theme="light"] .voice-status {

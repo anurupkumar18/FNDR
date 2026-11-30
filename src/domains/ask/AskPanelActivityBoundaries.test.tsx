@@ -35,14 +35,6 @@ function ask(text: string) {
     fireEvent.submit(screen.getByLabelText("Search or ask FNDR").closest("form") as HTMLFormElement);
 }
 
-function trace(): HTMLElement {
-    return screen.getByLabelText("Ask FNDR activity");
-}
-
-function expandDetails() {
-    fireEvent.click(screen.getByRole("button", { name: "Show Ask FNDR activity details" }));
-}
-
 beforeEach(() => {
     vi.useFakeTimers();
 });
@@ -63,9 +55,9 @@ describe("AskPanel activity boundaries", () => {
             await vi.advanceTimersByTimeAsync(30_000);
         });
 
-        expect(trace()).toHaveTextContent("Requesting an answer from local memory");
-        expect(trace()).toHaveTextContent("Running");
-        expect(trace()).not.toHaveTextContent(/Completed|Failed/);
+        expect(screen.getByRole("status")).toHaveTextContent("Searching memories");
+        expect(screen.getByRole("button", { name: "Stop" })).toBeInTheDocument();
+        expect(screen.queryByLabelText("Ask FNDR activity")).toBeNull();
     });
 
     it("fails the same request step on a renderer timeout and names it a frontend event", async () => {
@@ -77,11 +69,9 @@ describe("AskPanel activity boundaries", () => {
             await vi.advanceTimersByTimeAsync(60_000);
         });
 
-        expect(trace()).toHaveTextContent("Answer timed out");
-        expandDetails();
-        expect(screen.getAllByRole("listitem")).toHaveLength(1);
-        expect(trace()).toHaveTextContent("Frontend event");
-        expect(trace()).not.toHaveTextContent("Request boundary");
+        expect(screen.getByRole("alert")).toHaveTextContent("FNDR took too long to answer");
+        expect(screen.getByRole("button", { name: "Try again" })).toBeInTheDocument();
+        expect(screen.queryByLabelText("Ask FNDR activity")).toBeNull();
     });
 
     it("fails the same request step on a backend error without exposing the raw error", async () => {
@@ -94,10 +84,8 @@ describe("AskPanel activity boundaries", () => {
             request.reject(new Error(RAW_ERROR));
         });
 
-        expect(trace()).toHaveTextContent("Answer failed");
-        expandDetails();
-        expect(screen.getAllByRole("listitem")).toHaveLength(1);
-        expect(trace()).toHaveTextContent("Request boundary");
+        expect(screen.getByRole("alert")).toHaveTextContent("FNDR couldn't answer right now");
+        expect(screen.getByRole("button", { name: "Try again" })).toBeInTheDocument();
         expect(document.body).not.toHaveTextContent("ENOENT");
         expect(document.body).not.toHaveTextContent("abc123");
     });
@@ -119,29 +107,20 @@ describe("AskPanel activity boundaries", () => {
             first.resolve(answer("stale answer"));
         });
 
-        expect(trace()).toHaveTextContent("Requesting an answer from local memory");
-        expect(trace()).not.toHaveTextContent("Related memories returned");
-
-        await act(async () => {
-            second.resolve(answer("fresh answer"));
-        });
-        expect(trace()).toHaveTextContent("Related memories returned");
+        expect(screen.getByRole("status")).toHaveTextContent("Searching memories");
+        expect(screen.queryByText("stale answer")).toBeNull();
+        await act(async () => { second.resolve(answer("fresh answer")); });
+        expect(screen.getByText("fresh answer")).toBeInTheDocument();
     });
 
-    it("never places the question or the answer text in the trace", async () => {
+    it("does not expose an activity panel while answering", async () => {
         const request = deferred<ComposedAnswer>();
         vi.mocked(fndrAnswer).mockReturnValue(request.promise);
         render(<AskPanel isVisible onClose={() => {}} onOpenMemoryById={() => {}} />);
-
         ask(QUESTION_SECRET);
-        expandDetails();
-        expect(trace()).not.toHaveTextContent("nightingale");
-        await act(async () => {
-            request.resolve(answer(ANSWER_SECRET));
-        });
-
-        expect(trace()).toHaveTextContent("Related memories returned");
-        expect(trace()).not.toHaveTextContent("nightingale");
-        expect(trace()).not.toHaveTextContent("Legal approved");
+        expect(screen.queryByLabelText("Ask FNDR activity")).toBeNull();
+        await act(async () => { request.resolve(answer(ANSWER_SECRET)); });
+        expect(screen.getByText(ANSWER_SECRET)).toBeInTheDocument();
+        expect(screen.queryByLabelText("Ask FNDR activity")).toBeNull();
     });
 });

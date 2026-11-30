@@ -1,4 +1,6 @@
 .timeline-container {
+  --text-secondary: var(--text-primary);
+  --text-muted: var(--text-primary);
   box-sizing: border-box;
   width: 100%;
   max-width: 800px;
@@ -13,9 +15,7 @@
 }
 
 .result-card {
-  background: var(--surface-translucent);
-  backdrop-filter: blur(20px);
-  -webkit-backdrop-filter: blur(20px);
+  background: var(--surface);
   border: 1px solid var(--border);
   border-radius: var(--film-radius-lg);
   padding: 24px;
@@ -257,12 +257,20 @@
 
 /* Timeline States (Loading, Empty) */
 .timeline-state {
+  --text-secondary: var(--text-primary);
+  --text-muted: var(--text-primary);
+  box-sizing: border-box;
+  width: min(760px, 100%);
+  margin: 0 auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
   text-align: center;
-  min-height: 50vh;
+  min-height: 180px;
   padding: 40px;
   color: var(--text-muted);
 }
@@ -297,7 +305,10 @@
 
 .timeline-weak-note {
   margin: 0 0 12px;
-  color: var(--text-muted);
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  color: var(--text-primary);
   font-size: 0.9rem;
 }
 
@@ -380,4 +391,11 @@
   .result-card:hover {
     transform: none;
   }
+}
+
+.result-card .insight-label,
+.result-card .insight-value,
+[data-theme="light"] .result-card .insight-label,
+[data-theme="light"] .result-card .insight-value {
+  color: var(--text-primary);
 }
