@@ -50,6 +50,7 @@ fn model_consent(service: &FilesService) -> bool {
 pub fn start(app: AppHandle, state: Arc<AppState>) {
     let rebuild_store = Arc::clone(&state.store);
     let emitter = app.clone();
+    let change_emitter = app.clone();
     let privacy_state = Arc::clone(&state);
     let hooks = Hooks {
         path_allowed: Box::new(move |path| {
@@ -75,6 +76,9 @@ pub fn start(app: AppHandle, state: Arc<AppState>) {
         power: Box::new(mac_power),
         emit: Box::new(move |status: &FilesStatus| {
             let _ = emitter.emit("files://status", status);
+        }),
+        source_changed: Box::new(move || {
+            let _ = change_emitter.emit("files://source-changed", ());
         }),
     };
     let app_data_dir = match crate::config::fndr_app_data_dir(tauri::Manager::path(&app)) {

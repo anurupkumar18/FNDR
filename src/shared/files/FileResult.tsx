@@ -63,13 +63,13 @@ export function FileResult({ hit, id, selected, weaker, thumbnail, onSelect, onO
                 {place && <span className="file-result-place">{place}</span>}
             </span>
             {hit.excerpt && (
-                <span className="file-result-excerpt">
+                <span className="file-result-excerpt">Indexed passage:{" "}
                     {excerptParts(hit.excerpt).map((part, index) =>
                         part.marked ? <mark key={index}>{part.text}</mark> : <span key={index}>{part.text}</span>,
                     )}
                 </span>
             )}
-            {hit.observed_path_at_ms != null && <span className="file-result-folder">Current file result. This path was observed {new Date(hit.observed_path_at_ms).toLocaleDateString()}; the file may have changed.</span>}
+            {hit.observed_path_at_ms != null && <span className="file-result-folder">Indexed file result. This path was observed {new Date(hit.observed_path_at_ms).toLocaleDateString()}; the file may have changed.</span>}
             <span className="file-result-folder">{fileFolder(hit.path)}</span>
         </button>
     );
@@ -108,7 +108,7 @@ export function FilePreview({ hit, query = "", onClose }: { hit: FileHit; query?
 
     useEffect(() => {
         let live = true;
-        let unlisten: (() => void) | undefined;
+        let unlisteners: (() => void)[] = [];
         policyWatermark.current = null;
         const serial = ++policySerial.current;
         const valid = (stamp?: FilesPolicyStamp) => {
@@ -124,19 +124,23 @@ export function FilePreview({ hit, query = "", onClose }: { hit: FileHit; query?
         setPassageResult(null);
         setPassageUnavailable(false);
         setPolicyReadyFor(null);
-        void Promise.resolve().then(() => listen<FilesPolicyStamp>("privacy-policy-changed", (event) => {
-            const previous = policyWatermark.current;
-            if (previous && previous.session === event.payload.session && event.payload.generation <= previous.generation) return;
-            policyWatermark.current = event.payload;
+        const clearSource = () => {
             ++policySerial.current;
             setImageResult(null);
             setClipResult(null);
             setPassageResult(null);
             setPassageUnavailable(true);
             setPolicyReadyFor(null);
-        })).then((unsubscribe) => {
-            if (!live) { unsubscribe(); return; }
-            unlisten = unsubscribe;
+        };
+        void Promise.resolve().then(() => Promise.all([listen<FilesPolicyStamp>("privacy-policy-changed", (event) => {
+            const previous = policyWatermark.current;
+            if (previous && previous.session === event.payload.session && event.payload.generation <= previous.generation) return;
+            policyWatermark.current = event.payload;
+            clearSource();
+        }), listen("files://source-changed", clearSource)])).then((unsubscribes) => {
+            if (!live) { unsubscribes.forEach((unsubscribe) => unsubscribe()); return; }
+            unlisteners = unsubscribes;
+            if (policySerial.current !== serial) return;
             setPolicyReadyFor(hit);
             if (hasPreview(hit.kind)) {
                 void filesPreview(hit.path, hit.kind, hitPage(hit), moment)
@@ -155,7 +159,7 @@ export function FilePreview({ hit, query = "", onClose }: { hit: FileHit; query?
         return () => {
             live = false;
             ++policySerial.current;
-            unlisten?.();
+            unlisteners.forEach((unsubscribe) => unsubscribe());
         };
     }, [hit]);
 
@@ -216,6 +220,7 @@ export function FilePreview({ hit, query = "", onClose }: { hit: FileHit; query?
                     {clipState === "failed" && <span className="file-preview-span">It won’t play here. Open the file instead.</span>}
                 </div>
             )}
+            {passage && <span className="file-preview-span">Indexed passage</span>}
             {passage && firstLine !== null ? (
                 <pre className="file-preview-code" aria-label="The lines that matched">
                     {passage.split("\n").map((line, index) => (

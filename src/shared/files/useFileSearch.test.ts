@@ -4,8 +4,11 @@ import type { FilesSearchResult } from "@/shared/ipc/files";
 
 const files = vi.hoisted(() => ({ filesSearch: vi.fn() }));
 vi.mock("@/shared/ipc/files", () => files);
-const events = vi.hoisted(() => ({ handler: null as null | ((event: { payload: { session: string; generation: number } }) => void) }));
-vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async (_name, handler) => { events.handler = handler; return () => { events.handler = null; }; }) }));
+const events = vi.hoisted(() => ({ handler: null as null | ((event: { payload: { session: string; generation: number } }) => void), sourceHandler: null as null | (() => void) }));
+vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async (name, handler) => {
+    if (name === "files://source-changed") { events.sourceHandler = handler; return () => { events.sourceHandler = null; }; }
+    events.handler = handler; return () => { events.handler = null; };
+}) }));
 const stamp = { session: "test", generation: 0 };
 
 import { useFileSearch } from "./useFileSearch";
@@ -122,6 +125,19 @@ describe("useFileSearch", () => {
         expect(view.result.current.hits).toEqual([]);
         expect(view.result.current.strong).toBe(0);
         expect(view.result.current.searching).toBe(false);
+    });
+
+    it("clears on a source change, rejects the in-flight result and retries after quiet", async () => {
+        const pending = deferred();
+        files.filesSearch.mockReturnValueOnce(pending.promise).mockResolvedValue(answer(2));
+        const view = renderHook(() => useFileSearch("lease", true, 40));
+        await act(async () => undefined);
+        await act(async () => events.sourceHandler?.());
+        await act(async () => pending.resolve(answer(9)));
+        expect(view.result.current.strong).toBe(0);
+        await act(async () => vi.advanceTimersByTime(4000));
+        await act(async () => undefined);
+        expect(view.result.current.strong).toBe(2);
     });
 
     it("ignores an older policy event after a newer stamped result", async () => {

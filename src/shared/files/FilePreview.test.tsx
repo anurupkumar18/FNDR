@@ -8,8 +8,11 @@ const files = vi.hoisted(() => ({
     filesReveal: vi.fn(),
 }));
 vi.mock("@/shared/ipc/files", () => files);
-const events = vi.hoisted(() => ({ handler: null as null | ((event: { payload: { session: string; generation: number } }) => void) }));
-vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async (_name, handler) => { events.handler = handler; return () => { events.handler = null; }; }) }));
+const events = vi.hoisted(() => ({ handler: null as null | ((event: { payload: { session: string; generation: number } }) => void), sourceHandler: null as null | (() => void) }));
+vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async (name, handler) => {
+    if (name === "files://source-changed") { events.sourceHandler = handler; return () => { events.sourceHandler = null; }; }
+    events.handler = handler; return () => { events.handler = null; };
+}) }));
 const stamp = { session: "test", generation: 0 };
 
 import { FilePreview } from "./FileResult";
@@ -77,6 +80,15 @@ describe("FilePreview", () => {
         render(<FilePreview hit={pdf} query="written notice" onClose={() => undefined} />);
         expect(await screen.findByText(/Either party may end the lease/)).toBeInTheDocument();
         expect(files.filesPassage).toHaveBeenCalledWith(pdf.path, pdf.segment_id, pdf.provenance);
+    });
+
+    it("clears an indexed passage on a source change", async () => {
+        files.filesPassage.mockResolvedValue({ text: "old indexed passage", policy_stamp: stamp });
+        render(<FilePreview hit={hit({ path: "/synthetic/old.md", kind: "doc", segment: "chunk" })} onClose={() => undefined} />);
+        expect(await screen.findByText(/old indexed passage/)).toBeInTheDocument();
+        fireEvent.click(screen.getByRole("region", { name: "Preview of old.md" }));
+        events.sourceHandler?.();
+        await waitFor(() => expect(screen.queryByText(/old indexed passage/)).not.toBeInTheDocument());
     });
 
     it("does not show a stale excerpt when the passage cannot be resolved", async () => {

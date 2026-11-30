@@ -58,6 +58,7 @@ pub struct Hooks {
     pub minute: Box<dyn Fn() -> u16 + Send + Sync>,
     pub power: Box<dyn Fn() -> Power + Send + Sync>,
     pub emit: Box<dyn Fn(&FilesStatus) + Send + Sync>,
+    pub source_changed: Box<dyn Fn() + Send + Sync>,
 }
 
 /// The Mac's power, for DigUp's power policy: a big catch-up waits in Low
@@ -998,6 +999,8 @@ impl FilesService {
             signal.wake = true;
             signal.changed_at = Some(Instant::now());
             service.wakeup.notify_all();
+            drop(signal);
+            (service.hooks.source_changed)();
         };
         let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
             let Ok(event) = event else { return };
@@ -1123,6 +1126,7 @@ mod tests {
             minute: Box::new(move || minute),
             power: Box::new(move || power),
             emit: Box::new(move |status| log.lock().push(status.state)),
+            source_changed: Box::new(|| {}),
         };
         if !FilesSettings::path(dir).exists() {
             FilesSettings::default().save(dir).unwrap();
@@ -1290,6 +1294,7 @@ mod tests {
             minute: Box::new(|| 720),
             power: Box::new(Power::default),
             emit: Box::new(|_| {}),
+            source_changed: Box::new(|| {}),
         };
         let service = FilesService::start(dir.path().to_path_buf(), programs, hooks);
         service
@@ -1361,6 +1366,53 @@ mod tests {
             let wrong = crate::ipc::commands::files::join_observed_file_results(&store, Arc::clone(&service), search, wrong_time, None, vec![], 100, false).await.unwrap();
             assert!(wrong.hits.is_empty());
         });
+        service.stop();
+    }
+
+    #[test]
+    fn file_watcher_notifies_source_change_before_reindex() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = documents(dir.path());
+        let model_dir = model::dir(dir.path());
+        std::fs::create_dir_all(&model_dir).unwrap();
+        for file in model::ALL {
+            std::fs::write(model_dir.join(file.name), b"stand-in").unwrap();
+        }
+        let changes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let observed = Arc::clone(&changes);
+        let hooks = Hooks {
+            path_allowed: Box::new(|_| true),
+            hold: Box::new(|| None),
+            minute: Box::new(|| 720),
+            power: Box::new(Power::default),
+            emit: Box::new(|_| {}),
+            source_changed: Box::new(move || {
+                observed.fetch_add(1, Ordering::SeqCst);
+            }),
+        };
+        let programs = Programs {
+            helper: Some(fake(dir.path(), "helper", HELPER_READY, HELPER_ANSWER)),
+            reader: None,
+        };
+        let service = FilesService::start(dir.path().to_path_buf(), programs, hooks);
+        service
+            .set_settings(FilesSettings {
+                enabled: true,
+                folders: vec![folder.to_string_lossy().into()],
+                ..FilesSettings::default()
+            })
+            .unwrap();
+        wait_for(&service, FilesState::Idle);
+        let before = changes.load(Ordering::SeqCst);
+        std::fs::write(folder.join("invoice.md"), "replacement content").unwrap();
+        let start = Instant::now();
+        while changes.load(Ordering::SeqCst) == before {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "watcher did not publish change"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
         service.stop();
     }
 

@@ -93,7 +93,7 @@ describe("FilesResults", () => {
         await act(async () => vi.advanceTimersByTime(250));
         expect(screen.getByText("Some observations may be missing from these results.")).toBeInTheDocument();
         expect(screen.getByText("Words only: rebuild the Files index to restore meaning search.")).toBeInTheDocument();
-        expect(screen.getByRole("option", { name: /paper\.pdf/ })).toHaveTextContent(/Current file result.*path was observed.*file may have changed/);
+        expect(screen.getByRole("option", { name: /paper\.pdf/ })).toHaveTextContent(/Indexed file result.*path was observed.*file may have changed/);
     });
 
     it("explains when an old index can search only by words", async () => {

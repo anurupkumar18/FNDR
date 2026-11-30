@@ -25,6 +25,7 @@ export function useFileSearch(query: string, enabled: boolean, limit: number, ki
     const [observationCoverageIncomplete, setObservationCoverageIncomplete] = useState(false);
     const [semanticStatus, setSemanticStatus] = useState<FilesSemanticStatus | null>(null);
     const seq = useRef(0);
+    const [sourceRefresh, setSourceRefresh] = useState(0);
 
     useEffect(() => {
         const trimmed = query.trim();
@@ -34,8 +35,9 @@ export function useFileSearch(query: string, enabled: boolean, limit: number, ki
         let semanticFailed = false;
         let active = true;
         let newest: FilesPolicyStamp | null = null;
-        let unlisten: (() => void) | undefined;
+        let unlisteners: (() => void)[] = [];
         let timer: number | undefined;
+        let retry: number | undefined;
         const valid = (stamp?: FilesPolicyStamp) => stamp !== undefined &&
             (newest === null || (stamp.session === newest.session && stamp.generation >= newest.generation));
         if (!enabled || !trimmed) {
@@ -52,7 +54,7 @@ export function useFileSearch(query: string, enabled: boolean, limit: number, ki
         setSemanticStatus(null);
         setObservationCoverageIncomplete(false);
         setSearching(true);
-        void Promise.resolve().then(() => listen<FilesPolicyStamp>("privacy-policy-changed", (event) => {
+        void Promise.resolve().then(() => Promise.all([listen<FilesPolicyStamp>("privacy-policy-changed", (event) => {
             if (newest && newest.session === event.payload.session && event.payload.generation <= newest.generation) return;
             newest = event.payload;
             ++seq.current;
@@ -62,9 +64,19 @@ export function useFileSearch(query: string, enabled: boolean, limit: number, ki
             setPhase(null);
             setSemanticStatus(null);
             setObservationCoverageIncomplete(false);
-        })).then((unsubscribe) => {
-            if (!active) { unsubscribe(); return; }
-            unlisten = unsubscribe;
+        }), listen("files://source-changed", () => {
+            ++seq.current;
+            setHits([]);
+            setStrong(0);
+            setSearching(false);
+            setPhase(null);
+            if (timer !== undefined) window.clearTimeout(timer);
+            if (retry !== undefined) window.clearTimeout(retry);
+            retry = window.setTimeout(() => setSourceRefresh((value) => value + 1), 4000);
+        })])).then((unsubscribes) => {
+            if (!active) { unsubscribes.forEach((unsubscribe) => unsubscribe()); return; }
+            unlisteners = unsubscribes;
+            if (seq.current !== current) return;
             (observationContext === undefined && !timeFilter && !appFilter ? filesSearch(trimmed, kinds, limit, true) : filesSearch(trimmed, kinds, limit, true, observationContext, timeFilter, appFilter))
                 .then((result) => {
                     if (seq.current !== current || final || !valid(result.policy_stamp)) return;
@@ -99,10 +111,11 @@ export function useFileSearch(query: string, enabled: boolean, limit: number, ki
         return () => {
             active = false;
             if (timer !== undefined) window.clearTimeout(timer);
-            unlisten?.();
+            if (retry !== undefined) window.clearTimeout(retry);
+            unlisteners.forEach((unsubscribe) => unsubscribe());
             ++seq.current;
         };
-    }, [query, enabled, limit, kinds, observationContext, timeFilter, appFilter]);
+    }, [query, enabled, limit, kinds, observationContext, timeFilter, appFilter, sourceRefresh]);
 
     return { hits, strong, searching, phase, semanticStatus, observationCoverageIncomplete };
 }
