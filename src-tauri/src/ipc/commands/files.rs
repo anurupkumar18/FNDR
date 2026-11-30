@@ -58,8 +58,7 @@ pub fn start(app: AppHandle, state: Arc<AppState>) {
             path_allowed(path, &config.blocklist)
         }),
         hold: Box::new(move || {
-            let (skip, reason) =
-                crate::telemetry::system_metrics::pressure_recommends_skipping_heavy_models();
+            let (skip, reason) = crate::telemetry::system_metrics::files_pressure_recommends_hold();
             if skip {
                 return Some(format!("waiting for memory ({reason})"));
             }
