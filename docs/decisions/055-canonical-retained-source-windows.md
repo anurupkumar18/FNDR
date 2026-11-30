@@ -1,6 +1,6 @@
 # ADR 055: Normalize overlapping retained source windows
 
-Status: implemented; 72 memory-review tests and paired synthetic real-model contract checks passed.
+Status: overlap normalization implemented and qualified; current-origin authorization correction implemented with focused regression validation.
 Date: 2026-11-30.
 Decision authority: delegated engineering choices with peer review.
 
@@ -10,13 +10,21 @@ One captured `cargo test` run appeared repeatedly in review input because adjace
 
 [quote_at](../../src-tauri/src/inference/extraction_evidence.rs) retains a selected line plus adjacent context so speakers, negations and qualifiers are not removed. Its anchor is one-based; a window begins at `anchor.saturating_sub(2) + 1` and contains at most three physical lines. The source SHA identifies the bounded extraction text, not original file bytes or an event identity.
 
-[The canonical source resolver](../../src-tauri/src/memory_review/source.rs) reconstructs exact physical lines keyed by selected snapshot SHA and original line position. It preserves trailing blank context with newline splitting, merges only overlapping or adjacent windows within that snapshot, and emits each physical line once. Equal wording at different positions or in different snapshots remains distinct. Current-before-history ordering and same-hash supersession remain unchanged; an empty current snapshot cannot revive older same-hash statements.
+[The canonical source resolver](../../src-tauri/src/memory_review/source.rs) reconstructs exact physical lines keyed by selected snapshot SHA and original line position. It preserves trailing blank context with newline splitting, merges only overlapping or adjacent windows within that snapshot, and emits each physical line once. Equal wording at different positions remains distinct. The original v2 normalizer could order current and historical snapshots without conflating their lines; that mechanical distinction did not authenticate their original privacy context. The current authorization boundary selects only the current envelope. Historical source snapshots stay stored but are never reused as evidence; an empty current snapshot cannot revive old statements.
 
 All retained windows are validated before budget selection. Invalid anchors, windows beyond the 4,000-line bound, conflicting text at the same position and contradictory inferred end-of-source boundaries fail closed. A short window ending at its anchor establishes the source end; later same-hash lines would imply missing adjacent context and are rejected. No conflict is resolved by choosing the newer or more convenient wording.
 
-Components remain in original line order, with gaps and separate snapshots separated. The resolver includes complete components under the existing 4,000-character budget and stops before the first later component that cannot fit. It never clips a qualifier or skips to cheaper later excerpts. A first component larger than the budget is an error, not permission to fall back to other text.
+Components remain in original line order, with gaps separated. The resolver includes complete components under the existing 4,000-character budget and stops before the first later component that cannot fit. It never clips a qualifier or skips to cheaper later excerpts. A first component larger than the budget is an error, not permission to fall back to other text.
 
-The digest covers `host_quotes_v2`, ordered source SHA/ranges/physical lines, and the original statement references supplying those components. The durable review pipeline becomes `retained_source_review_v4`, so earlier checkpoints cannot suppress processing under the changed input representation. Stored extraction evidence stays version 1; previous review history is retained. Verbatim-source selection, prompts, parsers, model selection and embedding composition are unchanged.
+The digest covers `host_quotes_v2`, ordered source SHA/ranges/physical lines, and the original statement references supplying those components. The initial representation change used `retained_source_review_v4`. Current-origin authorization advances it to `retained_source_review_v5` and includes the selected origin in the source digest, so old checkpoints cannot suppress processing under the changed authority. Stored extraction evidence stays version 1; previous review and source history remain on disk. Prompts, parsers, model selection and embedding composition are unchanged.
+
+## Current-origin authorization
+
+A merged survivor can inherit an older source envelope while taking the incoming app and a selected title/URL. Parent visibility alone therefore cannot authorize a retained quote. [The origin helper](../../src-tauri/src/memory_review/source_origin.rs) binds the current envelope SHA to its original native app, bundle, window title and URL at fresh capture construction. Merges preserve only the input binding whose exact current envelope survives. Unknown merged origin, malformed bindings and mismatched SHA fail closed; no historical snapshot is promoted. New capture merges additionally require equal app and optional bundle identity.
+
+Policy-aware consumers authorize both the current parent and this independent origin. Config-free consumers require exact origin equality with the parent and still rely on their caller's parent authorization. Legacy unmerged records may use their direct parent identity; any consolidated/source-history/time-span marker disables that fallback. Merged verbatim text cannot bypass missing origin. These rules authorize the selected current quote, not all generated descriptions or historical revisions on its parent. Inspector/graph consumers therefore conservatively omit merged source records until those fields have their own provenance.
+
+The origin fields have UTF-8 byte bounds: app 1,024, bundle 1,024, title 4,096, URL 8,192. Oversized fresh bindings are not persisted and source selection refuses them. The ordinary Editor/Public parser fixture adds 184 serialized bytes. Checks perform no filesystem, network or model calls. Existing stored histories and rows are preserved; origin-unknown merged descriptions on legacy Search surfaces remain a separate C04 limitation, not an authenticated source.
 
 ## Paired observed example
 

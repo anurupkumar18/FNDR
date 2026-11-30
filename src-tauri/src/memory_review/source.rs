@@ -9,6 +9,11 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::Ordering;
 
+#[path = "source_origin.rs"]
+mod source_origin;
+pub(crate) use source_origin::{authorized_current_evidence, current_source_evidence,
+    preserve_merged_source_origin, record_has_merged_source, stamp_current_source_origin};
+
 const MAX_SOURCE_CHARS: usize = 4000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,35 +37,18 @@ fn source(kind: &'static str, text: String, captured_at: Option<i64>) -> SourceI
 /// Returns an error for unsupported or malformed source markers; those cannot
 /// silently fall back to other text or an older snapshot.
 pub(crate) fn host_source(record: &MemoryRecord) -> Result<Option<SourceInput>, String> {
-    let raw = record.raw_evidence.trim();
-    if raw.is_empty() {
-        return Ok(None);
-    }
-    let value: Value = match serde_json::from_str::<Value>(raw) {
-        Ok(value) if value.is_object() => value,
-        _ if !raw.contains("source_evidence") => return Ok(None),
-        _ => return Err("Invalid source metadata".into()),
-    };
-    let mut snapshots = Vec::new();
-    if let Some(current) = value.get("source_evidence").filter(|v| !v.is_null()) {
-        snapshots.push(current);
-    }
-    if let Some(history) = value.get("source_evidence_history") {
-        let history = history.as_array().ok_or("Invalid source history")?;
-        if history.len() > 3 {
-            return Err("Source history exceeds budget".into());
-        }
-        snapshots.extend(history);
-    }
-    for snapshot in &snapshots {
-        let single = json!({"source_evidence":snapshot}).to_string();
-        if crate::inference::extraction_evidence::source_evidence_sets_from_raw(&single).len() != 1
-        {
-            return Err("Unsupported source metadata".into());
-        }
-    }
+    canonical_host(record, current_source_evidence(record)?)
+}
+
+fn authorized_host_source(record: &MemoryRecord, blocklist: &[String]) -> Result<Option<SourceInput>, String> {
+    canonical_host(record, authorized_current_evidence(record, blocklist)?)
+}
+
+fn canonical_host(record: &MemoryRecord, evidence: Option<crate::inference::extraction_evidence::ExtractionEvidence>) -> Result<Option<SourceInput>, String> {
+    let Some(evidence) = evidence else { return Ok(None); };
+    let origin = source_origin::origin_digest_value(record, &evidence.source_sha256)?;
     let mut components = Vec::new();
-    for evidence in crate::inference::extraction_evidence::source_evidence_sets_from_raw(raw) {
+    for evidence in [evidence] {
         let mut lines = BTreeMap::<u32, String>::new();
         let mut refs = Vec::new();
         let mut source_end = None;
@@ -124,7 +112,7 @@ pub(crate) fn host_source(record: &MemoryRecord) -> Result<Option<SourceInput>, 
     if selected.is_empty() { return Ok(None); }
     let text = selected.join("\n\n");
     let digest = format!("{:x}", Sha256::digest(
-        json!({"kind":"host_quotes_v2", "components":provenance}).to_string().as_bytes()
+        json!({"kind":"host_quotes_v2", "origin":origin, "components":provenance}).to_string().as_bytes()
     ));
     Ok(Some(SourceInput { kind: "host_quotes_v2", text, digest, captured_at: None }))
 }
@@ -135,6 +123,7 @@ fn from_entry(
     state: &AppState,
     now_ms: i64,
 ) -> Option<SourceInput> {
+    if record_has_merged_source(record) { return None; }
     let entry = entry?;
     let config = state.config.read();
     if !config.verbatim.enabled
@@ -182,7 +171,8 @@ pub(crate) async fn resolve_admitted(
     ) {
         return Ok(None);
     }
-    match host_source(&record) {
+    let host = authorized_host_source(&record, &state.config.read().blocklist);
+    match host {
         Ok(Some(input)) => Ok(Some((record, input))),
         Err(_) => Ok(None),
         Ok(None) => {
@@ -237,7 +227,7 @@ pub(crate) async fn resolve_page(
         {
             continue;
         }
-        match host_source(record) {
+        match authorized_host_source(record, &blocklist) {
             Ok(Some(input)) => {
                 inputs.insert(id.clone(), input);
             }
@@ -275,6 +265,13 @@ pub(crate) fn seed_test_source(record: &mut MemoryRecord) {
         .unwrap_or_else(|| json!({}));
     raw["source_evidence"] = serde_json::to_value(draft.source_evidence).unwrap();
     record.raw_evidence = raw.to_string();
+    let mut fresh = record.clone();
+    fresh.is_consolidated = false;
+    fresh.consolidated_from.clear();
+    fresh.timestamp_start = fresh.timestamp;
+    fresh.timestamp_end = fresh.timestamp;
+    stamp_current_source_origin(&mut fresh);
+    record.raw_evidence = fresh.raw_evidence;
 }
 
 #[cfg(test)]
@@ -379,8 +376,12 @@ mod tests {
             "source_evidence":evidence('a', vec![reference(1, "Repeated line\nQualifier"), reference(5, "Previous\nRepeated line\nQualifier")]),
             "source_evidence_history":[evidence('b', vec![reference(1, "Repeated line\nQualifier")])]
         }).to_string(), ..Default::default() };
+        assert!(host_source(&record).is_err(), "unknown historical origin must refuse");
+        let mut raw: Value = serde_json::from_str(&record.raw_evidence).unwrap();
+        raw.as_object_mut().unwrap().remove("source_evidence_history");
+        record.raw_evidence = raw.to_string();
         let result = host_source(&record).unwrap().unwrap();
-        assert_eq!(result.text.matches("Repeated line").count(), 3);
+        assert_eq!(result.text.matches("Repeated line").count(), 2);
         record.raw_evidence = json!({"source_evidence":evidence('a', vec![
             reference(1, "One\nTwo"), reference(2, "One\nChanged\nThree")
         ])}).to_string();
@@ -399,12 +400,12 @@ mod tests {
         let b = "b".repeat(1000);
         let c = "c".repeat(1000);
         let d = "d".repeat(1000);
+        let window = |text: &str| format!("{text}\nx\ny");
         let record = MemoryRecord { raw_evidence: json!({
-            "source_evidence": evidence('a', vec![reference(1, &a)]),
-            "source_evidence_history": [evidence('b', vec![reference(1, &b)]), evidence('c', vec![reference(1, &c)]), evidence('d', vec![reference(1, &d)])]
+            "source_evidence": evidence('a', vec![reference(2, &window(&a)), reference(6, &window(&b)), reference(10, &window(&c)), reference(14, &window(&d))])
         }).to_string(), ..Default::default() };
         let result = host_source(&record).unwrap().unwrap();
-        assert_eq!(result.text, format!("{a}\n\n{b}\n\n{c}"));
+        assert_eq!(result.text, format!("{}\n\n{}\n\n{}", window(&a), window(&b), window(&c)));
         let line = "x".repeat(340);
         let mut connected = vec![reference(1, &format!("{line}\n{line}"))];
         for anchor in [4, 6, 8, 10] {
@@ -427,11 +428,11 @@ mod tests {
         assert_eq!(source.kind, "host_quotes_v2");
         record.clean_text = "Generated snippet says ship.".into();
         assert_eq!(host_source(&record).unwrap().unwrap(), source);
-        let first = source.digest.clone();
         let mut changed: Value = serde_json::from_str(&record.raw_evidence).unwrap();
         changed["source_evidence"]["source_sha256"] = json!("b".repeat(64));
         record.raw_evidence = changed.to_string();
-        assert_ne!(host_source(&record).unwrap().unwrap().digest, first);
+        assert!(host_source(&record).is_err(), "SHA mismatch cannot inherit origin");
+        changed["source_evidence_origin"]["source_sha256"] = json!("b".repeat(64));
         let old = changed["source_evidence"].clone();
         changed["source_evidence"]["statements"] = json!([]);
         changed["source_evidence_history"] = json!([old]);
