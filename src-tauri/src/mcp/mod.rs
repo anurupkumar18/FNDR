@@ -5354,7 +5354,7 @@ mod tests {
         );
     }
 
-    /// Four synthetic memories a few minutes old, for the search contract.
+    /// Synthetic memories for the search contract, including a Friday observation.
     fn build_seeded_search_state(runtime: &tokio::runtime::Runtime) -> Arc<AppState> {
         std::env::set_var("FNDR_ALLOW_MOCK_EMBEDDER", "1");
         let temp_dir = tempdir().expect("tempdir");
@@ -5410,6 +5410,13 @@ mod tests {
             .embed_batch(&texts)
             .expect("embeddings");
         let now = chrono::Utc::now().timestamp_millis();
+        let friday = crate::context_runtime::query_filters::parse_query_filters(
+            "team lunch on Friday",
+            chrono::Local::now(),
+            &[],
+        )
+        .time
+        .expect("Friday filter");
         let records = rows
             .iter()
             .zip(embeddings)
@@ -5417,7 +5424,11 @@ mod tests {
             .map(
                 |(index, ((id, app, title, text), embedding))| MemoryRecord {
                     id: id.to_string(),
-                    timestamp: now - (index as i64 + 1) * 60_000,
+                    timestamp: if *id == "lunch" {
+                        friday.start_ms
+                    } else {
+                        now - (index as i64 + 1) * 60_000
+                    },
                     app_name: app.to_string(),
                     window_title: title.to_string(),
                     session_id: format!("session-{id}"),
@@ -5438,6 +5449,41 @@ mod tests {
             .block_on(app_state.store.add_batch(&records))
             .expect("add records");
         app_state
+    }
+
+    #[test]
+    fn real_store_recall_projection_keeps_legacy_visible_and_blocks_target_dependency() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let state = build_seeded_search_state(&runtime);
+        let raw = serde_json::json!({"observed_targets":[{"version":1,"observation_id":"00000000-0000-4000-8000-000000000001","observed_at_ms":100,"acquisition":"ax_document","app_name":"Preview","target":{"kind":"file_path","value":"/synthetic/secret-plan.pdf","policy_path":"/synthetic/secret-plan.pdf"}}]}).to_string();
+        let record = MemoryRecord {
+            id: "blocked-target".into(),
+            timestamp: chrono::Utc::now().timestamp_millis() - 500,
+            app_name: "Preview".into(),
+            window_title: "Public title".into(),
+            clean_text: "Public looking contents".into(),
+            raw_evidence: raw,
+            ..Default::default()
+        };
+        runtime
+            .block_on(state.store.add_batch_preserving_ids(&[record]))
+            .unwrap();
+        let rows = runtime
+            .block_on(state.store.get_search_results_in_range(0, i64::MAX))
+            .unwrap();
+        let ordinary = rows.iter().find(|row| row.id == "vendor").unwrap();
+        let blocked = rows.iter().find(|row| row.id == "blocked-target").unwrap();
+        assert_eq!(
+            provenance::gate(ordinary, &["secret-plan".into()], false),
+            provenance::Gate::Open
+        );
+        assert_eq!(
+            provenance::gate(blocked, &["secret-plan".into()], false),
+            provenance::Gate::Hidden
+        );
+        assert!(!serde_json::to_string(blocked)
+            .unwrap()
+            .contains("secret-plan.pdf"));
     }
 
     #[test]
