@@ -226,6 +226,12 @@ fn raw_evidence_json(raw_evidence: &str) -> Option<Value> {
     serde_json::from_str::<Value>(trimmed).ok()
 }
 
+fn inspector_evidence_json(raw: &str) -> Option<Value> {
+    let mut value = raw_evidence_json(raw)?;
+    value.as_object_mut()?.remove("review_history");
+    Some(value)
+}
+
 fn derive_grounding_confidence(memory: &MemoryRecord, evidence: Option<&Value>) -> f32 {
     evidence
         .and_then(|value| {
@@ -714,7 +720,9 @@ async fn memory_debug_inspector(
             })
         })
         .collect();
-    let evidence = raw_evidence_json(&memory.raw_evidence);
+    let evidence = inspector_evidence_json(&memory.raw_evidence);
+    let inspector_raw = evidence.as_ref().map(Value::to_string).unwrap_or_default();
+    let visual_semantics = evidence.clone().unwrap_or_else(|| serde_json::json!({}));
     let grounding_confidence = derive_grounding_confidence(&memory, evidence.as_ref());
     let extraction_issues = derive_extraction_issues(evidence.as_ref());
     let ocr_quality_stats = derive_ocr_quality_stats(&memory, evidence.as_ref());
@@ -770,11 +778,10 @@ async fn memory_debug_inspector(
             "text": truncate_chars(&memory.text, 1800),
             "clean_text": truncate_chars(&memory.clean_text, 1800),
             "internal_context": truncate_chars(&memory.internal_context, 1400),
-            "raw_evidence": truncate_chars(&memory.raw_evidence, 2200),
+            "raw_evidence": truncate_chars(&inspector_raw, 2200),
             "parsed_raw_evidence": evidence,
         }),
-        visual_semantics: serde_json::from_str::<serde_json::Value>(&memory.raw_evidence)
-            .unwrap_or_else(|_| serde_json::json!({})),
+        visual_semantics,
         graph,
         storage_outcome: inspected_storage_outcome,
         quality_gate_reason: inspected_quality_gate_reason,
@@ -1630,7 +1637,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let state = inspector_state(dir.path());
         let mut standalone = inspector_memory("standalone");
-        standalone.raw_evidence = serde_json::json!({"review_history":[{"previous":{"memory_context":"VISIBLE_HISTORY"}}]}).to_string();
+        let mut standalone_raw: Value = serde_json::from_str(&standalone.raw_evidence).unwrap();
+        standalone_raw["review_history"] = serde_json::json!([{
+            "previous":{"memory_context":"BLOCKED_NEIGHBOR from earlier repair"}
+        }]);
+        standalone.raw_evidence = standalone_raw.to_string();
+        standalone.memory_context = "Current authorized source description.".into();
         let mut merged = inspector_memory("merged");
         merged.consolidated_from = vec!["old-private".into()];
         merged.raw_evidence = serde_json::json!({"review_history":[{"previous":{"memory_context":"PRIVATE_HISTORY"}}]}).to_string();
@@ -1640,9 +1652,19 @@ mod tests {
         let visible = runtime
             .block_on(memory_debug_inspector_stamped(&state, "standalone", None))
             .unwrap();
-        assert!(serde_json::to_string(&visible)
+        let visible_json = serde_json::to_string(&visible).unwrap();
+        assert!(visible_json.contains("Current authorized source description."));
+        assert!(visible_json.contains("Reviewed release verification evidence"));
+        assert!(!visible_json.contains("BLOCKED_NEIGHBOR"));
+        assert!(visible.raw_ocr_evidence["parsed_raw_evidence"]
+            .get("review_history")
+            .is_none());
+        assert!(visible.visual_semantics.get("review_history").is_none());
+        let standalone_stored = runtime
+            .block_on(state.store.get_memory_by_id("standalone"))
             .unwrap()
-            .contains("VISIBLE_HISTORY"));
+            .unwrap();
+        assert!(standalone_stored.raw_evidence.contains("BLOCKED_NEIGHBOR"));
         assert!(runtime
             .block_on(memory_debug_inspector_stamped(&state, "merged", None))
             .is_err());
@@ -1654,6 +1676,26 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(stored.raw_evidence.contains("PRIVATE_HISTORY"));
+    }
+
+    #[test]
+    fn debug_inspector_never_returns_malformed_raw_history() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let state = inspector_state(dir.path());
+        let mut record = inspector_memory("malformed");
+        record.raw_evidence = r#"{"review_history": "BLOCKED_NEIGHBOR""#.into();
+        runtime
+            .block_on(state.store.add_batch_preserving_ids(&[record]))
+            .unwrap();
+        let inspector = runtime
+            .block_on(memory_debug_inspector_stamped(&state, "malformed", None))
+            .unwrap();
+        assert!(!serde_json::to_string(&inspector)
+            .unwrap()
+            .contains("BLOCKED_NEIGHBOR"));
+        assert!(inspector_evidence_json(r#"{"review_history": "BLOCKED_NEIGHBOR""#).is_none());
+        assert!(inspector_evidence_json(r#""BLOCKED_NEIGHBOR""#).is_none());
     }
 
     #[test]
