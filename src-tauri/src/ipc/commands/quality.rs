@@ -1301,6 +1301,8 @@ mod tests {
         let state = inspector_state(dir.path());
         let mut row = inspector_memory("moving");
         row.timestamp = 15;
+        row.timestamp_start = 15;
+        row.timestamp_end = 15;
         runtime.block_on(state.store.add_batch_preserving_ids(&[row])).unwrap();
         let mut stream = runtime.block_on(state.store.stream_review_rows(10, 20)).unwrap();
         let snapshot = runtime.block_on(stream.try_next()).unwrap().unwrap();
@@ -1310,6 +1312,8 @@ mod tests {
             let before = runtime.block_on(state.store.get_memory_by_id("moving")).unwrap().unwrap();
             let mut moved = before.clone();
             moved.timestamp = timestamp;
+            moved.timestamp_start = timestamp;
+            moved.timestamp_end = timestamp;
             runtime.block_on(state.store.delete_memory_by_id("moving")).unwrap();
             runtime.block_on(state.store.add_batch_preserving_ids(&[moved])).unwrap();
             let result = runtime.block_on(resolve_repair_in_range(&state, &snapshot[0].id, &stamp, 10, 20)).unwrap();
