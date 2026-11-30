@@ -122,6 +122,72 @@ pub(crate) fn native_target(
     Ok(vec![item])
 }
 
+/// Capture only application-exposed targets. Path resolution is bounded and
+/// failure records no path; this does not bind the target to screenshot bytes.
+pub(crate) async fn acquire_native_targets(
+    observed_at_ms: i64,
+    app_name: &str,
+    bundle_id: Option<&str>,
+    document_path: Option<&str>,
+    browser_url: Option<&str>,
+    blocklist: &[String],
+) -> Result<(Vec<ObservedTarget>, Vec<UnavailableTarget>), String> {
+    if app_name.trim().is_empty()
+        || crate::privacy::Blocklist::is_internal_app(app_name, bundle_id)
+        || crate::privacy::Blocklist::is_blocked(app_name, blocklist)
+    {
+        return Err("Capture app is not permitted.".into());
+    }
+    let mut targets = Vec::new();
+    let mut unavailable = Vec::new();
+    for (document, browser) in [(document_path, None), (None, browser_url)] {
+        if document.is_none() && browser.is_none() {
+            continue;
+        }
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut item = native_target(&id, observed_at_ms, document, browser, None)?.remove(0);
+        item.app_name = Some(app_name.to_owned());
+        item.bundle_id = bundle_id.map(str::to_owned);
+        if let Some(path) = document {
+            if crate::privacy::Blocklist::is_context_blocked(Some(path), None, blocklist) {
+                return Err("Capture target is not permitted.".into());
+            }
+            static RESOLUTION: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
+                std::sync::OnceLock::new();
+            let permit = RESOLUTION
+                .get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(1)))
+                .clone()
+                .try_acquire_owned();
+            let resolved = if let Ok(permit) = permit {
+                let path = path.to_owned();
+                let task = tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    std::fs::canonicalize(path)
+                        .ok()
+                        .and_then(|p| p.to_str().map(str::to_owned))
+                });
+                tokio::time::timeout(std::time::Duration::from_millis(100), task)
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .flatten()
+            } else {
+                None
+            };
+            let Some(resolved) = resolved else {
+                unavailable.push(unavailable_target(&id, observed_at_ms)?);
+                continue;
+            };
+            item.target.policy_path = Some(resolved);
+        }
+        if !valid_observation(&item) || !observation_permitted(&item, blocklist) {
+            return Err("Capture target is not permitted.".into());
+        }
+        targets.push(item);
+    }
+    Ok((targets, unavailable))
+}
+
 fn parse_raw(raw: &str) -> Result<Value, String> {
     match serde_json::from_str::<Value>(raw) {
         Ok(value) if value.is_object() => Ok(value),
@@ -378,6 +444,38 @@ mod tests {
         assert_eq!(merged["observed_targets"][1]["observed_at_ms"], 200);
         assert_eq!(merged["review_history"].as_array().unwrap().len(), 2);
         assert!(merged.get("review_work").is_none());
+    }
+
+    #[tokio::test]
+    async fn acquisition_records_original_app_and_does_not_link_unresolved_paths() {
+        let (targets, unavailable) = acquire_native_targets(
+            300,
+            "Browser",
+            Some("example.browser"),
+            Some("/definitely-unavailable-fndr-test/file.pdf"),
+            Some("https://example.test/page"),
+            &[],
+        )
+        .await
+        .unwrap();
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].app_name.as_deref(), Some("Browser"));
+        assert_eq!(targets[0].observed_at_ms, 300);
+        assert!(targets[0].source_snapshot_id.is_none());
+        assert_eq!(unavailable.len(), 1);
+        assert!(!serde_json::to_string(&unavailable)
+            .unwrap()
+            .contains("file.pdf"));
+        assert!(acquire_native_targets(
+            300,
+            "Browser",
+            None,
+            None,
+            Some("https://example.test/page"),
+            &["example.test".into()]
+        )
+        .await
+        .is_err());
     }
 
     #[test]

@@ -10,8 +10,8 @@ mod dedupe;
 pub mod enrich_policy;
 pub mod entity_extractor;
 pub(crate) mod macos;
-pub mod permissions;
 pub(crate) mod observed_targets;
+pub mod permissions;
 mod sampling;
 pub mod text_cleanup;
 
@@ -22,8 +22,8 @@ pub use dedupe::{
 };
 pub use macos::bgra_to_png;
 pub use sampling::{
-    content_input_idle_seconds, AdaptiveSampler, CaptureTrigger, ScreenObservation, TriggerGate,
-    TriggerPolicy,
+    any_input_idle_seconds, content_input_idle_seconds, AdaptiveSampler, CaptureTrigger,
+    ScreenObservation, TriggerGate, TriggerPolicy,
 };
 
 /// Convenience wrapper: return just the frontmost app name on macOS.
@@ -2076,6 +2076,7 @@ pub async fn run_capture_loop(state: Arc<AppState>) -> Result<(), Box<dyn std::e
     // Batch buffer
     let mut batch: Vec<MemoryRecord> = Vec::new();
     let mut batch_outcomes: Vec<crate::StoreOutcome> = Vec::new();
+    let mut batch_stamp: Option<crate::privacy::policy::PolicyStamp> = None;
     let mut continuity_index: HashMap<String, String> = HashMap::new();
     let mut last_flush = Instant::now();
 
@@ -2131,6 +2132,24 @@ pub async fn run_capture_loop(state: Arc<AppState>) -> Result<(), Box<dyn std::e
             last_status_fingerprint = Some(status_fingerprint);
         }
 
+        let Ok(capture_stamp) = state.privacy_policy.snapshot() else {
+            batch.clear();
+            batch_outcomes.clear();
+            batch_stamp = None;
+            continuity_index.clear();
+            purge_capture_artifacts(state.store.frames_dir());
+            tokio::time::sleep(PAUSED_POLL_INTERVAL).await;
+            continue;
+        };
+        if !batch.is_empty() && batch_stamp.as_ref() != Some(&capture_stamp) {
+            batch.clear();
+            batch_outcomes.clear();
+            continuity_index.clear();
+            purge_capture_artifacts(state.store.frames_dir());
+        }
+        if batch.is_empty() {
+            batch_stamp = Some(capture_stamp.clone());
+        }
         let config = state.config.read().clone();
         let flush_interval = Duration::from_secs(config.capture_pipeline.flush_interval_secs);
         let max_batch_size = config.capture_pipeline.max_batch_size;
@@ -2144,7 +2163,12 @@ pub async fn run_capture_loop(state: Arc<AppState>) -> Result<(), Box<dyn std::e
             let keep: Vec<bool> = batch
                 .iter()
                 .map(|record| {
-                    !Blocklist::is_blocked(&record.app_name, &config.blocklist)
+                    state.privacy_policy.is_current(&capture_stamp)
+                        && observed_targets::targets_permitted(
+                            &record.raw_evidence,
+                            &config.blocklist,
+                        )
+                        && !Blocklist::is_blocked(&record.app_name, &config.blocklist)
                         && !Blocklist::is_context_blocked(
                             record.url.as_deref(),
                             Some(&record.window_title),
@@ -2174,10 +2198,44 @@ pub async fn run_capture_loop(state: Arc<AppState>) -> Result<(), Box<dyn std::e
             }
 
             let flush_start = Instant::now();
-            match state.store.add_batch_and_get_count(&batch).await {
+            match state
+                .store
+                .add_batch_if_admitted(&batch, |record| {
+                    let current = state.config.read();
+                    state.privacy_policy.is_current(&capture_stamp)
+                        && !state.is_incognito.load(Ordering::SeqCst)
+                        && !Blocklist::is_internal_app(
+                            &record.app_name,
+                            record.bundle_id.as_deref(),
+                        )
+                        && !Blocklist::is_blocked(&record.app_name, &current.blocklist)
+                        && !Blocklist::is_context_blocked(
+                            record.url.as_deref(),
+                            Some(&record.window_title),
+                            &current.blocklist,
+                        )
+                        && observed_targets::targets_permitted(
+                            &record.raw_evidence,
+                            &current.blocklist,
+                        )
+                })
+                .await
+            {
                 Ok(inserted_count) => {
                     if inserted_count > 0 {
-                        crate::verbatim::keep_flushed_batch(state.as_ref(), &batch).await;
+                        let _ = crate::verbatim::keep_flushed_batch_at_policy(
+                            state.as_ref(),
+                            &batch,
+                            &capture_stamp,
+                        )
+                        .await;
+                        for record in &batch {
+                            if let Err(error) =
+                                state.store.index_observations_after_commit(record).await
+                            {
+                                tracing::warn!("Observation index update incomplete: {}", error);
+                            }
+                        }
                         for outcome in batch_outcomes.iter() {
                             state.capture_stats.record_store(*outcome);
                         }
@@ -2260,6 +2318,7 @@ pub async fn run_capture_loop(state: Arc<AppState>) -> Result<(), Box<dyn std::e
             }
             batch.clear();
             batch_outcomes.clear();
+            batch_stamp = None;
             last_flush = Instant::now();
         }
 
@@ -2301,6 +2360,7 @@ pub async fn run_capture_loop(state: Arc<AppState>) -> Result<(), Box<dyn std::e
         // Get active application info
         let context_started = Instant::now();
         let app_context = macos::get_frontmost_app_info();
+        let observed_at_ms = chrono::Utc::now().timestamp_millis();
         let app_name = app_context.app_name.clone();
         let window_title = app_context.window_title.clone();
         runtime_metrics::since_ms("capture.context_ms", context_started);
@@ -2326,6 +2386,9 @@ pub async fn run_capture_loop(state: Arc<AppState>) -> Result<(), Box<dyn std::e
             }
         }
 
+        if !state.privacy_policy.is_current(&capture_stamp) {
+            continue;
+        }
         let _frame_guard = capture_frame_guard().await;
 
         // The gate let this tick through to look at a frame: count it for the
@@ -2400,6 +2463,21 @@ pub async fn run_capture_loop(state: Arc<AppState>) -> Result<(), Box<dyn std::e
             .map(strip_url_credentials);
         if url.is_some() {
             tracing::debug!("Frontmost browser URL available for capture policy evaluation");
+        }
+        let observed = observed_targets::acquire_native_targets(
+            observed_at_ms,
+            &app_name,
+            app_context.bundle_id.as_deref(),
+            app_context.document_path.as_deref(),
+            url.as_deref(),
+            &config.blocklist,
+        )
+        .await;
+        let Ok((observed_targets, unavailable_targets)) = observed else {
+            continue;
+        };
+        if !state.privacy_policy.is_current(&capture_stamp) {
+            continue;
         }
 
         // Close the race where Screen Guide starts after the loop-level gate
@@ -2669,6 +2747,11 @@ pub async fn run_capture_loop(state: Arc<AppState>) -> Result<(), Box<dyn std::e
                     .attach_memory_id(journey_id, &record.id);
                 state.emit_memory_journey_status();
             }
+            if !state.privacy_policy.is_current(&capture_stamp) {
+                continue;
+            }
+            attach_native_observations(&mut record, &observed_targets, &unavailable_targets);
+            batch_stamp = Some(capture_stamp.clone());
             batch.push(record);
             batch_outcomes.push(crate::StoreOutcome::UrlOnly);
             if force_capture {
@@ -2740,6 +2823,9 @@ pub async fn run_capture_loop(state: Arc<AppState>) -> Result<(), Box<dyn std::e
             continue;
         }
         let pixels_started = Instant::now();
+        if !state.privacy_policy.is_current(&capture_stamp) {
+            continue;
+        }
         let capture_result = macos::capture_screen();
         #[cfg(debug_assertions)]
         let pixels_duration_ms = pixels_started.elapsed().as_millis() as u64;
@@ -2954,6 +3040,9 @@ pub async fn run_capture_loop(state: Arc<AppState>) -> Result<(), Box<dyn std::e
                 )
             } else {
                 let ocr_stage_started = Instant::now();
+                if !state.privacy_policy.is_current(&capture_stamp) {
+                    continue;
+                }
                 let (ocr_result, qwen_cleaned) = match ocr.recognize_with_metadata(&image_data) {
                     Ok(result) => result,
                     Err(e) => {
@@ -3180,6 +3269,9 @@ pub async fn run_capture_loop(state: Arc<AppState>) -> Result<(), Box<dyn std::e
                     // visual-narrative path: VLM + BGE batch + (lookups).
                     // Same invariant as the OCR pipeline above.
                     let _visual_guard = state.model_pipeline_lock.lock().await;
+                    if !state.privacy_policy.is_current(&capture_stamp) {
+                        continue;
+                    }
                     let semantic_started = Instant::now();
                     let visual_compose_future = compose_visual_capture_record(
                         state.as_ref(),
@@ -3213,7 +3305,16 @@ pub async fn run_capture_loop(state: Arc<AppState>) -> Result<(), Box<dyn std::e
                     let visual_compose_result = visual_compose_future.await;
                     runtime_metrics::since_ms("capture.semantic_ms", semantic_started);
                     match visual_compose_result {
-                        Ok(record) => {
+                        Ok(mut record) => {
+                            if !state.privacy_policy.is_current(&capture_stamp) {
+                                continue;
+                            }
+                            batch_stamp = Some(capture_stamp.clone());
+                            attach_native_observations(
+                                &mut record,
+                                &observed_targets,
+                                &unavailable_targets,
+                            );
                             #[cfg(debug_assertions)]
                             if let Some(journey_id) = memory_journey_id.as_deref() {
                                 let _ = state.memory_journey.record_vector_contracts(
@@ -3529,6 +3630,9 @@ pub async fn run_capture_loop(state: Arc<AppState>) -> Result<(), Box<dyn std::e
         // and prevents the `mtmd eval chunks: -3` failure mode the user
         // reported when multiple model engines hit Metal concurrently.
         let _pipeline_guard = state.model_pipeline_lock.lock().await;
+        if !state.privacy_policy.is_current(&capture_stamp) {
+            continue;
+        }
 
         let structure_started = Instant::now();
         let mut structured_memory = if let Some(engine) = engine.as_ref() {
@@ -4441,7 +4545,7 @@ pub async fn run_capture_loop(state: Arc<AppState>) -> Result<(), Box<dyn std::e
             app_context.bundle_id.as_deref(),
             &session_key,
         );
-        let record = MemoryRecord {
+        let mut record = MemoryRecord {
             id: uuid::Uuid::new_v4().to_string(),
             timestamp: now.timestamp_millis(),
             day_bucket: now.format("%Y-%m-%d").to_string(),
@@ -4667,11 +4771,19 @@ pub async fn run_capture_loop(state: Arc<AppState>) -> Result<(), Box<dyn std::e
             insight_spans_json: embedding_seed.insight_spans_json.clone(),
             insight_card_confidence: 0.0,
         };
+        if !state.privacy_policy.is_current(&capture_stamp) {
+            continue;
+        }
+        attach_native_observations(&mut record, &observed_targets, &unavailable_targets);
+        if batch.is_empty() {
+            batch_stamp = Some(capture_stamp.clone());
+        }
         let incoming_record_id = record.id.clone();
         let batch_size_before = batch.len();
         let merge_started = Instant::now();
-        let merge_result = merge_or_append_memory_record(
+        let merge_result = merge_or_append_memory_record_at_policy(
             state.as_ref(),
+            &capture_stamp,
             &mut batch,
             &mut continuity_index,
             record.clone(),
@@ -4690,6 +4802,9 @@ pub async fn run_capture_loop(state: Arc<AppState>) -> Result<(), Box<dyn std::e
             }
             Err(err) => {
                 tracing::warn!("Memory continuity merge failed for {}: {}", record.id, err);
+                if !state.privacy_policy.is_current(&capture_stamp) {
+                    continue;
+                }
                 batch.push(record.clone());
                 batch_outcomes.push(crate::StoreOutcome::OcrPath);
                 record
@@ -4889,6 +5004,81 @@ pub(crate) struct MergeScore {
     pub anchor_match: bool,
 }
 
+async fn persist_capture_merge(
+    state: &AppState,
+    stamp: &crate::privacy::policy::PolicyStamp,
+    before: &MemoryRecord,
+    after: &MemoryRecord,
+    incoming: &MemoryRecord,
+) -> Result<(), String> {
+    let text = if incoming.clean_text.trim().is_empty() {
+        &incoming.text
+    } else {
+        &incoming.clean_text
+    };
+    let committed = state
+        .store
+        .replace_capture_if_unchanged(
+            before,
+            after,
+            text,
+            || {
+                let config = state.config.read();
+                state.privacy_policy.is_current(stamp)
+                    && !state.is_incognito.load(Ordering::SeqCst)
+                    && context_runtime::context_memory_is_visible(before, &config.blocklist)
+                    && context_runtime::context_memory_is_visible(after, &config.blocklist)
+                    && observed_targets::targets_permitted(&before.raw_evidence, &config.blocklist)
+                    && observed_targets::targets_permitted(&after.raw_evidence, &config.blocklist)
+            },
+            |record, text, captured_at| {
+                let config = state.config.read();
+                if !state.privacy_policy.is_current(stamp)
+                    || chrono::Utc::now()
+                        .timestamp_millis()
+                        .saturating_sub(captured_at)
+                        > i64::from(config.verbatim.retention_days) * 86_400_000
+                {
+                    return None;
+                }
+                crate::verbatim::admit(
+                    record,
+                    text,
+                    &config,
+                    state.is_incognito.load(Ordering::SeqCst),
+                )
+                .ok()
+            },
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    if !committed {
+        return Err("Capture merge changed or is no longer permitted.".into());
+    }
+    if let Err(error) = state.store.index_observations_after_commit(after).await {
+        tracing::warn!("Observation index update incomplete: {}", error);
+    }
+    Ok(())
+}
+
+fn attach_native_observations(
+    record: &mut MemoryRecord,
+    targets: &[observed_targets::ObservedTarget],
+    unavailable: &[observed_targets::UnavailableTarget],
+) {
+    let mut raw = serde_json::from_str::<serde_json::Value>(&record.raw_evidence)
+        .ok()
+        .filter(serde_json::Value::is_object)
+        .unwrap_or_else(|| json!({}));
+    if !targets.is_empty() {
+        raw["observed_targets"] = json!(targets);
+    }
+    if !unavailable.is_empty() {
+        raw["observed_target_unavailable"] = json!(unavailable);
+    }
+    record.raw_evidence = raw.to_string();
+}
+
 async fn merge_or_append_memory_record(
     state: &AppState,
     batch: &mut Vec<MemoryRecord>,
@@ -4897,6 +5087,31 @@ async fn merge_or_append_memory_record(
     text_embedder: Option<&Embedder>,
     engine: Option<&Arc<crate::inference::InferenceEngine>>,
 ) -> Result<MemoryRecord, String> {
+    let stamp = state.privacy_policy.snapshot()?;
+    merge_or_append_memory_record_at_policy(
+        state,
+        &stamp,
+        batch,
+        continuity_index,
+        incoming,
+        text_embedder,
+        engine,
+    )
+    .await
+}
+
+async fn merge_or_append_memory_record_at_policy(
+    state: &AppState,
+    stamp: &crate::privacy::policy::PolicyStamp,
+    batch: &mut Vec<MemoryRecord>,
+    continuity_index: &mut HashMap<String, String>,
+    incoming: MemoryRecord,
+    text_embedder: Option<&Embedder>,
+    engine: Option<&Arc<crate::inference::InferenceEngine>>,
+) -> Result<MemoryRecord, String> {
+    if !state.privacy_policy.is_current(stamp) {
+        return Err("Capture policy changed.".into());
+    }
     if !eligible_for_story_merge(&incoming) {
         if let Some(anchor) = continuity_anchor_for_memory(&incoming) {
             continuity_index.insert(anchor, incoming.id.clone());
@@ -4916,6 +5131,10 @@ async fn merge_or_append_memory_record(
                 .iter()
                 .position(|record| record.id == anchor_id && !record.is_leaf_row())
             {
+                observed_targets::merge_histories(
+                    &batch[batch_idx].raw_evidence,
+                    &incoming.raw_evidence,
+                )?;
                 let merge_write_started = Instant::now();
                 let merged = merge_memory_records(
                     batch[batch_idx].clone(),
@@ -4947,6 +5166,7 @@ async fn merge_or_append_memory_record(
                 .map_err(|e| e.to_string())?;
             runtime_metrics::since_ms("mem.merge_search_ms", merge_search_started);
             if let Some(existing) = existing.filter(|record| !record.is_leaf_row()) {
+                observed_targets::merge_histories(&existing.raw_evidence, &incoming.raw_evidence)?;
                 let merge_write_started = Instant::now();
                 let merged =
                     merge_memory_records(existing.clone(), incoming.clone(), text_embedder, engine)
@@ -4956,25 +5176,7 @@ async fn merge_or_append_memory_record(
                     incoming.id,
                     merged.id
                 );
-                let carried_text = crate::verbatim::text_before_merge(state, &existing.id).await;
-                state
-                    .store
-                    .delete_memory_by_id(&existing.id)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                state.invalidate_memory_derived_caches();
-                state
-                    .store
-                    .add_batch(&[merged.clone()])
-                    .await
-                    .map_err(|e| e.to_string())?;
-                crate::verbatim::keep_after_persisted_merge(
-                    state,
-                    carried_text,
-                    &merged,
-                    &incoming,
-                )
-                .await;
+                persist_capture_merge(state, stamp, &existing, &merged, &incoming).await?;
                 if let Err(err) =
                     context_runtime::sync_memory_record(state, &merged, Some("screen")).await
                 {
@@ -4997,6 +5199,10 @@ async fn merge_or_append_memory_record(
         let batch_target = best_batch_merge_target(batch, &incoming);
         runtime_metrics::since_ms("mem.merge_search_ms", merge_search_started);
         if let Some(batch_idx) = batch_target {
+            observed_targets::merge_histories(
+                &batch[batch_idx].raw_evidence,
+                &incoming.raw_evidence,
+            )?;
             let merge_write_started = Instant::now();
             let merged = merge_memory_records(
                 batch[batch_idx].clone(),
@@ -5026,6 +5232,7 @@ async fn merge_or_append_memory_record(
         let persisted_target = best_persisted_merge_target(state, &incoming).await?;
         runtime_metrics::since_ms("mem.merge_search_ms", merge_search_started);
         if let Some(existing) = persisted_target {
+            observed_targets::merge_histories(&existing.raw_evidence, &incoming.raw_evidence)?;
             let merge_write_started = Instant::now();
             let merged =
                 merge_memory_records(existing.clone(), incoming.clone(), text_embedder, engine)
@@ -5035,20 +5242,7 @@ async fn merge_or_append_memory_record(
                 incoming.id,
                 merged.id
             );
-            let carried_text = crate::verbatim::text_before_merge(state, &existing.id).await;
-            state
-                .store
-                .delete_memory_by_id(&existing.id)
-                .await
-                .map_err(|e| e.to_string())?;
-            state.invalidate_memory_derived_caches();
-            state
-                .store
-                .add_batch(&[merged.clone()])
-                .await
-                .map_err(|e| e.to_string())?;
-            crate::verbatim::keep_after_persisted_merge(state, carried_text, &merged, &incoming)
-                .await;
+            persist_capture_merge(state, stamp, &existing, &merged, &incoming).await?;
             if let Err(err) =
                 context_runtime::sync_memory_record(state, &merged, Some("screen")).await
             {
@@ -5070,6 +5264,10 @@ async fn merge_or_append_memory_record(
         let batch_target = best_batch_lexical_merge_target(batch, &incoming);
         runtime_metrics::since_ms("mem.merge_search_ms", merge_search_started);
         if let Some(batch_idx) = batch_target {
+            observed_targets::merge_histories(
+                &batch[batch_idx].raw_evidence,
+                &incoming.raw_evidence,
+            )?;
             let merge_write_started = Instant::now();
             let merged = merge_memory_records(
                 batch[batch_idx].clone(),
@@ -5099,6 +5297,7 @@ async fn merge_or_append_memory_record(
         let persisted_target = best_persisted_lexical_merge_target(state, &incoming).await?;
         runtime_metrics::since_ms("mem.merge_search_ms", merge_search_started);
         if let Some(existing) = persisted_target {
+            observed_targets::merge_histories(&existing.raw_evidence, &incoming.raw_evidence)?;
             let merge_write_started = Instant::now();
             let merged =
                 merge_memory_records(existing.clone(), incoming.clone(), text_embedder, engine)
@@ -5108,19 +5307,7 @@ async fn merge_or_append_memory_record(
                 incoming.id,
                 merged.id
             );
-            let carried_text = crate::verbatim::text_before_merge(state, &existing.id).await;
-            state
-                .store
-                .delete_memory_by_id(&existing.id)
-                .await
-                .map_err(|e| e.to_string())?;
-            state
-                .store
-                .add_batch(&[merged.clone()])
-                .await
-                .map_err(|e| e.to_string())?;
-            crate::verbatim::keep_after_persisted_merge(state, carried_text, &merged, &incoming)
-                .await;
+            persist_capture_merge(state, stamp, &existing, &merged, &incoming).await?;
             if let Err(err) =
                 context_runtime::sync_memory_record(state, &merged, Some("screen")).await
             {
@@ -5902,6 +6089,18 @@ fn merge_text_source_evidence(existing: &str, incoming: &str) -> String {
         // Even unreadable historical evidence is a managed-record marker. Do
         // not remove that boundary just because no quotes can be exposed.
         evidence["source_evidence_history"] = json!(history.iter().take(3).collect::<Vec<_>>());
+    }
+    if let Ok(history) = observed_targets::merge_histories(existing, incoming) {
+        for key in [
+            "observed_targets",
+            "observed_target_unavailable",
+            "review_history",
+        ] {
+            evidence[key] = history[key].clone();
+        }
+        if let Some(object) = evidence.as_object_mut() {
+            object.remove("review_work");
+        }
     }
     evidence.to_string()
 }
@@ -7636,6 +7835,29 @@ Activity patterns and insights dashboard
                 );
             }
         }
+    }
+
+    #[test]
+    fn capture_merge_preserves_original_target_and_review_histories() {
+        let id_a = uuid::Uuid::new_v4().to_string();
+        let id_b = uuid::Uuid::new_v4().to_string();
+        let mut first =
+            observed_targets::native_target(&id_a, 100, None, Some("https://example.test/a"), None)
+                .unwrap();
+        first[0].app_name = Some("Browser".into());
+        let mut second =
+            observed_targets::native_target(&id_b, 200, None, Some("https://example.test/b"), None)
+                .unwrap();
+        second[0].app_name = Some("Browser".into());
+        let old = json!({"observed_targets": first, "review_history": [{"at_ms": 1}], "review_work": {"state": "running"}}).to_string();
+        let new = json!({"observed_targets": second, "review_history": [{"at_ms": 2}]}).to_string();
+        let result = merge_text_source_evidence(&old, &new);
+        let raw: serde_json::Value = serde_json::from_str(&result).unwrap();
+        assert_eq!(raw["observed_targets"].as_array().unwrap().len(), 2);
+        assert_eq!(raw["observed_targets"][0]["observed_at_ms"], 100);
+        assert_eq!(raw["observed_targets"][1]["observed_at_ms"], 200);
+        assert_eq!(raw["review_history"].as_array().unwrap().len(), 2);
+        assert!(raw.get("review_work").is_none());
     }
 
     #[test]
