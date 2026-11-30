@@ -593,6 +593,11 @@ describe("ControlPanel", () => {
         modelDownload.status = { state: "downloading", model_id: "qwen3-vl-2b", percent: 42, error: null, updated_at_ms: 1 };
         view.rerender(<ControlPanel status={null} compact />);
         expect(screen.getByText(/image support.*42%/i)).toBeInTheDocument();
+        for (const percent of [0, 25, 75, 100]) {
+            modelDownload.status = { state: "downloading", model_id: "qwen3-vl-2b", percent, error: null, updated_at_ms: percent + 2 };
+            view.rerender(<ControlPanel status={null} compact />);
+            expect(screen.getByText(new RegExp(`image support.*${percent}%`, "i"))).toBeInTheDocument();
+        }
         expect(screen.getByText("Qwen3-VL 2B").closest("li")).toHaveTextContent("Ready");
         modelDownload.status = { state: "failed", model_id: "qwen3-vl-2b", percent: 42, error: "private path", updated_at_ms: 2 };
         view.rerender(<ControlPanel status={null} compact />);
