@@ -49,7 +49,12 @@ fn current(record: &MemoryRecord) -> Result<Option<(Value, ExtractionEvidence)>,
         _ if !raw.contains("source_evidence") => return Ok(None),
         _ => return Err("Invalid source metadata".into()),
     };
-    if value.get("source_scope").and_then(Value::as_str) == Some("screen_unbound_v1") {
+    if value.get("source_scope").and_then(Value::as_str) == Some("screen_unbound_v1")
+        || matches!(
+            value.get("source_kind").and_then(Value::as_str),
+            Some("ocr" | "visual_capture")
+        )
+    {
         return Err("Screen text is not bound to the foreground source".into());
     }
     let Some(marker) = value
@@ -231,6 +236,26 @@ mod tests {
         assert!(current_source_evidence(&record).is_err());
         assert!(authorized_current_evidence(&record, &[]).is_err());
         assert!(super::super::host_source(&record).is_err());
+    }
+
+    #[test]
+    fn legacy_full_display_sources_are_not_foreground_evidence_but_ax_is() {
+        let original = captured("Messages", "Chat", "A retained screen statement.");
+        for kind in ["ocr", "visual_capture"] {
+            let mut record = original.clone();
+            let mut raw: Value = serde_json::from_str(&record.raw_evidence).unwrap();
+            raw["source_kind"] = json!(kind);
+            record.raw_evidence = raw.to_string();
+            assert!(current_source_evidence(&record).is_err(), "{kind}");
+            assert!(authorized_current_evidence(&record, &[]).is_err(), "{kind}");
+            assert!(super::super::host_source(&record).is_err(), "{kind}");
+        }
+        let mut ax = original;
+        let mut raw: Value = serde_json::from_str(&ax.raw_evidence).unwrap();
+        raw["source_kind"] = json!("ax");
+        ax.raw_evidence = raw.to_string();
+        assert!(current_source_evidence(&ax).unwrap().is_some());
+        assert!(authorized_current_evidence(&ax, &[]).unwrap().is_some());
     }
 
     #[test]

@@ -976,22 +976,22 @@ fn native_document_target(targets: &[observed_targets::ObservedTarget]) -> Optio
 fn screen_text_summary(app: &str, window: &str, files: &[String], text: &str) -> String {
     let mut summary = if window.trim().is_empty() || window.trim().eq_ignore_ascii_case(app.trim())
     {
-        format!("Foreground app: {}.", app.trim())
+        format!("The foreground app was {}.", app.trim())
     } else {
         format!(
-            "Foreground window: {} in {}.",
+            "The foreground window was {} in {}.",
             window.trim().trim_end_matches('.'),
             app.trim()
         )
     };
     if !files.is_empty() {
         summary.push_str(&format!(
-            " Screen text mentioned: {}.",
+            " The screen text mentioned {}.",
             files.iter().take(4).cloned().collect::<Vec<_>>().join(", ")
         ));
     } else if let Some(line) = text.lines().map(str::trim).find(|line| !line.is_empty()) {
         summary.push_str(&format!(
-            " Screen text included: {}.",
+            " The screen text included {}.",
             line.chars()
                 .take(140)
                 .collect::<String>()
@@ -7942,7 +7942,7 @@ Activity patterns and insights dashboard
         assert!(fusion
             .extraction
             .memory_context
-            .contains("Screen text mentioned:"));
+            .contains("The screen text mentioned"));
         assert!(!fusion
             .extraction
             .memory_context
@@ -7988,7 +7988,7 @@ Activity patterns and insights dashboard
         );
         assert!(composed
             .memory_context
-            .contains("Screen text mentioned: STATUS_REPORT.md"));
+            .contains("The screen text mentioned STATUS_REPORT.md"));
         assert!(!composed.memory_context.contains("Viewed"));
         assert_eq!(composed.insight_what_happened, composed.memory_context);
         assert!(composed.insight_why_mattered.is_empty());
@@ -8016,7 +8016,7 @@ Activity patterns and insights dashboard
         assert!(fusion
             .extraction
             .memory_context
-            .contains("Screen text mentioned: STATUS_REPORT.md, DRAFT_NOTES.md"));
+            .contains("The screen text mentioned STATUS_REPORT.md, DRAFT_NOTES.md"));
         assert!(!fusion.extraction.memory_context.contains("Viewed"));
         assert_eq!(fusion.extraction.activity_type, "unknown");
         assert!(fusion.extraction.files_touched.is_empty());
@@ -8045,7 +8045,7 @@ Activity patterns and insights dashboard
         };
         constrain_capture_attribution(&mut model, "Messages", "Messages", text, "ocr", &[]);
         assert!(!model.memory_context.contains("Viewed"));
-        assert!(model.memory_context.contains("Screen text mentioned:"));
+        assert!(model.memory_context.contains("The screen text mentioned"));
         assert!(model.files_touched.is_empty());
         assert_eq!(model.activity_type, "unknown");
         assert!(model.commands.is_empty());
@@ -8172,7 +8172,9 @@ Activity patterns and insights dashboard
         let context = &fusion.extraction.memory_context;
         // The title names the capture. A line of body text is not its subject.
         assert!(
-            context.starts_with("Foreground window: Storage notes - Google Docs in Google Chrome."),
+            context.starts_with(
+                "The foreground window was Storage notes - Google Docs in Google Chrome."
+            ),
             "{context}"
         );
         for banned in [
@@ -8195,7 +8197,7 @@ Activity patterns and insights dashboard
         assert!(
             bare.extraction
                 .memory_context
-                .starts_with("Foreground app: Notes."),
+                .starts_with("The foreground app was Notes."),
             "{}",
             bare.extraction.memory_context
         );
