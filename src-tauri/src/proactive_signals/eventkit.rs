@@ -7,6 +7,42 @@ use super::calendar::{CalendarEvent, CalendarInfo, CalendarSource, CalendarStatu
 /// The calendar FNDR reads: the one Calendar.app syncs on this Mac.
 pub struct EventKitCalendar;
 
+#[cfg(any(target_os = "macos", test))]
+fn authorization_observation(raw: Option<isize>) -> (u8, &'static str, CalendarStatus) {
+    let Some(raw) = raw else {
+        return (
+            0,
+            "calendar.authorization.class_missing",
+            CalendarStatus::Restricted,
+        );
+    };
+    let (state, counter) = match raw {
+        0 => (1, "calendar.authorization.not_determined"),
+        1 => (2, "calendar.authorization.restricted"),
+        2 => (3, "calendar.authorization.denied"),
+        3 => (4, "calendar.authorization.full_access"),
+        4 => (5, "calendar.authorization.write_only"),
+        _ => (6, "calendar.authorization.unknown"),
+    };
+    (state, counter, CalendarStatus::from_raw(raw as i64))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn authorization_changed(last: &std::sync::atomic::AtomicU8, state: u8) -> bool {
+    last.swap(state, std::sync::atomic::Ordering::SeqCst) != state
+}
+
+#[cfg(target_os = "macos")]
+fn observe_authorization(raw: Option<isize>) -> CalendarStatus {
+    static LAST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(u8::MAX);
+    let (state, counter, mapped) = authorization_observation(raw);
+    if authorization_changed(&LAST, state) {
+        crate::telemetry::runtime_metrics::bump(counter);
+        tracing::info!(calendar_authorization = counter, mapped = ?mapped, "Calendar authorization changed");
+    }
+    mapped
+}
+
 #[cfg(not(target_os = "macos"))]
 impl CalendarSource for EventKitCalendar {
     fn status(&self) -> CalendarStatus {
@@ -151,11 +187,11 @@ mod macos {
     impl CalendarSource for EventKitCalendar {
         fn status(&self) -> CalendarStatus {
             let Some(class) = store_class() else {
-                return CalendarStatus::Restricted;
+                return observe_authorization(None);
             };
             let raw: isize =
                 unsafe { msg_send![class, authorizationStatusForEntityType: ENTITY_EVENT] };
-            CalendarStatus::from_raw(raw as i64)
+            observe_authorization(Some(raw))
         }
 
         fn request_access(&self) -> CalendarStatus {
@@ -281,5 +317,77 @@ mod macos {
                 events.iter().filter(|e| e.title.is_none()).count(),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod authorization_diagnostics_tests {
+    use super::*;
+    use std::sync::atomic::AtomicU8;
+
+    #[test]
+    fn fixed_authorization_states_match_mapping_and_only_record_changes() {
+        let cases = [
+            (
+                None,
+                0,
+                "calendar.authorization.class_missing",
+                CalendarStatus::Restricted,
+            ),
+            (
+                Some(0),
+                1,
+                "calendar.authorization.not_determined",
+                CalendarStatus::NotDetermined,
+            ),
+            (
+                Some(1),
+                2,
+                "calendar.authorization.restricted",
+                CalendarStatus::Restricted,
+            ),
+            (
+                Some(2),
+                3,
+                "calendar.authorization.denied",
+                CalendarStatus::Denied,
+            ),
+            (
+                Some(3),
+                4,
+                "calendar.authorization.full_access",
+                CalendarStatus::Granted,
+            ),
+            (
+                Some(4),
+                5,
+                "calendar.authorization.write_only",
+                CalendarStatus::Denied,
+            ),
+            (
+                Some(-1),
+                6,
+                "calendar.authorization.unknown",
+                CalendarStatus::Denied,
+            ),
+            (
+                Some(isize::MAX),
+                6,
+                "calendar.authorization.unknown",
+                CalendarStatus::Denied,
+            ),
+        ];
+        for (raw, code, name, status) in cases {
+            assert_eq!(authorization_observation(raw), (code, name, status));
+            if let Some(raw) = raw {
+                assert_eq!(status, CalendarStatus::from_raw(raw as i64));
+            }
+        }
+        let last = AtomicU8::new(u8::MAX);
+        assert!(authorization_changed(&last, 0));
+        assert!(!authorization_changed(&last, 0));
+        assert!(authorization_changed(&last, 2));
+        assert!(!authorization_changed(&last, 2));
+        assert!(authorization_changed(&last, 0));
     }
 }
