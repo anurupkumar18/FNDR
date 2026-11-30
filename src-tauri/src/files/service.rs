@@ -1178,7 +1178,7 @@ mod tests {
         let path = folder.join("invoice.md").canonicalize().unwrap();
         let app_data = dir.path().join("memory");
         std::fs::create_dir_all(&app_data).unwrap();
-        let store = crate::storage::Store::new(&app_data).unwrap();
+        let store = Arc::new(crate::storage::Store::new(&app_data).unwrap());
         let raw = serde_json::json!({"observed_targets":[{"version":1,"observation_id":"00000000-0000-4000-8000-000000000001","observed_at_ms":100,"acquisition":"ax_document","app_name":"Preview","target":{"kind":"file_path","value":path.to_string_lossy(),"policy_path":path.to_string_lossy()}}]}).to_string();
         let parent = crate::storage::MemoryRecord {
             id: "capture".into(),
@@ -1212,6 +1212,7 @@ mod tests {
                     blocked,
                     20,
                     false,
+                    Ok,
                 )
             };
             let found = join(window, Some("Preview"), vec![]).await.unwrap();
@@ -1219,6 +1220,51 @@ mod tests {
             assert_eq!(found.hits.len(), 1);
             assert_eq!(Path::new(&found.hits[0].path).canonicalize().unwrap(), path);
             assert_eq!(found.hits[0].observed_path_at_ms, Some(100));
+            let completed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let marker = Arc::clone(&completed);
+            let writer_store = Arc::clone(&store);
+            let parent_id = parent.id.clone();
+            let search = query();
+            let guarded = crate::ipc::commands::files::join_observed_file_results(
+                &store,
+                Arc::clone(&service),
+                search,
+                window,
+                Some("Preview"),
+                vec![],
+                20,
+                false,
+                |result| {
+                    tokio::spawn(async move {
+                        writer_store.delete_memory_by_id(&parent_id).await.unwrap();
+                        marker.store(true, Ordering::SeqCst);
+                    });
+                    std::thread::sleep(Duration::from_millis(100));
+                    assert!(
+                        !completed.load(Ordering::SeqCst),
+                        "source writer entered before publication"
+                    );
+                    Ok(result)
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(guarded.hits.len(), 1);
+            for _ in 0..50 {
+                if completed.load(Ordering::SeqCst) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(completed.load(Ordering::SeqCst));
+            store
+                .add_batch_preserving_ids(&[parent.clone()])
+                .await
+                .unwrap();
+            store
+                .index_observations_after_commit(&parent)
+                .await
+                .unwrap();
             assert!(join(
                 Some(crate::context_runtime::query_filters::TimeRange {
                     start_ms: 101,
@@ -1349,7 +1395,7 @@ mod tests {
                 let query = case["query"].as_str().unwrap(); let expected = case["expect"].as_str().unwrap();
                 let before = service.search(query, None, 100, false).unwrap();
                 let rank_before = before.hits.iter().position(|hit| Path::new(&hit.path).file_name().is_some_and(|name| name == expected));
-                let after = crate::ipc::commands::files::join_observed_file_results(&store, Arc::clone(&service), before, range, Some("Preview"), vec![], 100, false).await.unwrap();
+                let after = crate::ipc::commands::files::join_observed_file_results(&store, Arc::clone(&service), before, range, Some("Preview"), vec![], 100, false, Ok).await.unwrap();
                 let rank_after = after.hits.iter().position(|hit| Path::new(&hit.path).file_name().is_some_and(|name| name == expected));
                 assert!(after.observation_coverage_incomplete);
                 assert!(rank_after.zip(rank_before).is_none_or(|(a,b)| a <= b), "{query} rank regressed");
@@ -1359,11 +1405,11 @@ mod tests {
             println!("baseline top1 {baseline_at_1}/{}; joined top1 {joined_at_1}/{} top5 {joined_at_5}/{}", queries.len(), queries.len(), queries.len());
             assert!(joined_at_1 >= baseline_at_1 && joined_at_1 * 100 >= queries.len() * 80 && joined_at_5 * 100 >= queries.len() * 95);
             let search = service.search(queries[0]["query"].as_str().unwrap(), None, 100, false).unwrap();
-            let wrong = crate::ipc::commands::files::join_observed_file_results(&store, Arc::clone(&service), search, range, Some("WrongApp"), vec![], 100, false).await.unwrap();
+            let wrong = crate::ipc::commands::files::join_observed_file_results(&store, Arc::clone(&service), search, range, Some("WrongApp"), vec![], 100, false, Ok).await.unwrap();
             assert!(wrong.hits.is_empty());
             let search = service.search(queries[0]["query"].as_str().unwrap(), None, 100, false).unwrap();
             let wrong_time = Some(crate::context_runtime::query_filters::TimeRange { start_ms: 101, end_ms: 102 });
-            let wrong = crate::ipc::commands::files::join_observed_file_results(&store, Arc::clone(&service), search, wrong_time, None, vec![], 100, false).await.unwrap();
+            let wrong = crate::ipc::commands::files::join_observed_file_results(&store, Arc::clone(&service), search, wrong_time, None, vec![], 100, false, Ok).await.unwrap();
             assert!(wrong.hits.is_empty());
         });
         service.stop();

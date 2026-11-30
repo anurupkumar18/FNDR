@@ -372,7 +372,7 @@ pub async fn files_search(
     .map_err(|error| error.to_string())??;
     if observed {
         let blocklist = state.config.read().blocklist.clone();
-        result = join_observed_file_results(
+        return join_observed_file_results(
             &state.store,
             Arc::clone(service),
             result,
@@ -381,8 +381,14 @@ pub async fn files_search(
             blocklist,
             limit,
             incompatible_app,
+            |mut result| {
+                state.privacy_policy.publish_if_current(&stamp, || {
+                    result.policy_stamp = Some(stamp.clone());
+                    result
+                })
+            },
         )
-        .await?;
+        .await;
     }
     state.privacy_policy.publish_if_current(&stamp, || {
         result.policy_stamp = Some(stamp.clone());
@@ -399,6 +405,7 @@ pub(crate) async fn join_observed_file_results(
     blocklist: Vec<String>,
     limit: usize,
     incompatible_app: bool,
+    publish: impl FnOnce(FilesSearch) -> Result<FilesSearch, String>,
 ) -> Result<FilesSearch, String> {
     {
         let validation_service = Arc::clone(&service);
@@ -424,6 +431,7 @@ pub(crate) async fn join_observed_file_results(
         })
         .await
         .map_err(|error| error.to_string())?;
+        let _source_guard = store.source_projection_guard().await;
         let range = range.unwrap_or(crate::context_runtime::query_filters::TimeRange {
             start_ms: i64::MIN,
             end_ms: i64::MAX,
@@ -467,8 +475,8 @@ pub(crate) async fn join_observed_file_results(
         result.hits = hits;
         result.strong = strong;
         result.observation_coverage_incomplete = true;
+        publish(result)
     }
-    Ok(result)
 }
 
 /// Downloads EmbeddingGemma 2 (865 MB, once), with `files://download` progress events.
