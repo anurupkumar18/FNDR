@@ -63,6 +63,11 @@ async fn main() -> Result<(), Error> {
     let mut failures = Vec::new();
     let mut fixture_issues = Vec::new();
     for (id, app, title, evidence, summary) in cases {
+        let source_evidence =
+            fndr_lib::inference::extraction_evidence::source_observations_from_ocr(evidence, app)
+                .ok_or_else(|| format!("{id}: host could not retain exact source quotes"))?;
+        let source_snapshot = serde_json::to_value(&source_evidence)?;
+        let raw_evidence = serde_json::json!({"source_kind":"synthetic_qualification", "source_evidence": source_snapshot.clone()}).to_string();
         let row = MemoryRecord {
             id: id.into(),
             timestamp: now - 1000,
@@ -72,7 +77,7 @@ async fn main() -> Result<(), Error> {
             snippet: evidence.into(),
             display_summary: summary.into(),
             memory_context: summary.into(),
-            raw_evidence: r#"{"source_kind":"synthetic_qualification"}"#.into(),
+            raw_evidence,
             enrichment_status: "pending".into(),
             ..Default::default()
         };
@@ -110,6 +115,9 @@ async fn main() -> Result<(), Error> {
             failures.push(format!("{id}: source text changed"));
         }
         let raw: serde_json::Value = serde_json::from_str(&after.raw_evidence)?;
+        if raw["source_evidence"] != source_snapshot {
+            failures.push(format!("{id}: host source quotes changed"));
+        }
         if raw["source_kind"] != "synthetic_qualification" {
             failures.push(format!("{id}: source provenance changed"));
         }
