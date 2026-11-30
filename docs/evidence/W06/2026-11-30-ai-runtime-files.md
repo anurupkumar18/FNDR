@@ -43,6 +43,10 @@ CARGO_BUILD_JOBS=2 cargo test --lib files:: -- --test-threads=1
 
 Run Rust commands from src-tauri. Use repository Make targets for all3 persona retrieval gates and files-helper/files-eval. The Files evaluation uses a new synthetic corpus and disposable indexes; service authorization/concurrency is checked separately from direct ranking. Do not seed a real profile. Test the actual installed artifact separately before a release claim.
 
-Pinned asset identities and portable summary: `2026-11-30-ai-runtime-files.json`; raw paired observations: `2026-11-30-minilm-padding.json`.
+Raw paired observations: [2026-11-30-minilm-padding.tsv](2026-11-30-minilm-padding.tsv).
+
+Pinned MiniLM model SHA-256: `759c3cd2b7fe7e93933ad23c4c9181b7396442a2ed746ec7c1d46192c469c46e`; tokenizer: `da0e79933b9ed51798a3ae27893d3c5fa4a201126cef75586296df9b4d2c62a0`.
+
+Pinned Files text SHA-256: `2188ac1deca4b77dffefd603c2776a9d76d9d74ec01841392982ebb840b09135`; media projector: `c4a8a52691ecef40618438928bdf9e68379b854e24166f292592353db0aab64f`; helper `b11461`.
 
 Open question: how much interactive native p95 on the supported minimum-memory Mac is queueing, inference, database work or rendering?
