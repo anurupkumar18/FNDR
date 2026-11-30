@@ -11,6 +11,7 @@ pub mod enrich_policy;
 pub mod entity_extractor;
 pub(crate) mod macos;
 pub mod permissions;
+pub(crate) mod observed_targets;
 mod sampling;
 pub mod text_cleanup;
 
