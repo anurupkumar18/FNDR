@@ -2804,6 +2804,7 @@ pub async fn run_capture_loop(state: Arc<AppState>) -> Result<(), Box<dyn std::e
                 continue;
             }
             attach_native_observations(&mut record, &observed_targets, &unavailable_targets);
+            crate::memory_review::source::stamp_current_source_origin(&mut record);
             batch_stamp = Some(capture_stamp.clone());
             batch.push(record);
             batch_outcomes.push(crate::StoreOutcome::UrlOnly);
@@ -3368,6 +3369,7 @@ pub async fn run_capture_loop(state: Arc<AppState>) -> Result<(), Box<dyn std::e
                                 &observed_targets,
                                 &unavailable_targets,
                             );
+                            crate::memory_review::source::stamp_current_source_origin(&mut record);
                             #[cfg(debug_assertions)]
                             if let Some(journey_id) = memory_journey_id.as_deref() {
                                 let _ = state.memory_journey.record_vector_contracts(
@@ -4831,6 +4833,7 @@ pub async fn run_capture_loop(state: Arc<AppState>) -> Result<(), Box<dyn std::e
             continue;
         }
         attach_native_observations(&mut record, &observed_targets, &unavailable_targets);
+        crate::memory_review::source::stamp_current_source_origin(&mut record);
         if batch.is_empty() {
             batch_stamp = Some(capture_stamp.clone());
         }
@@ -5121,6 +5124,10 @@ fn unchanged_native_url<'a>(original: Option<&str>, sanitized: Option<&'a str>) 
     sanitized.filter(|value| original == Some(*value))
 }
 
+fn same_capture_origin(left: &MemoryRecord, right: &MemoryRecord) -> bool {
+    !left.app_name.trim().is_empty() && left.app_name == right.app_name && left.bundle_id == right.bundle_id
+}
+
 fn attach_native_observations(
     record: &mut MemoryRecord,
     targets: &[observed_targets::ObservedTarget],
@@ -5189,7 +5196,7 @@ async fn merge_or_append_memory_record_at_policy(
         if let Some(anchor_id) = continuity_index.get(anchor).cloned() {
             if let Some(batch_idx) = batch
                 .iter()
-                .position(|record| record.id == anchor_id && !record.is_leaf_row())
+                .position(|record| record.id == anchor_id && !record.is_leaf_row() && same_capture_origin(record, &incoming))
             {
                 observed_targets::merge_histories(
                     &batch[batch_idx].raw_evidence,
@@ -5225,7 +5232,7 @@ async fn merge_or_append_memory_record_at_policy(
                 .await
                 .map_err(|e| e.to_string())?;
             runtime_metrics::since_ms("mem.merge_search_ms", merge_search_started);
-            if let Some(existing) = existing.filter(|record| !record.is_leaf_row()) {
+            if let Some(existing) = existing.filter(|record| !record.is_leaf_row() && same_capture_origin(record, &incoming)) {
                 observed_targets::merge_histories(&existing.raw_evidence, &incoming.raw_evidence)?;
                 let merge_write_started = Instant::now();
                 let merged =
@@ -5258,7 +5265,7 @@ async fn merge_or_append_memory_record_at_policy(
         let merge_search_started = Instant::now();
         let batch_target = best_batch_merge_target(batch, &incoming);
         runtime_metrics::since_ms("mem.merge_search_ms", merge_search_started);
-        if let Some(batch_idx) = batch_target {
+        if let Some(batch_idx) = batch_target.filter(|index| same_capture_origin(&batch[*index], &incoming)) {
             observed_targets::merge_histories(
                 &batch[batch_idx].raw_evidence,
                 &incoming.raw_evidence,
@@ -5291,7 +5298,7 @@ async fn merge_or_append_memory_record_at_policy(
         let merge_search_started = Instant::now();
         let persisted_target = best_persisted_merge_target(state, &incoming).await?;
         runtime_metrics::since_ms("mem.merge_search_ms", merge_search_started);
-        if let Some(existing) = persisted_target {
+        if let Some(existing) = persisted_target.filter(|record| same_capture_origin(record, &incoming)) {
             observed_targets::merge_histories(&existing.raw_evidence, &incoming.raw_evidence)?;
             let merge_write_started = Instant::now();
             let merged =
@@ -5323,7 +5330,7 @@ async fn merge_or_append_memory_record_at_policy(
         let merge_search_started = Instant::now();
         let batch_target = best_batch_lexical_merge_target(batch, &incoming);
         runtime_metrics::since_ms("mem.merge_search_ms", merge_search_started);
-        if let Some(batch_idx) = batch_target {
+        if let Some(batch_idx) = batch_target.filter(|index| same_capture_origin(&batch[*index], &incoming)) {
             observed_targets::merge_histories(
                 &batch[batch_idx].raw_evidence,
                 &incoming.raw_evidence,
@@ -5356,7 +5363,7 @@ async fn merge_or_append_memory_record_at_policy(
         let merge_search_started = Instant::now();
         let persisted_target = best_persisted_lexical_merge_target(state, &incoming).await?;
         runtime_metrics::since_ms("mem.merge_search_ms", merge_search_started);
-        if let Some(existing) = persisted_target {
+        if let Some(existing) = persisted_target.filter(|record| same_capture_origin(record, &incoming)) {
             observed_targets::merge_histories(&existing.raw_evidence, &incoming.raw_evidence)?;
             let merge_write_started = Instant::now();
             let merged =
@@ -5432,15 +5439,10 @@ pub(crate) fn eligible_for_story_merge(record: &MemoryRecord) -> bool {
 fn best_batch_merge_target(batch: &[MemoryRecord], incoming: &MemoryRecord) -> Option<usize> {
     let mut best: Option<(usize, MergeScore)> = None;
     for (index, candidate) in batch.iter().enumerate() {
-        if candidate.is_leaf_row() {
+        if candidate.is_leaf_row() || !same_capture_origin(incoming, candidate) {
             continue;
         }
         let scored = score_memory_candidate(incoming, candidate);
-        if incoming.app_name != candidate.app_name
-            && !allows_cross_app_merge_from_memory(incoming, candidate, scored)
-        {
-            continue;
-        }
         if !passes_merge_threshold(scored) {
             continue;
         }
@@ -5462,10 +5464,7 @@ fn best_batch_lexical_merge_target(
 ) -> Option<usize> {
     let mut best: Option<(usize, MergeScore)> = None;
     for (index, candidate) in batch.iter().enumerate() {
-        if candidate.is_leaf_row() {
-            continue;
-        }
-        if incoming.app_name != candidate.app_name {
+        if candidate.is_leaf_row() || !same_capture_origin(incoming, candidate) {
             continue;
         }
         if !is_cross_app_merge_window(incoming.timestamp, candidate.timestamp) {
@@ -5506,6 +5505,7 @@ async fn best_persisted_merge_target(
         .iter()
         .filter(|candidate| !candidate.is_leaf_row())
         .filter(|candidate| candidate.id != incoming.id)
+        .filter(|candidate| candidate.app_name == incoming.app_name && candidate.bundle_id == incoming.bundle_id && !candidate.app_name.trim().is_empty())
         .filter_map(|candidate| {
             let scored = score_search_candidate(incoming, candidate);
             if !passes_merge_threshold(scored) {
@@ -5523,36 +5523,6 @@ async fn best_persisted_merge_target(
             .map_err(|e| e.to_string());
     }
 
-    let cross_app_candidates = state
-        .store
-        .vector_search(&incoming.embedding, 32, Some("24h"), None)
-        .await
-        .map_err(|e| e.to_string())?;
-
-    let best_cross_app = cross_app_candidates
-        .iter()
-        .filter(|candidate| !candidate.is_leaf_row())
-        .filter(|candidate| candidate.id != incoming.id)
-        .filter(|candidate| candidate.app_name != incoming.app_name)
-        .filter_map(|candidate| {
-            let scored = score_search_candidate(incoming, candidate);
-            if !passes_merge_threshold(scored) {
-                return None;
-            }
-            if !allows_cross_app_merge_from_search(incoming, candidate, scored) {
-                return None;
-            }
-            Some((candidate.id.clone(), scored.score))
-        })
-        .max_by(|a, b| a.1.total_cmp(&b.1));
-
-    if let Some((best_id, _)) = best_cross_app {
-        return state
-            .store
-            .get_memory_by_id(&best_id)
-            .await
-            .map_err(|e| e.to_string());
-    }
     Ok(None)
 }
 
@@ -5575,6 +5545,7 @@ async fn best_persisted_lexical_merge_target(
         .iter()
         .filter(|candidate| !candidate.is_leaf_row())
         .filter(|candidate| candidate.id != incoming.id)
+        .filter(|candidate| candidate.app_name == incoming.app_name && candidate.bundle_id == incoming.bundle_id && !candidate.app_name.trim().is_empty())
         .filter_map(|candidate| {
             let scored = score_search_candidate_lexical(incoming, candidate);
             if !passes_lexical_merge_threshold(scored) {
@@ -5907,7 +5878,7 @@ pub(crate) async fn merge_memory_records_with_policy(
         existing.reopen_target(),
     );
 
-    MemoryRecord {
+    let mut merged = MemoryRecord {
         id: existing.id.clone(),
         timestamp: merged_timestamp,
         day_bucket: incoming.day_bucket.clone(),
@@ -6085,7 +6056,9 @@ pub(crate) async fn merge_memory_records_with_policy(
         insight_context_thread,
         insight_spans_json,
         insight_card_confidence,
-    }
+    };
+    crate::memory_review::source::preserve_merged_source_origin(&existing, &incoming, &mut merged);
+    merged
 }
 
 fn prefer_non_empty(incoming: &str, existing: &str) -> String {
@@ -6454,40 +6427,6 @@ fn lexical_merge_query(record: &MemoryRecord) -> String {
         .take(48)
         .collect::<Vec<_>>()
         .join(" ")
-}
-
-fn allows_cross_app_merge_from_memory(
-    incoming: &MemoryRecord,
-    candidate: &MemoryRecord,
-    score: MergeScore,
-) -> bool {
-    if !is_cross_app_merge_window(incoming.timestamp, candidate.timestamp) {
-        return false;
-    }
-    if matching_effective_url(incoming.url.as_deref(), candidate.url.as_deref()) {
-        return true;
-    }
-    if !same_domain(incoming.url.as_deref(), candidate.url.as_deref()) {
-        return false;
-    }
-    (score.anchor_match && score.lexical >= 0.52) || (score.vector >= 0.93 && score.lexical >= 0.70)
-}
-
-fn allows_cross_app_merge_from_search(
-    incoming: &MemoryRecord,
-    candidate: &SearchResult,
-    score: MergeScore,
-) -> bool {
-    if !is_cross_app_merge_window(incoming.timestamp, candidate.timestamp) {
-        return false;
-    }
-    if matching_effective_url(incoming.url.as_deref(), candidate.url.as_deref()) {
-        return true;
-    }
-    if !same_domain(incoming.url.as_deref(), candidate.url.as_deref()) {
-        return false;
-    }
-    (score.anchor_match && score.lexical >= 0.52) || (score.vector >= 0.93 && score.lexical >= 0.70)
 }
 
 fn is_cross_app_merge_window(left_ts: i64, right_ts: i64) -> bool {
@@ -7214,6 +7153,43 @@ mod tests {
             last_accessed_at: 0,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn capture_keeps_cross_app_and_bundle_sources_separate() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(crate::storage::Store::new(dir.path()).unwrap());
+        let state_store = Arc::new(crate::storage::StateStore::new(dir.path()).unwrap());
+        let state = AppState::new(dir.path().to_path_buf(), crate::config::Config::default(), store.clone(), state_store, crate::graph::GraphStore::new(store), None);
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            let existing = merge_test_record("existing");
+            for other_app in [true, false] {
+                let mut incoming = merge_test_record("incoming");
+                incoming.timestamp = 2;
+                if other_app { incoming.app_name = "Other app".into(); }
+                else { incoming.bundle_id = Some("other.bundle".into()); }
+                let anchor = continuity_anchor_for_memory(&incoming).unwrap();
+                let mut continuity = HashMap::from([(anchor, existing.id.clone())]);
+                let mut batch = vec![existing.clone()];
+                let result = merge_or_append_memory_record(&state, &mut batch, &mut continuity, incoming, None, None).await.unwrap();
+                assert_eq!(result.id, "incoming");
+                assert_eq!(batch.len(), 2);
+            }
+        });
+    }
+
+    #[tokio::test]
+    async fn merge_preserves_origin_of_the_actual_current_source() {
+        let mut original = merge_test_record("existing");
+        original.window_title = "Confidential roadmap".into();
+        crate::memory_review::source::seed_test_source(&mut original);
+        crate::memory_review::source::stamp_current_source_origin(&mut original);
+        let mut incoming = merge_test_record("incoming");
+        incoming.window_title = "Public roadmap".into();
+        incoming.raw_evidence = "{}".into();
+        let merged = merge_memory_records_with_policy(original, incoming, None, None, false, false).await;
+        assert!(crate::memory_review::source::authorized_current_evidence(&merged, &[]).unwrap().is_some());
+        assert!(crate::memory_review::source::authorized_current_evidence(&merged, &["confidential".into()]).is_err());
     }
 
     #[test]

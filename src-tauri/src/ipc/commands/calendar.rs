@@ -189,7 +189,12 @@ fn current_observations(
     window: &BriefWindow,
     entry: Option<&crate::storage::VerbatimEntry>,
 ) -> Vec<crate::proactive_signals::meeting_delta::DatedObservation> {
-    let direct = observations(record, meeting, window.from_ms, window.through_ms, None);
+    let blocklist = app.config.read().blocklist.clone();
+    let direct = match crate::memory_review::source::authorized_current_evidence(record, &blocklist) {
+        Ok(Some(_)) => observations(record, meeting, window.from_ms, window.through_ms, None),
+        Ok(None) => Vec::new(),
+        Err(_) => return Vec::new(),
+    };
     if !direct.is_empty() {
         return direct;
     }
@@ -216,6 +221,15 @@ fn current_observations(
         window.through_ms,
         Some(&text),
     )
+}
+
+fn authorized_undated_observation(
+    record: &crate::storage::MemoryRecord,
+    meeting: &str,
+    blocklist: &[String],
+) -> Option<crate::proactive_signals::meeting_delta::DatedObservation> {
+    crate::memory_review::source::authorized_current_evidence(record, blocklist).ok().flatten()?;
+    undated_observation(record, meeting)
 }
 
 #[tauri::command]
@@ -314,11 +328,7 @@ pub async fn next_meeting_brief(state: State<'_, Arc<AppState>>) -> Result<Meeti
             current_observations(app, record, &title, &window, retained.get(&record.id))
         {
             group.push(BriefMemory {
-                title: if record.window_title.trim().is_empty() {
-                    record.app_name.clone()
-                } else {
-                    record.window_title.clone()
-                },
+                title: if record.app_name.trim().is_empty() { "Source".into() } else { record.app_name.clone() },
                 id: record.id.clone(),
                 app_name: record.app_name.clone(),
                 timestamp: Some(record.timestamp),
@@ -332,9 +342,9 @@ pub async fn next_meeting_brief(state: State<'_, Arc<AppState>>) -> Result<Meeti
         if !group.is_empty() {
             groups.push(group);
         }
-        if let Some(observation) = undated_observation(record, &title) {
+        if let Some(observation) = authorized_undated_observation(record, &title, &blocklist) {
             undated_groups.push(vec![BriefMemory {
-                id: record.id.clone(), title: if record.window_title.trim().is_empty() { record.app_name.clone() } else { record.window_title.clone() },
+                id: record.id.clone(), title: if record.app_name.trim().is_empty() { "Source".into() } else { record.app_name.clone() },
                 app_name: record.app_name.clone(), timestamp: None, snippet: observation.quote,
                 source_category: SourceCategory::Recorded, source_line: observation.line,
                 source_sha256: Some(observation.source_sha256),
@@ -492,6 +502,25 @@ mod tests {
         ], vec![]);
         assert_eq!(selected.len(), BRIEF_MEMORIES);
         assert_eq!(selected[1].id, "second");
+    }
+
+    #[test]
+    fn meeting_undated_context_requires_permitted_bound_original_source() {
+        let mut record = crate::storage::MemoryRecord {
+            id: "source".into(), app_name: "Editor".into(), window_title: "Private roadmap".into(),
+            source_type: "screen".into(), clean_text: "Authentication migration requires review before rollout.".into(),
+            ..Default::default()
+        };
+        crate::memory_review::source::seed_test_source(&mut record);
+        crate::memory_review::source::stamp_current_source_origin(&mut record);
+        record.consolidated_from.push("older".into());
+        record.window_title = "Public roadmap".into();
+        assert!(authorized_undated_observation(&record, "Authentication migration", &[]).is_some());
+        assert!(authorized_undated_observation(&record, "Authentication migration", &["private".into()]).is_none());
+        let mut raw: serde_json::Value = serde_json::from_str(&record.raw_evidence).unwrap();
+        raw.as_object_mut().unwrap().remove("source_evidence_origin");
+        record.raw_evidence = raw.to_string();
+        assert!(authorized_undated_observation(&record, "Authentication migration", &[]).is_none());
     }
 
     #[test]
