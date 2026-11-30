@@ -85,6 +85,9 @@ export interface ModelInfo {
     required: boolean;
     filename: string;
     download_url: string;
+    /** Null or absent for models without an optional image component. */
+    pixel_available?: boolean | null;
+    bundle_download_url?: string | null;
 }
 
 export async function listAvailableModels(): Promise<ModelInfo[]> {
