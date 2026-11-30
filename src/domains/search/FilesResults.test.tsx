@@ -51,7 +51,7 @@ describe("FilesResults", () => {
         expect(screen.getByRole("option", { name: /lease\.pdf/ })).toBeInTheDocument();
         expect(fileMocks.filesSearch.mock.calls).toEqual([
             ["lease", undefined, 40, true],
-            ["code: lease", undefined, 40, true],
+            ["code: lease", undefined, 40, true, "lease", undefined, undefined],
         ]);
 
         view.rerender(<FilesResults query="lease notes" />);
@@ -61,7 +61,7 @@ describe("FilesResults", () => {
         await act(async () => vi.advanceTimersByTime(1));
         expect(fileMocks.filesSearch.mock.calls.filter((call) => call[3] !== true)).toEqual([
             ["lease notes", undefined, 40],
-            ["code: lease notes", undefined, 40],
+            ["code: lease notes", undefined, 40, undefined, "lease notes", undefined, undefined],
         ]);
 
         fireEvent.click(screen.getByRole("tab", { name: /Code/ }));
@@ -69,11 +69,11 @@ describe("FilesResults", () => {
         expect(fileMocks.filesSearch).toHaveBeenCalledTimes(6);
     });
 
-    it("does not query files while memory-only filters are active", async () => {
-        render(<FilesResults query="lease" timeFilter="yesterday" appFilter="Preview" />);
+    it("passes explicit time and app constraints to both file adapters", async () => {
+        render(<FilesResults query="lease" timeFilter="24h" appFilter="Preview" />);
         await act(async () => undefined);
-        expect(screen.getByText("Files results are hidden while these memory filters are on.")).toBeInTheDocument();
-        expect(fileMocks.filesSearch).not.toHaveBeenCalled();
+        expect(fileMocks.filesSearch).toHaveBeenCalledWith("lease", undefined, 40, true, undefined, "24h", "Preview");
+        expect(fileMocks.filesSearch).toHaveBeenCalledWith("code: lease", undefined, 40, true, "lease", "24h", "Preview");
     });
 
     it("does not present current files as past observations", async () => {
@@ -83,6 +83,17 @@ describe("FilesResults", () => {
         await act(async () => undefined);
         await act(async () => vi.advanceTimersByTime(250));
         expect(screen.getByText("Files results are unavailable for this time or app. Saved observations may still match.")).toBeInTheDocument();
+    });
+
+    it("labels the observed path and incomplete coverage without claiming old contents", async () => {
+        vi.useFakeTimers();
+        fileMocks.filesSearch.mockResolvedValue({ hits: [{ ...hit("/d/paper.pdf", "pdf", "page", 2), observed_path_at_ms: 1764100800000 }], strong: 1, meaning: false, semantic_status: "index_contract_unknown", observation_coverage_incomplete: true, policy_stamp: { session: "test", generation: 0 } });
+        render(<FilesResults query="PDF embeddings I read Tuesday" />);
+        await act(async () => undefined);
+        await act(async () => vi.advanceTimersByTime(250));
+        expect(screen.getByText("Some observations may be missing from these results.")).toBeInTheDocument();
+        expect(screen.getByText("Words only: rebuild the Files index to restore meaning search.")).toBeInTheDocument();
+        expect(screen.getByRole("option", { name: /paper\.pdf/ })).toHaveTextContent(/Current file result.*path was observed.*file may have changed/);
     });
 
     it("explains when an old index can search only by words", async () => {

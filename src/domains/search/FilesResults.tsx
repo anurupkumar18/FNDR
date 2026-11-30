@@ -64,12 +64,11 @@ export function FilesResults({ query, opened, timeFilter, appFilter }: { query: 
     const section = useRef<HTMLElement>(null);
     const text = plain(query);
     const chosen = FILTERS[filter];
-    const memoryFiltersActive = Boolean(timeFilter || appFilter);
     // Reuse All and Code for their rows and filter counts. A specific kind
     // still gets its own full search rather than filtering All's first 40.
-    const allSearch = useFileSearch(text, !memoryFiltersActive, LIMIT);
-    const codeSearch = useFileSearch(text ? `code: ${text}` : "", !memoryFiltersActive, LIMIT);
-    const kindSearch = useFileSearch(text, !memoryFiltersActive && chosen.kinds !== null, LIMIT, chosen.kinds ?? undefined);
+    const allSearch = useFileSearch(text, true, LIMIT, undefined, undefined, timeFilter, appFilter);
+    const codeSearch = useFileSearch(text ? `code: ${text}` : "", true, LIMIT, undefined, query, timeFilter, appFilter);
+    const kindSearch = useFileSearch(text, chosen.kinds !== null, LIMIT, chosen.kinds ?? undefined, undefined, timeFilter, appFilter);
     const all = allSearch.hits;
     const code = codeSearch.hits;
     const selectedSearch = chosen.code ? codeSearch : chosen.kinds ? kindSearch : allSearch;
@@ -134,11 +133,7 @@ export function FilesResults({ query, opened, timeFilter, appFilter }: { query: 
         setPreview((open) => (open ? current : open));
     }, [current?.path]);
 
-    if (text && memoryFiltersActive) {
-        return <section className="files-results" aria-label="Files"><h2>Files</h2><p className="files-results-empty">Files results are hidden while these memory filters are on.</p></section>;
-    }
-
-    if (!text || (!all.length && !code.length && filter === 0 && !contractNotice)) {
+    if (!text || (!all.length && !code.length && filter === 0 && !contractNotice && !selectedSearch.observationCoverageIncomplete)) {
         return null;
     }
 
@@ -233,6 +228,7 @@ export function FilesResults({ query, opened, timeFilter, appFilter }: { query: 
             </header>
 
             {contractNotice && <p className="files-results-empty" role="status">{contractNotice}</p>}
+            {selectedSearch.observationCoverageIncomplete && <p className="files-results-empty" role="status">Some observations may be missing from these results.</p>}
 
             {pictures.length > 0 && (
                 <div className="files-results-grid" role="listbox" aria-label="Pictures">
@@ -254,6 +250,7 @@ export function FilesResults({ query, opened, timeFilter, appFilter }: { query: 
                                 setPreview(hit);
                             }}
                         >
+                            {hit.observed_path_at_ms != null && <span>Path observed {new Date(hit.observed_path_at_ms).toLocaleDateString()}; file may have changed.</span>}
                             {tiles[hit.path] ? (
                                 <img src={tiles[hit.path]} alt={fileName(hit.path)} draggable={false} />
                             ) : (

@@ -47,6 +47,7 @@ fn model_consent(service: &FilesService) -> bool {
 
 /// Starts Files search's worker with the live app blocklist.
 pub fn start(app: AppHandle, state: Arc<AppState>) {
+    let rebuild_store = Arc::clone(&state.store);
     let emitter = app.clone();
     let privacy_state = Arc::clone(&state);
     let hooks = Hooks {
@@ -82,7 +83,44 @@ pub fn start(app: AppHandle, state: Arc<AppState>) {
             return;
         }
     };
-    let _ = SERVICE.set(FilesService::start(app_data_dir, Programs::locate(), hooks));
+    let files = FilesService::start(app_data_dir, Programs::locate(), hooks);
+    let _ = SERVICE.set(Arc::clone(&files));
+    tauri::async_runtime::spawn(async move {
+        let mut offset = 0;
+        let mut pages_in_burst = 0;
+        loop {
+            if files.is_stopped() {
+                break;
+            }
+            if !files.settings().enabled || files.settings().paused {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                continue;
+            }
+            match rebuild_store.rebuild_observation_page(offset, 64).await {
+                Ok(64) => {
+                    offset += 64;
+                    pages_in_burst += 1;
+                    let delay = if pages_in_burst >= 12 {
+                        pages_in_burst = 0;
+                        std::time::Duration::from_secs(60)
+                    } else {
+                        std::time::Duration::from_secs(5)
+                    };
+                    for _ in 0..delay.as_secs() {
+                        if files.is_stopped() {
+                            return;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    }
+                }
+                Ok(_) => break,
+                Err(error) => {
+                    tracing::warn!(%error, "observation rebuild incomplete");
+                    break;
+                }
+            }
+        }
+    });
 }
 
 fn path_allowed(path: &Path, blocklist: &[String]) -> bool {
@@ -198,6 +236,38 @@ fn requires_observation_filter(
     parsed.time.is_some() || parsed.app.is_some()
 }
 
+fn observation_content_query(query: &str) -> String {
+    let pattern = regex::Regex::new(r#"\"[^\"]*\"|\S+"#).expect("query tokens");
+    let words = pattern
+        .find_iter(query)
+        .map(|m| m.as_str())
+        .collect::<Vec<_>>();
+    let mut out = Vec::new();
+    let mut index = 0;
+    while index < words.len() {
+        let is_intent = |word: &str| {
+            ["read", "saw", "viewed", "opened"]
+                .iter()
+                .any(|verb| word.eq_ignore_ascii_case(verb))
+        };
+        if words[index].eq_ignore_ascii_case("i")
+            && words.get(index + 1).is_some_and(|word| is_intent(word))
+        {
+            index += 2;
+            if words
+                .get(index)
+                .is_some_and(|word| word.eq_ignore_ascii_case("about"))
+            {
+                index += 1;
+            }
+            continue;
+        }
+        out.push(words[index]);
+        index += 1;
+    }
+    out.join(" ")
+}
+
 /// Files matching `query`. `kinds` narrows to some kinds (`pdf`, `image`, ...).
 /// `words_only` answers at once while typing; the full search follows on a pause.
 #[tauri::command]
@@ -207,37 +277,158 @@ pub async fn files_search(
     kinds: Option<Vec<String>>,
     limit: Option<usize>,
     words_only: Option<bool>,
+    observation_context: Option<String>,
+    time_filter: Option<String>,
+    app_filter: Option<String>,
 ) -> Result<FilesSearch, String> {
     let service = service()?;
     let stamp = state.privacy_policy.snapshot()?;
     let apps = crate::ipc::commands::stats::cached_app_names(state.inner())
         .await
         .unwrap_or_default();
-    if requires_observation_filter(&query, &apps, chrono::Local::now()) {
-        return state
-            .privacy_policy
-            .publish_if_current(&stamp, || FilesSearch {
-                hits: Vec::new(),
-                strong: 0,
-                meaning: false,
-                semantic_status:
-                    crate::files::service::SemanticStatus::ObservationFilterUnsupported,
-                policy_stamp: Some(stamp.clone()),
-            });
-    }
-    let kinds: Option<HashSet<FileKind>> = kinds.map(|kinds| {
+    let parsed = crate::context_runtime::query_filters::parse_query_filters(
+        observation_context.as_deref().unwrap_or(&query),
+        chrono::Local::now(),
+        &apps,
+    );
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let explicit_time = match time_filter.as_deref() {
+        None => None,
+        Some("1h") => Some(3_600_000),
+        Some("24h") => Some(86_400_000),
+        Some("7d") => Some(604_800_000),
+        Some(_) => return Err("Unsupported observation time filter".into()),
+    };
+    let explicit_range =
+        explicit_time.map(
+            |duration| crate::context_runtime::query_filters::TimeRange {
+                start_ms: now_ms - duration,
+                end_ms: i64::MAX,
+            },
+        );
+    let range = match (parsed.time, explicit_range) {
+        (Some(a), Some(b)) => Some(crate::context_runtime::query_filters::TimeRange {
+            start_ms: a.start_ms.max(b.start_ms),
+            end_ms: a.end_ms.min(b.end_ms),
+        }),
+        (a, b) => a.or(b),
+    };
+    let incompatible_app = matches!((&parsed.app, &app_filter), (Some(a), Some(b)) if a != b);
+    let app = app_filter.as_deref().or(parsed.app.as_deref());
+    let observed = range.is_some() || app.is_some();
+    let mut kinds: Option<HashSet<FileKind>> = kinds.map(|kinds| {
         kinds
             .iter()
             .filter_map(|kind| FileKind::parse(kind))
             .collect()
     });
+    if observed
+        && regex::Regex::new(r#"\"[^\"]*\"|\S+"#)
+            .expect("query tokens")
+            .find_iter(&parsed.text)
+            .any(|token| {
+                token.as_str().eq_ignore_ascii_case("pdf")
+                    || token.as_str().eq_ignore_ascii_case("pdfs")
+            })
+    {
+        let pdf = HashSet::from([FileKind::Pdf]);
+        kinds = Some(
+            kinds
+                .map(|selected| selected.intersection(&pdf).copied().collect())
+                .unwrap_or(pdf),
+        );
+    }
     let limit = limit.unwrap_or(20).clamp(1, 100);
     let words_only = words_only.unwrap_or(false);
+    let search_query = if observed {
+        let content = if parsed.time.is_some() || parsed.app.is_some() {
+            observation_content_query(&parsed.text)
+        } else {
+            parsed.text.clone()
+        };
+        if query.trim_start().starts_with("code:") {
+            format!("code: {content}")
+        } else {
+            content
+        }
+    } else {
+        query
+    };
+    let search_service = Arc::clone(&service);
     let mut result = tauri::async_runtime::spawn_blocking(move || {
-        service.search(&query, kinds, limit, words_only)
+        search_service.search(
+            &search_query,
+            kinds,
+            if observed { 100 } else { limit },
+            words_only,
+        )
     })
     .await
     .map_err(|error| error.to_string())??;
+    if observed {
+        let blocklist = state.config.read().blocklist.clone();
+        let validation_service = Arc::clone(&service);
+        let checked_blocklist = blocklist.clone();
+        let checked = tauri::async_runtime::spawn_blocking(move || {
+            result
+                .hits
+                .into_iter()
+                .enumerate()
+                .filter_map(|(index, hit)| {
+                    let current = Path::new(&hit.path).canonicalize().ok()?;
+                    (path_allowed(&current, &checked_blocklist)
+                        && validation_service.is_indexed(&hit.path))
+                    .then_some((index, hit, current))
+                })
+                .collect::<Vec<_>>()
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+        let range = range.unwrap_or(crate::context_runtime::query_filters::TimeRange {
+            start_ms: i64::MIN,
+            end_ms: i64::MAX,
+        });
+        let observations = state
+            .store
+            .resolve_observed_targets(range.start_ms, range.end_ms, app, 120, &blocklist)
+            .await
+            .map(|(rows, _)| rows)
+            .unwrap_or_default();
+        let observations = if incompatible_app {
+            Vec::new()
+        } else {
+            observations
+        };
+        let mut strong = 0;
+        let mut hits = Vec::new();
+        for (index, mut hit, current) in checked {
+            let observed_at = observations
+                .iter()
+                .filter(|row| row.observation.target.kind == "file_path")
+                .filter(|row| {
+                    row.observation
+                        .target
+                        .policy_path
+                        .as_deref()
+                        .is_some_and(|path| Path::new(path) == current)
+                })
+                .map(|row| row.observation.observed_at_ms)
+                .max();
+            if let Some(observed_at) = observed_at {
+                hit.observed_path_at_ms = Some(observed_at);
+                if index < result.strong {
+                    strong += 1;
+                }
+                hits.push(hit);
+                if hits.len() == limit {
+                    break;
+                }
+            }
+        }
+        result.hits = hits;
+        result.strong = strong;
+        result.observation_coverage_incomplete = true;
+    }
     state.privacy_policy.publish_if_current(&stamp, || {
         result.policy_stamp = Some(stamp.clone());
         result
@@ -987,5 +1178,16 @@ mod tests {
         std::fs::create_dir(&path).unwrap();
         assert!(path_allowed(&path, &[]));
         assert!(!path_allowed(&path, &["personal".into()]));
+    }
+    #[test]
+    fn observation_query_keeps_quoted_titles_and_code_literals() {
+        assert_eq!(
+            observation_content_query("PDF I read about embeddings"),
+            "PDF embeddings"
+        );
+        assert_eq!(
+            observation_content_query("I saw \"What I Read\" yesterday.md read()"),
+            "\"What I Read\" yesterday.md read()"
+        );
     }
 }

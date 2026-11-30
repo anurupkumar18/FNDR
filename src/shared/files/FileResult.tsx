@@ -67,6 +67,7 @@ export function FileResult({ hit, id, selected, weaker, thumbnail, onSelect, onO
                     )}
                 </span>
             )}
+            {hit.observed_path_at_ms != null && <span className="file-result-folder">Current file result. This path was observed {new Date(hit.observed_path_at_ms).toLocaleDateString()}; the file may have changed.</span>}
             <span className="file-result-folder">{fileFolder(hit.path)}</span>
         </button>
     );

@@ -147,6 +147,7 @@ pub struct FilesSearch {
     /// False when the search used words only (no model yet, or it would not start).
     pub meaning: bool,
     pub semantic_status: SemanticStatus,
+    pub observation_coverage_incomplete: bool,
     pub policy_stamp: Option<crate::privacy::policy::PolicyStamp>,
 }
 
@@ -375,6 +376,10 @@ impl FilesService {
         Ok(())
     }
 
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.signal.lock().stop
+    }
+
     pub fn stop(&self) {
         self.signal.lock().stop = true;
         self.wakeup.notify_all();
@@ -571,6 +576,7 @@ impl FilesService {
             strong: 0,
             meaning: false,
             semantic_status: SemanticStatus::WordsOnly,
+            observation_coverage_incomplete: false,
             policy_stamp: None,
         };
         if !self.settings.read().enabled {
@@ -666,6 +672,7 @@ impl FilesService {
             strong,
             meaning: vector.is_some(),
             semantic_status,
+            observation_coverage_incomplete: false,
             policy_stamp: None,
         })
     }

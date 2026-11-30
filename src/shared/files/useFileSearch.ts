@@ -17,11 +17,12 @@ export type FileSearchPhase = "words" | "meaning" | "words_only";
  * sequence, and quiet failure: a failed refinement keeps same-query word
  * matches. Without either result, an optional or disabled service stays empty.
  */
-export function useFileSearch(query: string, enabled: boolean, limit: number, kinds?: FileKind[]) {
+export function useFileSearch(query: string, enabled: boolean, limit: number, kinds?: FileKind[], observationContext?: string, timeFilter?: string | null, appFilter?: string | null) {
     const [hits, setHits] = useState<FileHit[]>([]);
     const [strong, setStrong] = useState(0);
     const [searching, setSearching] = useState(false);
     const [phase, setPhase] = useState<FileSearchPhase | null>(null);
+    const [observationCoverageIncomplete, setObservationCoverageIncomplete] = useState(false);
     const [semanticStatus, setSemanticStatus] = useState<FilesSemanticStatus | null>(null);
     const seq = useRef(0);
 
@@ -43,11 +44,13 @@ export function useFileSearch(query: string, enabled: boolean, limit: number, ki
             setSearching(false);
             setPhase(null);
             setSemanticStatus(null);
+            setObservationCoverageIncomplete(false);
             return;
         }
         setHits([]);
         setStrong(0);
         setSemanticStatus(null);
+        setObservationCoverageIncomplete(false);
         setSearching(true);
         void Promise.resolve().then(() => listen<FilesPolicyStamp>("privacy-policy-changed", (event) => {
             if (newest && newest.session === event.payload.session && event.payload.generation <= newest.generation) return;
@@ -58,26 +61,29 @@ export function useFileSearch(query: string, enabled: boolean, limit: number, ki
             setSearching(false);
             setPhase(null);
             setSemanticStatus(null);
+            setObservationCoverageIncomplete(false);
         })).then((unsubscribe) => {
             if (!active) { unsubscribe(); return; }
             unlisten = unsubscribe;
-            filesSearch(trimmed, kinds, limit, true)
+            (observationContext === undefined && !timeFilter && !appFilter ? filesSearch(trimmed, kinds, limit, true) : filesSearch(trimmed, kinds, limit, true, observationContext, timeFilter, appFilter))
                 .then((result) => {
                     if (seq.current !== current || final || !valid(result.policy_stamp)) return;
                     newest = result.policy_stamp ?? null;
                     wordsReady = true;
                     setHits(result.hits);
                     setStrong(result.strong);
+                    setObservationCoverageIncomplete(result.observation_coverage_incomplete ?? false);
                     setPhase(semanticFailed ? "words_only" : "words");
                 }).catch(() => undefined);
             timer = window.setTimeout(() => {
-                filesSearch(trimmed, kinds, limit)
+                (observationContext === undefined && !timeFilter && !appFilter ? filesSearch(trimmed, kinds, limit) : filesSearch(trimmed, kinds, limit, undefined, observationContext, timeFilter, appFilter))
                     .then((result) => {
                         if (seq.current !== current || !valid(result.policy_stamp)) return;
                         newest = result.policy_stamp ?? null;
                         final = true;
                         setHits(result.hits);
                         setStrong(result.strong);
+                        setObservationCoverageIncomplete(result.observation_coverage_incomplete ?? false);
                         setSemanticStatus(result.semantic_status ?? null);
                         setPhase(result.meaning ? "meaning" : "words_only");
                         setSearching(false);
@@ -96,7 +102,7 @@ export function useFileSearch(query: string, enabled: boolean, limit: number, ki
             unlisten?.();
             ++seq.current;
         };
-    }, [query, enabled, limit, kinds]);
+    }, [query, enabled, limit, kinds, observationContext, timeFilter, appFilter]);
 
-    return { hits, strong, searching, phase, semanticStatus };
+    return { hits, strong, searching, phase, semanticStatus, observationCoverageIncomplete };
 }

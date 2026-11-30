@@ -35,6 +35,7 @@ export interface FileHit {
     segment_id: number;
     provenance?: FileEvidenceProvenance | null;
     evidence_availability?: "unknown_legacy" | "current_only";
+    observed_path_at_ms?: number | null;
     /** PDF page, or seconds into a recording or video. */
     loc: number | null;
     loc_end: number | null;
@@ -56,6 +57,7 @@ export interface FilesSearchResult {
     /** False when the search used words only. */
     meaning: boolean;
     semantic_status?: FilesSemanticStatus;
+    observation_coverage_incomplete?: boolean;
     policy_stamp?: FilesPolicyStamp;
 }
 
@@ -156,8 +158,11 @@ export function filesSearch(
     kinds?: FileKind[],
     limit?: number,
     wordsOnly?: boolean,
+    observationContext?: string,
+    timeFilter?: string | null,
+    appFilter?: string | null,
 ): Promise<FilesSearchResult> {
-    return invoke("files_search", { query, kinds, limit, wordsOnly });
+    return invoke("files_search", { query, kinds, limit, wordsOnly, observationContext, timeFilter, appFilter });
 }
 
 /** Quick Look's thumbnails as data URLs by path, `pixels` wide at most; a file it can't draw is left out. */

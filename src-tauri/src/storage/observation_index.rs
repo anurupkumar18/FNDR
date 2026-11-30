@@ -145,10 +145,19 @@ impl ObservationIndex {
                 .collect::<Vec<_>>()
                 .join(",");
             if !values.is_empty() {
-                self.table
-                    .delete(&format!("parent_id IN ({values})"))
+                let predicate = format!("parent_id IN ({values})");
+                if self
+                    .table
+                    .count_rows(Some(predicate.clone()))
                     .await
-                    .map_err(|error| error.to_string())?;
+                    .map_err(|error| error.to_string())?
+                    != 0
+                {
+                    self.table
+                        .delete(&predicate)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                }
             }
         }
         Ok(())
@@ -405,6 +414,64 @@ mod tests {
                 .len(),
             1
         );
+        assert_eq!(
+            store
+                .resolve_observed_targets(100, 101, Some("Preview"), 10, &[])
+                .await
+                .unwrap()
+                .0
+                .len(),
+            1
+        );
+        assert_eq!(
+            store
+                .resolve_observed_targets(i64::MIN, i64::MAX, Some("Preview"), 10, &[])
+                .await
+                .unwrap()
+                .0
+                .len(),
+            1
+        );
+        assert!(store
+            .resolve_observed_targets(101, 102, None, 10, &[])
+            .await
+            .unwrap()
+            .0
+            .is_empty());
+        assert!(store
+            .resolve_observed_targets(100, 101, Some("Chrome"), 10, &[])
+            .await
+            .unwrap()
+            .0
+            .is_empty());
+        assert!(store
+            .resolve_observed_targets(100, 101, None, 10, &["synthetic".into()])
+            .await
+            .unwrap()
+            .0
+            .is_empty());
+        let mut revised = parent.clone();
+        revised.raw_evidence = "{}".into();
+        store
+            .replace_memory_preserving_chunks(&revised)
+            .await
+            .unwrap();
+        assert!(store
+            .resolve_observed_targets(100, 101, None, 10, &[])
+            .await
+            .unwrap()
+            .0
+            .is_empty());
+        store
+            .index_observations_after_commit(&parent)
+            .await
+            .unwrap();
+        assert!(store
+            .observed_target_candidates(100, 101, None, 10)
+            .await
+            .unwrap()
+            .hits
+            .is_empty());
         store.delete_memory_by_id(&parent.id).await.unwrap();
         store
             .index_observations_after_commit(&parent)

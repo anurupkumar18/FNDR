@@ -38,6 +38,8 @@ pub struct FileHit {
     /// Legacy rows lack an observation; current source policy must still be checked.
     pub provenance: Option<EvidenceProvenance>,
     pub evidence_availability: EvidenceAvailability,
+    /// Time when this path was exposed by a native app, not a file revision.
+    pub observed_path_at_ms: Option<i64>,
     /// PDF page, or seconds into a recording or video.
     pub loc: Option<f64>,
     pub loc_end: Option<f64>,
@@ -467,6 +469,7 @@ impl Searcher {
             segment_id,
             provenance,
             evidence_availability,
+            observed_path_at_ms: None,
             loc,
             loc_end,
             excerpt: snippet
@@ -1075,6 +1078,7 @@ mod tests {
             segment_id: 0,
             provenance: None,
             evidence_availability: EvidenceAvailability::UnknownLegacy,
+            observed_path_at_ms: None,
             loc: None,
             loc_end: None,
             excerpt: None,
