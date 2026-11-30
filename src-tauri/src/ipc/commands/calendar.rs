@@ -93,6 +93,29 @@ pub struct BriefMemory {
     pub source_sha256: Option<String>,
 }
 
+fn interleave_sources(groups: Vec<Vec<BriefMemory>>) -> Vec<BriefMemory> {
+    let mut groups = groups
+        .into_iter()
+        .map(std::collections::VecDeque::from)
+        .collect::<Vec<_>>();
+    let mut selected = Vec::new();
+    while selected.len() < BRIEF_MEMORIES {
+        let before = selected.len();
+        for group in &mut groups {
+            if let Some(item) = group.pop_front() {
+                selected.push(item);
+            }
+            if selected.len() == BRIEF_MEMORIES {
+                break;
+            }
+        }
+        if selected.len() == before {
+            break;
+        }
+    }
+    selected
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BriefThread {
@@ -207,7 +230,7 @@ pub async fn next_meeting_brief(state: State<'_, Arc<AppState>>) -> Result<Meeti
     // The gate serializes rehydration and publication with admitted source
     // mutations. The callback itself performs no reads or asynchronous work.
     let _source_guard = app.store.source_projection_guard().await;
-    let mut memories = Vec::new();
+    let mut groups = Vec::new();
     for hit in results {
         let Some(record) = app
             .store
@@ -228,8 +251,9 @@ pub async fn next_meeting_brief(state: State<'_, Arc<AppState>>) -> Result<Meeti
         if !permitted {
             continue;
         }
+        let mut group = Vec::new();
         for observation in observations(&record, &title, window.from_ms, window.through_ms) {
-            memories.push(BriefMemory {
+            group.push(BriefMemory {
                 title: if record.window_title.trim().is_empty() {
                     record.app_name.clone()
                 } else {
@@ -244,14 +268,12 @@ pub async fn next_meeting_brief(state: State<'_, Arc<AppState>>) -> Result<Meeti
                 source_sha256: (!observation.source_sha256.is_empty())
                     .then_some(observation.source_sha256),
             });
-            if memories.len() >= BRIEF_MEMORIES {
-                break;
-            }
         }
-        if memories.len() >= BRIEF_MEMORIES {
-            break;
+        if !group.is_empty() {
+            groups.push(group);
         }
     }
+    let memories = interleave_sources(groups);
     let brief = MeetingBrief {
         state: BriefState::Ready,
         title: Some(title),
@@ -281,6 +303,26 @@ pub async fn open_calendar_privacy_settings() -> Result<(), String> {
 mod tests {
     use super::*;
     use crate::proactive_signals::calendar::tests::FakeCalendar;
+
+    #[test]
+    fn source_rows_are_interleaved_before_one_source_consumes_the_limit() {
+        let row = |id: &str, line| BriefMemory {
+            id: id.into(),
+            title: id.into(),
+            app_name: "Editor".into(),
+            timestamp: 1,
+            snippet: format!("line {line}"),
+            source_category: SourceCategory::Recorded,
+            source_line: line,
+            source_sha256: None,
+        };
+        let selected = interleave_sources(vec![
+            (1..=6).map(|line| row("first", line)).collect(),
+            vec![row("second", 1)],
+        ]);
+        assert_eq!(selected.len(), BRIEF_MEMORIES);
+        assert_eq!(selected[1].id, "second");
+    }
 
     #[test]
     fn turning_on_asks_for_access_and_stays_on_only_when_granted() {

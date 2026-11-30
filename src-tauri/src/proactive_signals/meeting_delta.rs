@@ -80,8 +80,16 @@ pub fn observations(
     {
         return Vec::new();
     }
-    let Ok(raw) = serde_json::from_str::<serde_json::Value>(&record.raw_evidence) else {
-        return Vec::new();
+    let raw = if record.raw_evidence.trim().is_empty() {
+        serde_json::json!({})
+    } else {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&record.raw_evidence) else {
+            return Vec::new();
+        };
+        if !value.is_object() {
+            return Vec::new();
+        }
+        value
     };
     if raw
         .get("source_evidence_history")
@@ -259,11 +267,13 @@ mod tests {
     fn legacy_screen_text_is_neutral_and_never_promoted_to_status() {
         let mut record = source("Authentication migration", "Status: complete", 150);
         record.source_type = "screen".into();
-        record.raw_evidence = "{}".into();
+        record.raw_evidence.clear();
         record.clean_text = "Status: complete".into();
         let result = observations(&record, "Authentication migration", 100, 200);
         assert_eq!(result[0].category, SourceCategory::CapturedText);
         assert_eq!(result[0].quote, "Status: complete");
+        record.raw_evidence = "{broken source_evidence".into();
+        assert!(observations(&record, "Authentication migration", 100, 200).is_empty());
     }
 
     #[test]
