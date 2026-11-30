@@ -5,6 +5,7 @@ import {
     findVisuallySimilarMemories,
     getFullGraph,
     getMemoryDebugInspector,
+    getNodeDetail,
     listMemoryCards,
     listNeedsSignalMemoryCards,
     reopenMemory,
@@ -13,6 +14,11 @@ import type { MemoryCard, SearchResult } from "@/shared/ipc/tauri";
 
 const recordOnboardingFunnelEvent = vi.hoisted(() => vi.fn().mockResolvedValue(undefined));
 vi.mock("@/shared/ipc/onboarding", () => ({ recordOnboardingFunnelEvent }));
+vi.mock("./KnowledgeGraph", () => ({
+    KnowledgeGraph: ({ nodes, onNodeClick }: { nodes: import("@/shared/ipc/tauri").InsightGraphNode[]; onNodeClick: (node: import("@/shared/ipc/tauri").InsightGraphNode) => void }) => (
+        <div>{nodes.map((node) => <button key={node.id} onClick={() => onNodeClick(node)}>Select {node.label}</button>)}</div>
+    ),
+}));
 
 vi.mock("@/shared/ipc/tauri", () => ({
     deleteMemory: vi.fn(),
@@ -21,6 +27,7 @@ vi.mock("@/shared/ipc/tauri", () => ({
     fndrGetMemorySourceStatements: vi.fn().mockResolvedValue([]),
     fndrGetRelatedMemories: vi.fn().mockResolvedValue([]),
     getMemoryDebugInspector: vi.fn().mockResolvedValue({}),
+    getNodeDetail: vi.fn(),
     listenPrivacyPolicyChanges: vi.fn().mockResolvedValue(() => {}),
     listMemoryCards: vi.fn(),
     listNeedsSignalMemoryCards: vi.fn().mockResolvedValue([]),
@@ -464,6 +471,30 @@ describe("MemoryCardsPanel", () => {
         expect(activeToggle).toHaveAttribute("aria-pressed", "true");
         fireEvent.click(activeToggle);
         expect(screen.queryByRole("region", { name: "Connections" })).toBeNull();
+    });
+
+    it("retracts rendered graph detail when a newer response precedes its policy event", async () => {
+        const oldNode = { id: "old", node_type: "memory", label: "Old selected label", confidence: 1, source_memory_ids: ["memory-1"], created_at: "2026-01-01", updated_at: "2026-01-01", stale: false, metadata: {} };
+        const nextNode = { ...oldNode, id: "next", label: "Next selected label" };
+        const stamp = (generation: number) => ({ session: "test", generation });
+        vi.mocked(listMemoryCards).mockResolvedValue([card(1)]);
+        vi.mocked(getFullGraph).mockResolvedValue({ value: { nodes: [oldNode, nextNode], edges: [] }, policy_stamp: stamp(1), coverage: "incomplete" });
+        vi.mocked(getNodeDetail)
+            .mockResolvedValueOnce({ value: oldNode, policy_stamp: stamp(1), coverage: "incomplete" })
+            .mockResolvedValueOnce({ value: nextNode, policy_stamp: stamp(2), coverage: "incomplete" });
+        vi.mocked(getMemoryDebugInspector).mockResolvedValue({ memory_id: "memory-1", policy_stamp: stamp(1), review_backlog: { pending: 7, pending_visual_semantics: 0, review_failed: 0 }, raw_ocr_evidence: "{}" } as never);
+        const { rerender } = render(<MemoryCardsPanel isVisible onClose={() => {}} appNames={["VS Code"]} feature="graph" />);
+        fireEvent.click(await screen.findByRole("button", { name: "Select Old selected label" }));
+        expect(await screen.findByRole("complementary", { name: "Graph node detail" })).toHaveTextContent("Old selected label");
+        expect(await screen.findByLabelText("Review backlog counts")).toHaveTextContent("7 pending");
+
+        fireEvent.click(screen.getByRole("button", { name: "Select Next selected label" }));
+        await waitFor(() => expect(getNodeDetail).toHaveBeenCalledTimes(2));
+        await waitFor(() => expect(screen.queryByRole("complementary", { name: "Graph node detail" })).toBeNull());
+        expect(screen.queryByText("Old selected label")).toBeNull();
+        expect(screen.queryByLabelText("Review backlog counts")).toBeNull();
+        rerender(<MemoryCardsPanel isVisible onClose={() => {}} appNames={["VS Code"]} feature="vault" />);
+        expect(await screen.findByRole("button", { name: "Open memory: Memory 1" })).toBeInTheDocument();
     });
 
     it("puts Connections and Excluded captures in the same overflow menu", async () => {
