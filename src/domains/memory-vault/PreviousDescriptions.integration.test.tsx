@@ -17,6 +17,7 @@ vi.mock("@/shared/ipc/onboarding", () => ({ recordOnboardingFunnelEvent: vi.fn()
 vi.mock("./useGraph", () => ({ GRAPH_SIM_MAX_TICKS: 1, useGraph: () => ({
     subgraph: { nodes: [mock.node], edges: [], louvain: {} }, loading: false, error: null,
     load: mock.load, fetchNodeDetail: mock.fetchNode, fetchPath: vi.fn(),
+    acceptPolicyStamp: (stamp: PrivacyPolicyStamp) => stamp.session === "s" && stamp.generation === 1,
 }) }));
 vi.mock("./KnowledgeGraph", () => ({ KnowledgeGraph: ({ onNodeClick }: { onNodeClick: (node: GraphNode) => void }) =>
     <button onClick={() => onNodeClick(mock.node as GraphNode)}>Select source node</button>,
