@@ -69,6 +69,22 @@ describe("FilesResults", () => {
         expect(fileMocks.filesSearch).toHaveBeenCalledTimes(6);
     });
 
+    it("does not query files while memory-only filters are active", async () => {
+        render(<FilesResults query="lease" timeFilter="yesterday" appFilter="Preview" />);
+        await act(async () => undefined);
+        expect(screen.getByText("Files results are hidden while these memory filters are on.")).toBeInTheDocument();
+        expect(fileMocks.filesSearch).not.toHaveBeenCalled();
+    });
+
+    it("does not present current files as past observations", async () => {
+        vi.useFakeTimers();
+        fileMocks.filesSearch.mockResolvedValue({ hits: [], strong: 0, meaning: false, semantic_status: "observation_filter_unsupported", policy_stamp: { session: "test", generation: 0 } });
+        render(<FilesResults query="embeddings PDF last Tuesday" />);
+        await act(async () => undefined);
+        await act(async () => vi.advanceTimersByTime(250));
+        expect(screen.getByText("Files results are unavailable for this time or app. Saved observations may still match.")).toBeInTheDocument();
+    });
+
     it("explains when an old index can search only by words", async () => {
         vi.useFakeTimers();
         fileMocks.filesSearch.mockResolvedValue({ hits: [], strong: 0, meaning: false, semantic_status: "index_contract_unknown", policy_stamp: { session: "test", generation: 0 } });

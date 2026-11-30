@@ -47,7 +47,7 @@ export interface FileHit {
     focus: number | null;
 }
 
-export type FilesSemanticStatus = "words_only" | "ready" | "index_contract_unknown" | "helper_contract_mismatch" | "helper_unavailable";
+export type FilesSemanticStatus = "words_only" | "ready" | "index_contract_unknown" | "helper_contract_mismatch" | "helper_unavailable" | "observation_filter_unsupported";
 
 export interface FilesSearchResult {
     hits: FileHit[];

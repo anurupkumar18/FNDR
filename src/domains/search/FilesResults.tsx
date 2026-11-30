@@ -55,7 +55,7 @@ function filterFor(open: FilesOpenSearch): number {
  * ⌘1 to ⌘8 filters). Shown only when Files search found something, so it
  * never adds an empty section to a memory search.
  */
-export function FilesResults({ query, opened }: { query: string; opened?: FilesOpenSearch | null }) {
+export function FilesResults({ query, opened, timeFilter, appFilter }: { query: string; opened?: FilesOpenSearch | null; timeFilter?: string | null; appFilter?: string | null }) {
     const [filter, setFilter] = useState(0);
     const [selected, setSelected] = useState(0);
     const [preview, setPreview] = useState<FileHit | null>(null);
@@ -64,11 +64,12 @@ export function FilesResults({ query, opened }: { query: string; opened?: FilesO
     const section = useRef<HTMLElement>(null);
     const text = plain(query);
     const chosen = FILTERS[filter];
+    const memoryFiltersActive = Boolean(timeFilter || appFilter);
     // Reuse All and Code for their rows and filter counts. A specific kind
     // still gets its own full search rather than filtering All's first 40.
-    const allSearch = useFileSearch(text, true, LIMIT);
-    const codeSearch = useFileSearch(text ? `code: ${text}` : "", true, LIMIT);
-    const kindSearch = useFileSearch(text, chosen.kinds !== null, LIMIT, chosen.kinds ?? undefined);
+    const allSearch = useFileSearch(text, !memoryFiltersActive, LIMIT);
+    const codeSearch = useFileSearch(text ? `code: ${text}` : "", !memoryFiltersActive, LIMIT);
+    const kindSearch = useFileSearch(text, !memoryFiltersActive && chosen.kinds !== null, LIMIT, chosen.kinds ?? undefined);
     const all = allSearch.hits;
     const code = codeSearch.hits;
     const selectedSearch = chosen.code ? codeSearch : chosen.kinds ? kindSearch : allSearch;
@@ -77,7 +78,9 @@ export function FilesResults({ query, opened }: { query: string; opened?: FilesO
         ? "Words only: rebuild the Files index to restore meaning search."
         : selectedSearch.semanticStatus === "helper_contract_mismatch"
             ? "Words only: the Files search helper is incompatible."
-            : null;
+            : selectedSearch.semanticStatus === "observation_filter_unsupported"
+                ? "Files results are unavailable for this time or app. Saved observations may still match."
+                : null;
 
     // Quick Find's ⌘O and "Show all" land here with the filter they meant.
     const quickLookOpen = useRef(false);
@@ -130,6 +133,10 @@ export function FilesResults({ query, opened }: { query: string; opened?: FilesO
         }
         setPreview((open) => (open ? current : open));
     }, [current?.path]);
+
+    if (text && memoryFiltersActive) {
+        return <section className="files-results" aria-label="Files"><h2>Files</h2><p className="files-results-empty">Files results are hidden while these memory filters are on.</p></section>;
+    }
 
     if (!text || (!all.length && !code.length && filter === 0 && !contractNotice)) {
         return null;

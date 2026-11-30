@@ -432,7 +432,7 @@ pub(crate) async fn retrieve_with_fused_controlled(
 ) -> (RetrieveResult, FusedRetrieval) {
     let limit = request.limit.max(1);
     let (filters, words_without_phrases) = read_filters(state, request).await;
-    let mut retrieval = super::retrieve_fused_controlled(
+    let retrieval = super::retrieve_fused_controlled(
         state,
         &filters.query,
         limit,
@@ -441,28 +441,7 @@ pub(crate) async fn retrieve_with_fused_controlled(
         control,
     )
     .await;
-    let parsed_filter = (request.time.is_none() && filters.time.is_some())
-        || (request.app.is_none() && filters.app.is_some());
-    let filters = if retrieval.fused.is_empty() && parsed_filter && control.is_none_or(|c| c.check().is_ok()) {
-        // A phrase we read as a filter matched nothing: search everything
-        // with the words as typed rather than show an empty page.
-        retrieval = super::retrieve_fused_controlled(
-            state,
-            &request.query,
-            limit,
-            request.time.as_deref(),
-            request.app.as_deref(),
-            control,
-        )
-        .await;
-        RetrieveFilters {
-            query: request.query.clone(),
-            time: request.time.clone(),
-            app: request.app.clone(),
-        }
-    } else {
-        filters
-    };
+
     let keyword_texts = retrieval
         .route_hits
         .iter()
@@ -662,6 +641,47 @@ mod tests {
             }).to_string(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn empty_time_filter_does_not_return_a_matching_older_memory() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let state = source_statement_test_state(dir.path());
+        let mut record = source_statement_record("older-release");
+        record.timestamp = chrono::Utc::now().timestamp_millis() - 7 * 24 * 60 * 60 * 1000;
+        runtime
+            .block_on(state.store.add_batch_preserving_ids(&[record]))
+            .unwrap();
+        let unfiltered = runtime
+            .block_on(retrieve(
+                &state,
+                &RetrieveRequest {
+                    query: "deployment checklist".into(),
+                    limit: 10,
+                    ..Default::default()
+                },
+            ))
+            .unwrap();
+        assert!(unfiltered
+            .hits
+            .iter()
+            .any(|hit| hit.memory_id == "older-release"));
+        let yesterday = runtime
+            .block_on(retrieve(
+                &state,
+                &RetrieveRequest {
+                    query: "deployment checklist yesterday".into(),
+                    limit: 10,
+                    ..Default::default()
+                },
+            ))
+            .unwrap();
+        assert!(yesterday.filters.time.is_some());
+        assert!(
+            yesterday.hits.is_empty(),
+            "an empty time window must not broaden to older memories"
+        );
     }
 
     #[test]

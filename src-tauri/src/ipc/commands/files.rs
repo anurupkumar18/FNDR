@@ -187,6 +187,33 @@ pub async fn files_settings_set(
     .map_err(|error| error.to_string())?
 }
 
+/// Files have no verified capture-time/app association yet. A plain filename,
+/// quoted exact query or code search keeps its literal meaning.
+fn requires_observation_filter(
+    query: &str,
+    apps: &[String],
+    now: chrono::DateTime<chrono::Local>,
+) -> bool {
+    let text = query.trim();
+    let lower = text.to_lowercase();
+    if lower.starts_with("code:") || (text.starts_with('"') && text.ends_with('"')) {
+        return false;
+    }
+    let literal_file = [".pdf", ".md", ".txt", ".docx", ".png", ".jpg", ".mp4"]
+        .iter()
+        .any(|suffix| lower.ends_with(suffix));
+    let observed = [
+        " saw ", " seen ", " read ", " viewed ", " opened ", " from ", " on ", " last ",
+    ]
+    .iter()
+    .any(|word| format!(" {lower} ").contains(word));
+    if literal_file && !observed {
+        return false;
+    }
+    let parsed = crate::context_runtime::query_filters::parse_query_filters(text, now, apps);
+    parsed.time.is_some() || parsed.app.is_some()
+}
+
 /// Files matching `query`. `kinds` narrows to some kinds (`pdf`, `image`, ...).
 /// `words_only` answers at once while typing; the full search follows on a pause.
 #[tauri::command]
@@ -199,6 +226,21 @@ pub async fn files_search(
 ) -> Result<FilesSearch, String> {
     let service = service()?;
     let stamp = state.privacy_policy.snapshot()?;
+    let apps = crate::ipc::commands::stats::cached_app_names(state.inner())
+        .await
+        .unwrap_or_default();
+    if requires_observation_filter(&query, &apps, chrono::Local::now()) {
+        return state
+            .privacy_policy
+            .publish_if_current(&stamp, || FilesSearch {
+                hits: Vec::new(),
+                strong: 0,
+                meaning: false,
+                semantic_status:
+                    crate::files::service::SemanticStatus::ObservationFilterUnsupported,
+                policy_stamp: Some(stamp.clone()),
+            });
+    }
     let kinds: Option<HashSet<FileKind>> = kinds.map(|kinds| {
         kinds
             .iter()
@@ -921,6 +963,38 @@ async fn drag_out(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn observation_queries_do_not_relabel_file_modification_time() {
+        let apps = vec!["Chrome".to_string()];
+        let now = chrono::Local::now();
+        assert!(requires_observation_filter(
+            "what I saw Tuesday in Chrome",
+            &apps,
+            now
+        ));
+        assert!(requires_observation_filter(
+            "embeddings PDF last Tuesday",
+            &apps,
+            now
+        ));
+        assert!(!requires_observation_filter("today.md", &apps, now));
+        assert!(!requires_observation_filter(
+            "Tuesday report.pdf",
+            &apps,
+            now
+        ));
+        assert!(!requires_observation_filter(
+            "\"Tuesday report.pdf\"",
+            &apps,
+            now
+        ));
+        assert!(!requires_observation_filter(
+            "code: Tuesday in Chrome",
+            &apps,
+            now
+        ));
+    }
 
     #[test]
     fn file_blocklist_matches_current_path_patterns() {

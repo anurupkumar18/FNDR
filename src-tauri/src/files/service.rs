@@ -158,6 +158,7 @@ pub enum SemanticStatus {
     IndexContractUnknown,
     HelperContractMismatch,
     HelperUnavailable,
+    ObservationFilterUnsupported,
 }
 
 #[derive(Default)]
