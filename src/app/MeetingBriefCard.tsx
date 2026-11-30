@@ -53,6 +53,8 @@ function age(ms: number, now: number): string {
 export function MeetingBriefCard({ onOpenMemory }: MeetingBriefCardProps) {
     const request = useRef(0);
     const actionInProgress = useRef(false);
+    const activeLoads = useRef(0);
+    const acceptedState = useRef<MeetingBrief["state"] | null>(null);
     const policy = useRef<PrivacyPolicyStamp | undefined>(undefined);
     const [brief, setBrief] = useState<MeetingBrief | null>(null);
     const [now, setNow] = useState(() => Date.now());
@@ -61,6 +63,7 @@ export function MeetingBriefCard({ onOpenMemory }: MeetingBriefCardProps) {
 
     const load = useCallback(async () => {
         const id = ++request.current;
+        activeLoads.current += 1;
         try {
             const next = await nextMeetingBrief();
             if (id !== request.current) return;
@@ -69,12 +72,16 @@ export function MeetingBriefCard({ onOpenMemory }: MeetingBriefCardProps) {
                 next.policyStamp.generation !== policy.current.generation
             )) return;
             if (next.policyStamp) policy.current = next.policyStamp;
+            acceptedState.current = next.state;
             setBrief(next);
             setError(null);
         } catch {
             if (id !== request.current) return;
+            acceptedState.current = null;
             setBrief(null);
             setError("The meeting brief couldn’t be loaded.");
+        } finally {
+            activeLoads.current -= 1;
         }
     }, []);
 
@@ -88,6 +95,7 @@ export function MeetingBriefCard({ onOpenMemory }: MeetingBriefCardProps) {
             if (previous?.session === stamp.session && previous.generation >= stamp.generation) return;
             policy.current = stamp;
             ++request.current;
+            acceptedState.current = null;
             setBrief(null);
             setError(null);
             void load();
@@ -99,7 +107,9 @@ export function MeetingBriefCard({ onOpenMemory }: MeetingBriefCardProps) {
         }).catch(() => {
             if (!disposed) setError("The meeting brief couldn’t be loaded.");
         });
-        const onFocus = () => { if (!actionInProgress.current) void load(); };
+        const onFocus = () => {
+            if (acceptedState.current === "no_access" && activeLoads.current === 0 && !actionInProgress.current) void load();
+        };
         window.addEventListener("focus", onFocus);
         const tick = window.setInterval(() => setNow(Date.now()), TICK_MS);
         return () => {
