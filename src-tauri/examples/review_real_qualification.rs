@@ -4,7 +4,7 @@
 use fndr_lib::embedding::{Embedder, EmbeddingBackend};
 use fndr_lib::inference::{foundation, InferenceEngine};
 use fndr_lib::memory_embedding_document::{
-    compose_memory_embedding_document, read_embedding_manifest,
+    compose_memory_embedding_document, read_embedding_manifest, EmbeddingRole, EmbeddingStatus,
 };
 use fndr_lib::memory_review::{
     review_one_memory, InferenceReviewProvider, MemoryReviewJob, MemoryReviewOutcome,
@@ -135,7 +135,32 @@ async fn main() -> Result<(), Error> {
             after.embedding_text,
             compose_memory_embedding_document(&after, None).primary_text
         );
-        assert!(read_embedding_manifest(&after.raw_evidence).is_some());
+        let document = compose_memory_embedding_document(&after, None);
+        let manifest =
+            read_embedding_manifest(&after.raw_evidence).ok_or("missing embedding manifest")?;
+        for role in [EmbeddingRole::Primary, EmbeddingRole::Snippet] {
+            assert!(
+                manifest
+                    .statuses
+                    .iter()
+                    .any(|item| item.role == role && item.status == EmbeddingStatus::Ready),
+                "embedding role not ready: {role:?}"
+            );
+            assert!(
+                manifest.contracts.iter().any(|item| item.role == role
+                    && item.model_id == embedder.contract().model_id
+                    && item.dimension == embedder.contract().dimensions),
+                "embedding contract mismatch: {role:?}"
+            );
+            assert!(
+                document
+                    .source_hashes()
+                    .iter()
+                    .filter(|item| item.role == role)
+                    .all(|expected| manifest.source_hashes.contains(expected)),
+                "embedding source hash mismatch: {role:?}"
+            );
+        }
         assert_eq!(after.embedding.len(), 384);
         assert!(after.embedding.iter().any(|v| *v != 0.0));
     }
