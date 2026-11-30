@@ -1538,7 +1538,9 @@ impl Config {
         let config_path = Self::config_path()?;
         use std::io::Write;
         let content = toml::to_string_pretty(self)?;
-        atomic_save_with(&config_path, content.as_bytes(), |file, bytes| file.write_all(bytes))?;
+        atomic_save_with(&config_path, content.as_bytes(), |file, bytes| {
+            file.write_all(bytes)
+        })?;
         Ok(())
     }
 
@@ -1564,18 +1566,25 @@ fn atomic_save_with(
         Err(error) => return Err(error),
     };
     let parent = destination.parent().ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::InvalidInput, "Config has no parent directory")
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Config has no parent directory",
+        )
     })?;
     std::fs::create_dir_all(parent)?;
     let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
     match std::fs::metadata(&destination) {
-        Ok(metadata) => temporary.as_file().set_permissions(metadata.permissions())?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+        Ok(metadata) => temporary
+            .as_file()
+            .set_permissions(metadata.permissions())?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
     write(temporary.as_file_mut(), bytes)?;
     temporary.as_file().sync_all()?;
-    temporary.persist(&destination).map_err(|error| error.error)?;
+    temporary
+        .persist(&destination)
+        .map_err(|error| error.error)?;
     Ok(())
 }
 
@@ -1636,12 +1645,23 @@ mod tests {
         let policy = crate::privacy::policy::PolicyRuntime::default();
         let stamp = policy.snapshot().unwrap();
         let result = crate::privacy::update_policy_config(
-            &live, &policy,
-            |next| { next.verbatim.enabled = false; true },
-            |next| atomic_save_with(&path, toml::to_string_pretty(next).unwrap().as_bytes(), |file, data| {
-                file.write_all(&data[..data.len() / 2])?;
-                Err(std::io::Error::other("injected partial write"))
-            }).map_err(|error| error.to_string()),
+            &live,
+            &policy,
+            |next| {
+                next.verbatim.enabled = false;
+                true
+            },
+            |next| {
+                atomic_save_with(
+                    &path,
+                    toml::to_string_pretty(next).unwrap().as_bytes(),
+                    |file, data| {
+                        file.write_all(&data[..data.len() / 2])?;
+                        Err(std::io::Error::other("injected partial write"))
+                    },
+                )
+                .map_err(|error| error.to_string())
+            },
         );
         assert!(result.is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), bytes);
@@ -1656,7 +1676,8 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("config.toml");
         std::fs::write(&path, "old").unwrap();
-        #[cfg(unix)] {
+        #[cfg(unix)]
+        {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
         }
@@ -1666,9 +1687,13 @@ mod tests {
         atomic_save_with(&path, bytes.as_bytes(), |file, data| file.write_all(data)).unwrap();
         let saved: Config = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert!(!saved.memory_review_enabled);
-        #[cfg(unix)] {
+        #[cfg(unix)]
+        {
             use std::os::unix::fs::PermissionsExt;
-            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o640);
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o640
+            );
         }
         assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 1);
     }
@@ -1694,13 +1719,24 @@ mod tests {
     #[test]
     fn memory_review_preference_defaults_on_and_round_trips_off() {
         let mut config = Config::default();
-        let old = toml::to_string(&config).unwrap().lines()
+        let old = toml::to_string(&config)
+            .unwrap()
+            .lines()
             .filter(|line| !line.starts_with("memory_review_enabled"))
-            .collect::<Vec<_>>().join("\n");
-        assert!(toml::from_str::<Config>(&old).unwrap().memory_review_enabled);
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            toml::from_str::<Config>(&old)
+                .unwrap()
+                .memory_review_enabled
+        );
         config.memory_review_enabled = false;
         let saved = toml::to_string(&config).unwrap();
-        assert!(!toml::from_str::<Config>(&saved).unwrap().memory_review_enabled);
+        assert!(
+            !toml::from_str::<Config>(&saved)
+                .unwrap()
+                .memory_review_enabled
+        );
     }
 
     #[test]

@@ -113,7 +113,8 @@ pub async fn retry_failed_reviews(state: &AppState) -> Result<RetryReviewSummary
             pipeline::ReviewWriteMode::ReviewedDaily,
         )
         .await?;
-        if !matches!(outcome, pipeline::MemoryReviewOutcome::Skipped { ref reason, .. } if reason != "no_content_change") {
+        if !matches!(outcome, pipeline::MemoryReviewOutcome::Skipped { ref reason, .. } if reason != "no_content_change")
+        {
             summary.processed += 1;
         }
     }

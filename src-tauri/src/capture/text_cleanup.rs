@@ -246,8 +246,12 @@ fn should_drop_line(app_name: &str, line: &str) -> bool {
         return true;
     }
 
-    if browser_app && (is_generic_browser_label(line)
-        || BROWSER_CHROME_LABELS.iter().any(|label| line.eq_ignore_ascii_case(label))) {
+    if browser_app
+        && (is_generic_browser_label(line)
+            || BROWSER_CHROME_LABELS
+                .iter()
+                .any(|label| line.eq_ignore_ascii_case(label)))
+    {
         return true;
     }
 

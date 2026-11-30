@@ -320,9 +320,10 @@ async fn commit_graph_updates_internal(
             continue;
         }
         let _write = state.store.source_projection_guard().await;
-        let Some(current) = crate::context_runtime::current_projection_source(
-            &state, &batch.memory_id, &stamp,
-        ).await? else {
+        let Some(current) =
+            crate::context_runtime::current_projection_source(&state, &batch.memory_id, &stamp)
+                .await?
+        else {
             continue;
         };
         // Queue payloads are hints only. Recompute from the exact current parent
@@ -425,22 +426,38 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(Store::new(dir.path()).unwrap());
-        let state = Arc::new(AppState::new(dir.path().to_path_buf(), Default::default(),
-            store.clone(), Arc::new(StateStore::new(dir.path()).unwrap()),
-            crate::graph::GraphStore::new(store.clone()), None));
+        let state = Arc::new(AppState::new(
+            dir.path().to_path_buf(),
+            Default::default(),
+            store.clone(),
+            Arc::new(StateStore::new(dir.path()).unwrap()),
+            crate::graph::GraphStore::new(store.clone()),
+            None,
+        ));
         rt.block_on(async {
             let record = |id: &str, project: &str| MemoryRecord {
-                id: id.into(), app_name: "Editor".into(), project: project.into(),
+                id: id.into(),
+                app_name: "Editor".into(),
+                project: project.into(),
                 clean_text: "Reviewed deployment implementation and release checks".into(),
-                snippet: "Deployment checks".into(), ..Default::default()
+                snippet: "Deployment checks".into(),
+                ..Default::default()
             };
             let stale = record("current", "STALE_PROJECT");
             let current = record("current", "CurrentProject");
             let deleted = record("deleted", "PRIVATE_DELETED");
             let mut private = record("private", "PRIVATE_BLOCKED");
             private.app_name = "PrivateWorkspace".into();
-            store.add_batch_preserving_ids(&[current, deleted.clone(), private.clone()]).await.unwrap();
-            for row in [stale, deleted.clone(), private, record("missing", "PRIVATE_MISSING")] {
+            store
+                .add_batch_preserving_ids(&[current, deleted.clone(), private.clone()])
+                .await
+                .unwrap();
+            for row in [
+                stale,
+                deleted.clone(),
+                private,
+                record("missing", "PRIVATE_MISSING"),
+            ] {
                 state.enqueue_graph_from_flushed_memory(&row);
             }
             store.delete_memory_by_id(&deleted.id).await.unwrap();
@@ -452,7 +469,9 @@ mod tests {
             let json = serde_json::to_string(&nodes).unwrap();
             assert!(!json.contains("STALE_PROJECT"));
             assert!(!json.contains("PRIVATE_"));
-            assert!(nodes.iter().all(|node| node.source_memory_ids == ["current"]));
+            assert!(nodes
+                .iter()
+                .all(|node| node.source_memory_ids == ["current"]));
         });
     }
     #[test]
@@ -460,44 +479,115 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(Store::new(dir.path()).unwrap());
-        let state = Arc::new(AppState::new(dir.path().to_path_buf(), Default::default(), store.clone(), Arc::new(StateStore::new(dir.path()).unwrap()), crate::graph::GraphStore::new(store.clone()), None));
+        let state = Arc::new(AppState::new(
+            dir.path().to_path_buf(),
+            Default::default(),
+            store.clone(),
+            Arc::new(StateStore::new(dir.path()).unwrap()),
+            crate::graph::GraphStore::new(store.clone()),
+            None,
+        ));
         rt.block_on(async {
             let make = |id: &str, app: &str, project: &str, url: Option<&str>| MemoryRecord {
-                id: id.into(), app_name: app.into(), window_title: "Visible document".into(),
+                id: id.into(),
+                app_name: app.into(),
+                window_title: "Visible document".into(),
                 clean_text: "Reviewed synthetic deployment history and release checks.".into(),
-                session_id: format!("session-{id}"), project: project.into(), url: url.map(str::to_string),
-                insight_card_confidence: 1.0, confidence_score: 1.0, ..Default::default()
+                session_id: format!("session-{id}"),
+                project: project.into(),
+                url: url.map(str::to_string),
+                insight_card_confidence: 1.0,
+                confidence_score: 1.0,
+                ..Default::default()
             };
-            let private = make("private", "PrivateWorkspace", "ProjectX", Some("https://example.test/path"));
+            let private = make(
+                "private",
+                "PrivateWorkspace",
+                "ProjectX",
+                Some("https://example.test/path"),
+            );
             let project = make("public-project", "Editor", "ProjectX", None);
-            let url = make("public-url", "Editor", "", Some("https://example.test/path"));
-            let mut merged = make("merged", "Editor", "", Some("https://example.test/private-history"));
+            let url = make(
+                "public-url",
+                "Editor",
+                "",
+                Some("https://example.test/path"),
+            );
+            let mut merged = make(
+                "merged",
+                "Editor",
+                "",
+                Some("https://example.test/private-history"),
+            );
             merged.consolidated_from = vec!["old-private".into()];
-            store.add_batch_preserving_ids(&[private.clone(), project.clone(), url.clone(), merged.clone()]).await.unwrap();
+            store
+                .add_batch_preserving_ids(&[
+                    private.clone(),
+                    project.clone(),
+                    url.clone(),
+                    merged.clone(),
+                ])
+                .await
+                .unwrap();
             let gs = GraphStore::new(store.clone());
             for row in [&private, &project, &url, &merged] {
                 let extraction = crate::capture::entity_extractor::extract(row);
-                for node in extraction.nodes { gs.upsert_node(&node).await.unwrap(); }
-                for edge in extraction.edges { gs.upsert_edge(&edge).await.unwrap(); }
+                for node in extraction.nodes {
+                    gs.upsert_node(&node).await.unwrap();
+                }
+                for edge in extraction.edges {
+                    gs.upsert_edge(&edge).await.unwrap();
+                }
             }
             state.config.write().blocklist = vec!["privateworkspace".into()];
             let result = read_graph(&state, |graph| graph).await.unwrap();
             assert_eq!(result.coverage, "incomplete");
-            assert!(result.value.nodes.iter().any(|node| node.node_type == crate::graph::schema::GraphNodeType::Memory && node.source_memory_ids == ["public-url"]));
-            assert!(result.value.nodes.iter().any(|node| node.label.contains("example.test/path")));
-            assert!(result.value.edges.iter().any(|edge| edge.edge_type == crate::graph::schema::GraphEdgeType::MentionedIn));
-            assert!(!result.value.nodes.iter().any(|node| node.label == "ProjectX"));
-            assert!(!result.value.edges.iter().any(|edge| edge.edge_type == crate::graph::schema::GraphEdgeType::AppliesTo));
+            assert!(result.value.nodes.iter().any(|node| node.node_type
+                == crate::graph::schema::GraphNodeType::Memory
+                && node.source_memory_ids == ["public-url"]));
+            assert!(result
+                .value
+                .nodes
+                .iter()
+                .any(|node| node.label.contains("example.test/path")));
+            assert!(result
+                .value
+                .edges
+                .iter()
+                .any(|edge| edge.edge_type == crate::graph::schema::GraphEdgeType::MentionedIn));
+            assert!(!result
+                .value
+                .nodes
+                .iter()
+                .any(|node| node.label == "ProjectX"));
+            assert!(!result
+                .value
+                .edges
+                .iter()
+                .any(|edge| edge.edge_type == crate::graph::schema::GraphEdgeType::AppliesTo));
             let payload = serde_json::to_string(&result).unwrap();
             assert!(!payload.contains("private"));
             assert!(!payload.contains("merged"));
-            state.is_incognito.store(true, std::sync::atomic::Ordering::SeqCst);
-            state.is_paused.store(true, std::sync::atomic::Ordering::SeqCst);
-            assert!(read_graph(&state, |graph| graph).await.unwrap().value.nodes.iter().any(|node| node.source_memory_ids == ["public-url"]));
+            state
+                .is_incognito
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            state
+                .is_paused
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            assert!(read_graph(&state, |graph| graph)
+                .await
+                .unwrap()
+                .value
+                .nodes
+                .iter()
+                .any(|node| node.source_memory_ids == ["public-url"]));
             store.delete_memory_by_id("public-url").await.unwrap();
             let after = read_graph(&state, |graph| graph).await.unwrap();
-            assert!(after.value.nodes.iter().all(|node| !node.source_memory_ids.iter().any(|id| id == "public-url")));
+            assert!(after
+                .value
+                .nodes
+                .iter()
+                .all(|node| !node.source_memory_ids.iter().any(|id| id == "public-url")));
         });
     }
-
 }

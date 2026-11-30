@@ -176,7 +176,13 @@ pub async fn run_daily_memory_review(
     };
 
     let stamp = state.privacy_policy.snapshot()?;
-    let inputs = super::source::resolve_page(state, &records, &stamp, chrono::Utc::now().timestamp_millis()).await?;
+    let inputs = super::source::resolve_page(
+        state,
+        &records,
+        &stamp,
+        chrono::Utc::now().timestamp_millis(),
+    )
+    .await?;
     let started = std::time::Instant::now();
     let mut processed = 0;
     for (index, record) in records.into_iter().enumerate() {
@@ -202,7 +208,9 @@ pub async fn run_daily_memory_review(
 
         // Skip records already reviewed in this generation. The worker fast
         // path keeps the daily run lightweight on subsequent invocations.
-        let Some(source) = inputs.get(&record.id) else { continue; };
+        let Some(source) = inputs.get(&record.id) else {
+            continue;
+        };
         if !super::jobs::ready_for_source(&record, now_ms, source) {
             summary.skipped_already_reviewed += 1;
             push_outcome(
@@ -342,7 +350,9 @@ async fn scan_catch_up_page(state: &AppState, now_ms: i64) -> Result<usize, Stri
         Ordering::Relaxed,
     );
     let stamp = state.privacy_policy.snapshot()?;
-    let inputs = super::source::resolve_page(state, &rows, &stamp, chrono::Utc::now().timestamp_millis()).await?;
+    let inputs =
+        super::source::resolve_page(state, &rows, &stamp, chrono::Utc::now().timestamp_millis())
+            .await?;
     let mut scan = super::queue::ScanStatus {
         at_ms: now_ms,
         ..Default::default()
@@ -366,7 +376,10 @@ async fn scan_catch_up_page(state: &AppState, now_ms: i64) -> Result<usize, Stri
         } else if super::should_enqueue_review(&row) {
             scan.pending += 1;
         }
-        if inputs.get(&row.id).is_some_and(|source| super::jobs::ready_for_source(&row, now_ms, source)) {
+        if inputs
+            .get(&row.id)
+            .is_some_and(|source| super::jobs::ready_for_source(&row, now_ms, source))
+        {
             queued += usize::from(state.pending_memory_reviews.enqueue(MemoryReviewJob {
                 memory_id: row.id,
                 day_bucket: row.day_bucket,

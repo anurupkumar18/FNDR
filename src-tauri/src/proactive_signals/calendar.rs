@@ -138,9 +138,7 @@ pub fn next_event(
         .into_iter()
         .filter(|event| !event.all_day && !event.declined)
         .filter(|event| calendar_ids.contains(&event.calendar_id))
-        .filter(|event| {
-            (now_ms - BRIEF_STARTED_MS..=now_ms + BRIEF_AHEAD_MS).contains(&event.starts_at)
-        })
+        .filter(|event| (now_ms - BRIEF_STARTED_MS..=now_ms + BRIEF_AHEAD_MS).contains(&event.starts_at))
         .filter(|event| event.title.as_deref().is_some_and(|t| !t.trim().is_empty()))
         .min_by_key(|event| event.starts_at)
 }

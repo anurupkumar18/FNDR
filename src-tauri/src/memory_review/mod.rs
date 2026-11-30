@@ -30,10 +30,10 @@ mod daily;
 mod inference_provider;
 mod jobs;
 mod pipeline;
-pub(crate) mod source;
 mod queue;
 mod repair_truncated;
 pub(crate) mod settings;
+pub(crate) mod source;
 mod worker;
 
 pub use backfill::{backfill_memory_review_in_range, BackfillReviewSummary};
@@ -42,7 +42,10 @@ pub use daily::{
     DailyReviewSummary, DAILY_REVIEW_TICK_INTERVAL,
 };
 pub use inference_provider::InferenceReviewProvider;
-pub(crate) use pipeline::{append_review_history, append_review_history_from_source, derive_source_insight, refresh_review_vectors};
+pub(crate) use pipeline::{
+    append_review_history, append_review_history_from_source, derive_source_insight,
+    refresh_review_vectors,
+};
 pub use pipeline::{
     review_one_memory, review_one_memory_with_mode, MemoryReviewOutcome, ReviewError, ReviewInput,
     ReviewProvider, ReviewWriteMode, ReviewedMemory, SameDayCandidate,
@@ -60,6 +63,27 @@ pub use worker::{
 
 use crate::AppState;
 use std::sync::atomic::Ordering;
+
+/// Withhold unverified prior descriptions from public raw evidence views.
+pub(crate) fn redact_review_history(raw: &str) -> Option<serde_json::Value> {
+    let mut value: serde_json::Value = serde_json::from_str(raw).ok()?;
+    value.as_object_mut()?.remove("review_history");
+    Some(value)
+}
+
+#[cfg(test)]
+mod history_redaction_tests {
+    #[test]
+    fn malformed_or_non_object_raw_never_falls_back() {
+        assert!(super::redact_review_history(r#"{"review_history":"PRIVATE""#).is_none());
+        assert!(super::redact_review_history(r#""PRIVATE""#).is_none());
+        let value =
+            super::redact_review_history(r#"{"current":"visible","review_history":["PRIVATE"]}"#)
+                .unwrap();
+        assert_eq!(value["current"], "visible");
+        assert!(value.get("review_history").is_none());
+    }
+}
 
 /// Lifecycle status strings. Persisted in `MemoryRecord::enrichment_status`.
 pub const STATUS_PENDING: &str = "pending";

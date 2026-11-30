@@ -4,7 +4,9 @@ async fn fixture() -> (tempfile::TempDir, Store, MemoryRecord) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().to_path_buf();
     let store = tokio::task::spawn_blocking(move || Store::new(&path).map_err(|e| e.to_string()))
-        .await.unwrap().unwrap();
+        .await
+        .unwrap()
+        .unwrap();
     let row = MemoryRecord {
         id: "observed-parent".into(), timestamp: 100, app_name: "Preview".into(),
         window_title: "synthetic-paper".into(), source_type: "screen".into(),
@@ -14,7 +16,10 @@ async fn fixture() -> (tempfile::TempDir, Store, MemoryRecord) {
             "target":{"kind":"file_path","value":"/synthetic/paper.pdf","policy_path":"/synthetic/paper.pdf"}
         }]}).to_string(), ..Default::default()
     };
-    store.add_batch_preserving_ids(&[row.clone()]).await.unwrap();
+    store
+        .add_batch_preserving_ids(&[row.clone()])
+        .await
+        .unwrap();
     store.index_observations_after_commit(&row).await.unwrap();
     (dir, store, row)
 }
@@ -23,15 +28,47 @@ async fn fixture() -> (tempfile::TempDir, Store, MemoryRecord) {
 async fn all_parent_erasure_routes_remove_observation_membership() {
     for route in 0..5 {
         let (_dir, store, row) = fixture().await;
-        assert_eq!(store.observed_target_candidates(100, 101, None, 10).await.unwrap().hits.len(), 1);
+        assert_eq!(
+            store
+                .observed_target_candidates(100, 101, None, 10)
+                .await
+                .unwrap()
+                .hits
+                .len(),
+            1
+        );
         match route {
-            0 => { store.delete_memory_by_id(&row.id).await.unwrap(); }
-            1 => { store.delete_memories_by_domain("synthetic-paper").await.unwrap(); }
-            2 => { store.delete_memories_by_source_type("screen").await.unwrap(); }
-            3 => { store.delete_older_than(1).await.unwrap(); }
-            _ => { store.delete_all().await.unwrap(); }
+            0 => {
+                store.delete_memory_by_id(&row.id).await.unwrap();
+            }
+            1 => {
+                store
+                    .delete_memories_by_domain("synthetic-paper")
+                    .await
+                    .unwrap();
+            }
+            2 => {
+                store
+                    .delete_memories_by_source_type("screen")
+                    .await
+                    .unwrap();
+            }
+            3 => {
+                store.delete_older_than(1).await.unwrap();
+            }
+            _ => {
+                store.delete_all().await.unwrap();
+            }
         }
-        assert!(store.observed_target_candidates(100, 101, None, 10).await.unwrap().hits.is_empty(), "route {route}");
+        assert!(
+            store
+                .observed_target_candidates(100, 101, None, 10)
+                .await
+                .unwrap()
+                .hits
+                .is_empty(),
+            "route {route}"
+        );
         assert!(store.get_memory_by_id(&row.id).await.unwrap().is_none());
     }
 }
@@ -51,7 +88,8 @@ async fn unknown_index_cleanup_failure_keeps_parent_for_retry() {
 async fn queued_capture_rechecks_original_policy_after_writer_admission() {
     let (_dir, store, mut row) = fixture().await;
     row.id = "queued".into();
-    row.clean_text = "A sufficiently specific retained source observation for queued capture".into();
+    row.clean_text =
+        "A sufficiently specific retained source observation for queued capture".into();
     row.text = row.clean_text.clone();
     row.display_summary = row.clean_text.clone();
     let policy = crate::privacy::policy::PolicyRuntime::default();
@@ -75,7 +113,8 @@ async fn queued_capture_rechecks_original_policy_after_writer_admission() {
 async fn capture_returns_only_exact_admitted_ids_after_deduplication() {
     let (_dir, store, mut allowed) = fixture().await;
     allowed.id = "admitted".into();
-    allowed.clean_text = "Reviewed parser regression coverage for retained native document paths.".into();
+    allowed.clean_text =
+        "Reviewed parser regression coverage for retained native document paths.".into();
     allowed.text = allowed.clean_text.clone();
     allowed.display_summary = allowed.clean_text.clone();
     let mut duplicate = allowed.clone();
@@ -87,7 +126,10 @@ async fn capture_returns_only_exact_admitted_ids_after_deduplication() {
     denied.text = denied.clean_text.clone();
     denied.display_summary = denied.clean_text.clone();
     let rows = [allowed, duplicate, denied];
-    let ids = store.add_batch_ids_if_admitted(&rows, |row| row.id != "denied").await.unwrap();
+    let ids = store
+        .add_batch_ids_if_admitted(&rows, |row| row.id != "denied")
+        .await
+        .unwrap();
     assert_eq!(ids.len(), 1);
     assert_ne!(ids[0], "denied");
     let candidates = rows.iter().map(|row| row.id.clone()).collect::<Vec<_>>();

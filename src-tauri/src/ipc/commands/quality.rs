@@ -218,14 +218,6 @@ fn dedupe_trimmed_strings(values: impl IntoIterator<Item = String>, limit: usize
     out
 }
 
-fn raw_evidence_json(raw_evidence: &str) -> Option<Value> {
-    let trimmed = raw_evidence.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    serde_json::from_str::<Value>(trimmed).ok()
-}
-
 fn derive_grounding_confidence(memory: &MemoryRecord, evidence: Option<&Value>) -> f32 {
     evidence
         .and_then(|value| {
@@ -372,9 +364,15 @@ fn derive_rebuild_memory_context(
     // Session adjacency and old generated tags do not authorize copying another
     // source or promoting inferred intent into a fact. Retain this source only.
     let text = source.text.trim();
-    if text.chars().count() <= 900 { return text.to_string(); }
+    if text.chars().count() <= 900 {
+        return text.to_string();
+    }
     let prefix: String = text.chars().take(900).collect();
-    prefix.rfind('\n').map(|end| prefix[..end].trim().to_string()).filter(|value| !value.is_empty()).unwrap_or_else(|| current.memory_context.clone())
+    prefix
+        .rfind('\n')
+        .map(|end| prefix[..end].trim().to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| current.memory_context.clone())
 }
 
 pub(crate) fn classify_storage_outcome_with_config(
@@ -619,7 +617,8 @@ async fn memory_debug_inspector_stamped(
         .map_err(|error| error.to_string())?
         .ok_or_else(|| "Memory is no longer available.".to_string())?;
     let blocklist = state.config.read().blocklist.clone();
-    if record.id != memory_id || !memory_is_visible(&record, &blocklist)
+    if record.id != memory_id
+        || !memory_is_visible(&record, &blocklist)
         || crate::memory_review::source::record_has_merged_source(&record)
     {
         return Err("Memory is no longer available.".into());
@@ -642,7 +641,8 @@ async fn memory_debug_inspector(
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("Memory not found: {memory_id}"))?;
     let blocklist = state.config.read().blocklist.clone();
-    if memory.id != memory_id || !memory_is_visible(&memory, &blocklist)
+    if memory.id != memory_id
+        || !memory_is_visible(&memory, &blocklist)
         || crate::memory_review::source::record_has_merged_source(&memory)
     {
         return Err(format!("Memory not found: {memory_id}"));
@@ -706,7 +706,9 @@ async fn memory_debug_inspector(
             })
         })
         .collect();
-    let evidence = raw_evidence_json(&memory.raw_evidence);
+    let evidence = crate::memory_review::redact_review_history(&memory.raw_evidence);
+    let inspector_raw = evidence.as_ref().map(Value::to_string).unwrap_or_default();
+    let visual_semantics = evidence.clone().unwrap_or_else(|| serde_json::json!({}));
     let grounding_confidence = derive_grounding_confidence(&memory, evidence.as_ref());
     let extraction_issues = derive_extraction_issues(evidence.as_ref());
     let ocr_quality_stats = derive_ocr_quality_stats(&memory, evidence.as_ref());
@@ -762,11 +764,10 @@ async fn memory_debug_inspector(
             "text": truncate_chars(&memory.text, 1800),
             "clean_text": truncate_chars(&memory.clean_text, 1800),
             "internal_context": truncate_chars(&memory.internal_context, 1400),
-            "raw_evidence": truncate_chars(&memory.raw_evidence, 2200),
+            "raw_evidence": truncate_chars(&inspector_raw, 2200),
             "parsed_raw_evidence": evidence,
         }),
-        visual_semantics: serde_json::from_str::<serde_json::Value>(&memory.raw_evidence)
-            .unwrap_or_else(|_| serde_json::json!({})),
+        visual_semantics,
         graph,
         storage_outcome: inspected_storage_outcome,
         quality_gate_reason: inspected_quality_gate_reason,
@@ -910,13 +911,31 @@ async fn persist_quality_repair(
         return Ok(false);
     }
     crate::memory_review::append_review_history_from_source(
-        before, &mut after, chrono::Utc::now().timestamp_millis(), contract, source,
+        before,
+        &mut after,
+        chrono::Utc::now().timestamp_millis(),
+        contract,
+        source,
     )?;
     let _guard = state.store.source_projection_guard().await;
-    let resolved = crate::memory_review::source::resolve_admitted(state, &before.id, stamp, chrono::Utc::now().timestamp_millis()).await?;
-    let Some((current, now_source)) = resolved else { return Ok(false); };
-    if !repair_allowed(state, &current, stamp) || &now_source != source { return Ok(false); }
-    state.store.replace_review_if_unchanged_admitted(before, &after).await.map_err(|error| error.to_string())
+    let resolved = crate::memory_review::source::resolve_admitted(
+        state,
+        &before.id,
+        stamp,
+        chrono::Utc::now().timestamp_millis(),
+    )
+    .await?;
+    let Some((current, now_source)) = resolved else {
+        return Ok(false);
+    };
+    if !repair_allowed(state, &current, stamp) || &now_source != source {
+        return Ok(false);
+    }
+    state
+        .store
+        .replace_review_if_unchanged_admitted(before, &after)
+        .await
+        .map_err(|error| error.to_string())
 }
 
 async fn resolve_repair_in_range(
@@ -927,8 +946,12 @@ async fn resolve_repair_in_range(
     end: i64,
 ) -> Result<Option<(MemoryRecord, crate::memory_review::source::SourceInput)>, String> {
     let resolved = crate::memory_review::source::resolve_state(
-        state, id, stamp, chrono::Utc::now().timestamp_millis(),
-    ).await?;
+        state,
+        id,
+        stamp,
+        chrono::Utc::now().timestamp_millis(),
+    )
+    .await?;
     Ok(resolved.filter(|(current, _)| {
         (start..=end).contains(&current.timestamp) && repair_allowed(state, current, stamp)
     }))
@@ -974,11 +997,16 @@ async fn repair_quality_range(
                 continue;
             }
             scanned += 1;
-            let Some((current, source)) = resolve_repair_in_range(state, &before.id, &stamp, start, end).await? else { continue; };
+            let Some((current, source)) =
+                resolve_repair_in_range(state, &before.id, &stamp, start, end).await?
+            else {
+                continue;
+            };
             let before = current;
             let mut rebuilt = before.clone();
             if rebuild_context {
-                rebuilt.memory_context = derive_rebuild_memory_context(None, &before, None, &source);
+                rebuilt.memory_context =
+                    derive_rebuild_memory_context(None, &before, None, &source);
             }
             rebuilt.insight_what_happened.clear();
             rebuilt.insight_why_mattered.clear();
@@ -1303,20 +1331,39 @@ mod tests {
         row.timestamp = 15;
         row.timestamp_start = 15;
         row.timestamp_end = 15;
-        runtime.block_on(state.store.add_batch_preserving_ids(&[row])).unwrap();
-        let mut stream = runtime.block_on(state.store.stream_review_rows(10, 20)).unwrap();
+        runtime
+            .block_on(state.store.add_batch_preserving_ids(&[row]))
+            .unwrap();
+        let mut stream = runtime
+            .block_on(state.store.stream_review_rows(10, 20))
+            .unwrap();
         let snapshot = runtime.block_on(stream.try_next()).unwrap().unwrap();
         assert_eq!(snapshot[0].timestamp, 15);
         let stamp = state.privacy_policy.snapshot().unwrap();
         for (timestamp, admitted) in [(9, false), (10, true), (20, true), (21, false)] {
-            let before = runtime.block_on(state.store.get_memory_by_id("moving")).unwrap().unwrap();
+            let before = runtime
+                .block_on(state.store.get_memory_by_id("moving"))
+                .unwrap()
+                .unwrap();
             let mut moved = before.clone();
             moved.timestamp = timestamp;
             moved.timestamp_start = timestamp;
             moved.timestamp_end = timestamp;
-            runtime.block_on(state.store.delete_memory_by_id("moving")).unwrap();
-            runtime.block_on(state.store.add_batch_preserving_ids(&[moved])).unwrap();
-            let result = runtime.block_on(resolve_repair_in_range(&state, &snapshot[0].id, &stamp, 10, 20)).unwrap();
+            runtime
+                .block_on(state.store.delete_memory_by_id("moving"))
+                .unwrap();
+            runtime
+                .block_on(state.store.add_batch_preserving_ids(&[moved]))
+                .unwrap();
+            let result = runtime
+                .block_on(resolve_repair_in_range(
+                    &state,
+                    &snapshot[0].id,
+                    &stamp,
+                    10,
+                    20,
+                ))
+                .unwrap();
             assert_eq!(result.is_some(), admitted, "timestamp {timestamp}");
         }
     }
@@ -1329,8 +1376,11 @@ mod tests {
         let mut neighbor = inspector_memory("neighbor");
         neighbor.session_id = current.session_id.clone();
         neighbor.memory_context = "PRIVATE_NEIGHBOR_CONTEXT".into();
-        let source = crate::memory_review::source::host_source(&current).unwrap().unwrap();
-        let repaired = derive_rebuild_memory_context(Some(&neighbor), &current, Some(&neighbor), &source);
+        let source = crate::memory_review::source::host_source(&current)
+            .unwrap()
+            .unwrap();
+        let repaired =
+            derive_rebuild_memory_context(Some(&neighbor), &current, Some(&neighbor), &source);
         assert_eq!(repaired, source.text);
         assert!(!repaired.contains("PRIVATE_"));
         assert!(!repaired.contains("INFERRED_"));
@@ -1348,18 +1398,46 @@ mod tests {
         record.clean_text = "Generated summary: the release shipped.".into();
         record.memory_context = "Some activity".into();
         record.source_type = "screen".into();
-        runtime.block_on(state.store.add_batch_preserving_ids(&[record])).unwrap();
-        runtime.block_on(state.store.put_verbatim(&[crate::storage::VerbatimEntry { memory_id: "source".into(), text: "The actual source says do not ship the release.".into(), captured_at: now }])).unwrap();
-        let before = runtime.block_on(state.store.get_memory_by_id("source")).unwrap().unwrap();
+        runtime
+            .block_on(state.store.add_batch_preserving_ids(&[record]))
+            .unwrap();
+        runtime
+            .block_on(state.store.put_verbatim(&[crate::storage::VerbatimEntry {
+                memory_id: "source".into(),
+                text: "The actual source says do not ship the release.".into(),
+                captured_at: now,
+            }]))
+            .unwrap();
+        let before = runtime
+            .block_on(state.store.get_memory_by_id("source"))
+            .unwrap()
+            .unwrap();
         let stamp = state.privacy_policy.snapshot().unwrap();
-        let (_, source) = runtime.block_on(crate::memory_review::source::resolve_state(&state, "source", &stamp, now)).unwrap().unwrap();
+        let (_, source) = runtime
+            .block_on(crate::memory_review::source::resolve_state(
+                &state, "source", &stamp, now,
+            ))
+            .unwrap()
+            .unwrap();
         let candidate = derive_rebuild_memory_context(None, &before, None, &source);
         assert_eq!(candidate, "The actual source says do not ship the release.");
         let mut after = before.clone();
         after.memory_context = candidate;
         runtime.block_on(state.store.delete_all_verbatim()).unwrap();
-        assert!(!runtime.block_on(persist_quality_repair(&state, &before, after, &stamp, "test_repair", &source)).unwrap());
-        let current = runtime.block_on(state.store.get_memory_by_id("source")).unwrap().unwrap();
+        assert!(!runtime
+            .block_on(persist_quality_repair(
+                &state,
+                &before,
+                after,
+                &stamp,
+                "test_repair",
+                &source
+            ))
+            .unwrap());
+        let current = runtime
+            .block_on(state.store.get_memory_by_id("source"))
+            .unwrap()
+            .unwrap();
         assert_eq!(current.memory_context, before.memory_context);
         assert_eq!(current.clean_text, before.clean_text);
     }
@@ -1395,7 +1473,9 @@ mod tests {
                 candidate.clone(),
                 &stamp,
                 "test_repair",
-                &crate::memory_review::source::host_source(&before).unwrap().unwrap(),
+                &crate::memory_review::source::host_source(&before)
+                    .unwrap()
+                    .unwrap(),
             ))
             .unwrap());
         let current = runtime
@@ -1413,7 +1493,9 @@ mod tests {
                 candidate,
                 &stamp,
                 "test_repair",
-                &crate::memory_review::source::host_source(&before).unwrap().unwrap(),
+                &crate::memory_review::source::host_source(&before)
+                    .unwrap()
+                    .unwrap(),
             ))
             .unwrap());
         assert!(runtime
@@ -1450,7 +1532,9 @@ mod tests {
                 after.clone(),
                 &old_stamp,
                 "test_repair",
-                &crate::memory_review::source::host_source(&before).unwrap().unwrap(),
+                &crate::memory_review::source::host_source(&before)
+                    .unwrap()
+                    .unwrap(),
             ))
             .unwrap());
         let stamp = state.privacy_policy.snapshot().unwrap();
@@ -1461,7 +1545,9 @@ mod tests {
                 after,
                 &stamp,
                 "test_repair",
-                &crate::memory_review::source::host_source(&before).unwrap().unwrap(),
+                &crate::memory_review::source::host_source(&before)
+                    .unwrap()
+                    .unwrap(),
             ))
             .unwrap());
         let current = runtime
@@ -1537,17 +1623,68 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let state = inspector_state(dir.path());
         let mut standalone = inspector_memory("standalone");
-        standalone.raw_evidence = serde_json::json!({"review_history":[{"previous":{"memory_context":"VISIBLE_HISTORY"}}]}).to_string();
+        let mut standalone_raw: Value = serde_json::from_str(&standalone.raw_evidence).unwrap();
+        standalone_raw["review_history"] = serde_json::json!([{
+            "previous":{"memory_context":"BLOCKED_NEIGHBOR from earlier repair"}
+        }]);
+        standalone.raw_evidence = standalone_raw.to_string();
+        standalone.memory_context = "Current authorized source description.".into();
         let mut merged = inspector_memory("merged");
         merged.consolidated_from = vec!["old-private".into()];
         merged.raw_evidence = serde_json::json!({"review_history":[{"previous":{"memory_context":"PRIVATE_HISTORY"}}]}).to_string();
-        runtime.block_on(state.store.add_batch_preserving_ids(&[standalone, merged])).unwrap();
-        let visible = runtime.block_on(memory_debug_inspector_stamped(&state, "standalone", None)).unwrap();
-        assert!(serde_json::to_string(&visible).unwrap().contains("VISIBLE_HISTORY"));
-        assert!(runtime.block_on(memory_debug_inspector_stamped(&state, "merged", None)).is_err());
-        assert!(runtime.block_on(memory_debug_inspector_stamped(&state, "old-private", None)).is_err());
-        let stored = runtime.block_on(state.store.get_memory_by_id("merged")).unwrap().unwrap();
+        runtime
+            .block_on(state.store.add_batch_preserving_ids(&[standalone, merged]))
+            .unwrap();
+        let visible = runtime
+            .block_on(memory_debug_inspector_stamped(&state, "standalone", None))
+            .unwrap();
+        let visible_json = serde_json::to_string(&visible).unwrap();
+        assert!(visible_json.contains("Current authorized source description."));
+        assert!(visible_json.contains("Reviewed release verification evidence"));
+        assert!(!visible_json.contains("BLOCKED_NEIGHBOR"));
+        assert!(visible.raw_ocr_evidence["parsed_raw_evidence"]
+            .get("review_history")
+            .is_none());
+        assert!(visible.visual_semantics.get("review_history").is_none());
+        let standalone_stored = runtime
+            .block_on(state.store.get_memory_by_id("standalone"))
+            .unwrap()
+            .unwrap();
+        assert!(standalone_stored.raw_evidence.contains("BLOCKED_NEIGHBOR"));
+        assert!(runtime
+            .block_on(memory_debug_inspector_stamped(&state, "merged", None))
+            .is_err());
+        assert!(runtime
+            .block_on(memory_debug_inspector_stamped(&state, "old-private", None))
+            .is_err());
+        let stored = runtime
+            .block_on(state.store.get_memory_by_id("merged"))
+            .unwrap()
+            .unwrap();
         assert!(stored.raw_evidence.contains("PRIVATE_HISTORY"));
+    }
+
+    #[test]
+    fn debug_inspector_never_returns_malformed_raw_history() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let state = inspector_state(dir.path());
+        let mut record = inspector_memory("malformed");
+        record.raw_evidence = r#"{"review_history": "BLOCKED_NEIGHBOR""#.into();
+        runtime
+            .block_on(state.store.add_batch_preserving_ids(&[record]))
+            .unwrap();
+        let inspector = runtime
+            .block_on(memory_debug_inspector_stamped(&state, "malformed", None))
+            .unwrap();
+        assert!(!serde_json::to_string(&inspector)
+            .unwrap()
+            .contains("BLOCKED_NEIGHBOR"));
+        assert!(crate::memory_review::redact_review_history(
+            r#"{"review_history": "BLOCKED_NEIGHBOR""#
+        )
+        .is_none());
+        assert!(crate::memory_review::redact_review_history(r#""BLOCKED_NEIGHBOR""#).is_none());
     }
 
     #[test]

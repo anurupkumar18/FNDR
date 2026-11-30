@@ -76,16 +76,35 @@ fn write_work(record: &mut MemoryRecord, work: &ReviewWork) {
 }
 
 fn source_fingerprint(record: &MemoryRecord, digest: &str) -> String {
-    format!("{:x}", Sha256::digest(format!("{}:{digest}", input_fingerprint(record)).as_bytes()))
+    format!(
+        "{:x}",
+        Sha256::digest(format!("{}:{digest}", input_fingerprint(record)).as_bytes())
+    )
 }
 
-pub(crate) fn ready_for_source(record: &MemoryRecord, now_ms: i64, source: &super::source::SourceInput) -> bool {
-    if super::review_skip_reason(record).is_some() { return false; }
+pub(crate) fn ready_for_source(
+    record: &MemoryRecord,
+    now_ms: i64,
+    source: &super::source::SourceInput,
+) -> bool {
+    if super::review_skip_reason(record).is_some() {
+        return false;
+    }
     let raw = raw_object(&record.raw_evidence);
-    let Some(value) = raw.get(KEY) else { return true; };
-    let Ok(work) = serde_json::from_value::<ReviewWork>(value.clone()) else { return false; };
-    if work.format_version != 1 { return false; }
-    if work.input_fingerprint != source_fingerprint(record, &source.digest) || work.pipeline_version != PIPELINE_VERSION { return true; }
+    let Some(value) = raw.get(KEY) else {
+        return true;
+    };
+    let Ok(work) = serde_json::from_value::<ReviewWork>(value.clone()) else {
+        return false;
+    };
+    if work.format_version != 1 {
+        return false;
+    }
+    if work.input_fingerprint != source_fingerprint(record, &source.digest)
+        || work.pipeline_version != PIPELINE_VERSION
+    {
+        return true;
+    }
     match work.state {
         WorkState::Running => now_ms >= work.lease_until_ms,
         WorkState::Retry => now_ms >= work.next_attempt_ms,
@@ -95,32 +114,63 @@ pub(crate) fn ready_for_source(record: &MemoryRecord, now_ms: i64, source: &supe
 
 #[cfg(test)]
 pub(crate) fn ready(record: &MemoryRecord, now_ms: i64) -> bool {
-    super::source::host_source(record).ok().flatten().is_some_and(|source| ready_for_source(record, now_ms, &source))
+    super::source::host_source(record)
+        .ok()
+        .flatten()
+        .is_some_and(|source| ready_for_source(record, now_ms, &source))
 }
 
 #[cfg(test)]
-pub(crate) async fn try_claim(store: &Store, before: &MemoryRecord, now_ms: i64) -> Result<Option<MemoryRecord>, String> {
-    let Some(source) = super::source::host_source(before).ok().flatten() else { return Ok(None); };
+pub(crate) async fn try_claim(
+    store: &Store,
+    before: &MemoryRecord,
+    now_ms: i64,
+) -> Result<Option<MemoryRecord>, String> {
+    let Some(source) = super::source::host_source(before).ok().flatten() else {
+        return Ok(None);
+    };
     try_claim_for_source(store, before, now_ms, &source).await
 }
 
 pub(crate) async fn try_claim_for_source(
-    store: &Store, before: &MemoryRecord, now_ms: i64, source: &super::source::SourceInput,
+    store: &Store,
+    before: &MemoryRecord,
+    now_ms: i64,
+    source: &super::source::SourceInput,
 ) -> Result<Option<MemoryRecord>, String> {
-    if !ready_for_source(before, now_ms, source) { return Ok(None); }
+    if !ready_for_source(before, now_ms, source) {
+        return Ok(None);
+    }
     let fingerprint = source_fingerprint(before, &source.digest);
-    let previous = read_work(before).filter(|work| work.input_fingerprint == fingerprint && work.pipeline_version == PIPELINE_VERSION);
+    let previous = read_work(before).filter(|work| {
+        work.input_fingerprint == fingerprint && work.pipeline_version == PIPELINE_VERSION
+    });
     let attempts = previous.as_ref().map(|work| work.attempts).unwrap_or(0);
     let mut claimed = before.clone();
     let work = ReviewWork {
-        format_version: 1, pipeline_version: PIPELINE_VERSION.into(), input_fingerprint: fingerprint,
-        source_digest: source.digest.clone(), claim_id: uuid::Uuid::new_v4().to_string(),
-        state: if attempts >= MAX_ATTEMPTS { WorkState::Quarantined } else { WorkState::Running },
-        attempts: attempts.saturating_add(1).min(MAX_ATTEMPTS), lease_until_ms: now_ms.saturating_add(LEASE_MS),
-        next_attempt_ms: 0, updated_at_ms: now_ms,
+        format_version: 1,
+        pipeline_version: PIPELINE_VERSION.into(),
+        input_fingerprint: fingerprint,
+        source_digest: source.digest.clone(),
+        claim_id: uuid::Uuid::new_v4().to_string(),
+        state: if attempts >= MAX_ATTEMPTS {
+            WorkState::Quarantined
+        } else {
+            WorkState::Running
+        },
+        attempts: attempts.saturating_add(1).min(MAX_ATTEMPTS),
+        lease_until_ms: now_ms.saturating_add(LEASE_MS),
+        next_attempt_ms: 0,
+        updated_at_ms: now_ms,
     };
     write_work(&mut claimed, &work);
-    if !store.replace_review_if_unchanged(before, &claimed).await.map_err(|e| e.to_string())? { return Ok(None); }
+    if !store
+        .replace_review_if_unchanged(before, &claimed)
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        return Ok(None);
+    }
     Ok((work.state == WorkState::Running).then_some(claimed))
 }
 
@@ -132,7 +182,9 @@ fn prepare_finish(
     now_ms: i64,
 ) -> Result<Option<MemoryRecord>, String> {
     let mut work = read_work(claimed).ok_or("Review claim missing")?;
-    if work.state != WorkState::Running || work.input_fingerprint != source_fingerprint(&after, &work.source_digest) {
+    if work.state != WorkState::Running
+        || work.input_fingerprint != source_fingerprint(&after, &work.source_digest)
+    {
         return Ok(None);
     }
     if matches!(outcome, WorkOutcome::Completed | WorkOutcome::NoChange)
@@ -161,15 +213,37 @@ fn prepare_finish(
     Ok(Some(after))
 }
 
-pub(crate) async fn finish_claim(store: &Store, claimed: &MemoryRecord, after: MemoryRecord, outcome: WorkOutcome, now_ms: i64) -> Result<bool, String> {
-    let Some(after) = prepare_finish(claimed, after, outcome, now_ms)? else { return Ok(false); };
-    store.replace_review_if_unchanged(claimed, &after).await.map_err(|e| e.to_string())
+pub(crate) async fn finish_claim(
+    store: &Store,
+    claimed: &MemoryRecord,
+    after: MemoryRecord,
+    outcome: WorkOutcome,
+    now_ms: i64,
+) -> Result<bool, String> {
+    let Some(after) = prepare_finish(claimed, after, outcome, now_ms)? else {
+        return Ok(false);
+    };
+    store
+        .replace_review_if_unchanged(claimed, &after)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 /// Caller holds the source projection guard and revalidated the selected source.
-pub(crate) async fn finish_claim_admitted(store: &Store, claimed: &MemoryRecord, after: MemoryRecord, outcome: WorkOutcome, now_ms: i64) -> Result<bool, String> {
-    let Some(after) = prepare_finish(claimed, after, outcome, now_ms)? else { return Ok(false); };
-    store.replace_review_if_unchanged_admitted(claimed, &after).await.map_err(|e| e.to_string())
+pub(crate) async fn finish_claim_admitted(
+    store: &Store,
+    claimed: &MemoryRecord,
+    after: MemoryRecord,
+    outcome: WorkOutcome,
+    now_ms: i64,
+) -> Result<bool, String> {
+    let Some(after) = prepare_finish(claimed, after, outcome, now_ms)? else {
+        return Ok(false);
+    };
+    store
+        .replace_review_if_unchanged_admitted(claimed, &after)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 pub(crate) async fn reset_for_retry(store: &Store, before: &MemoryRecord) -> Result<bool, String> {
@@ -201,14 +275,14 @@ mod tests {
             .await
             .unwrap();
         let mut seed = MemoryRecord {
-                id: "durable-review".into(),
-                app_name: "Notes".into(),
-                window_title: "Parser regression plan".into(),
-                clean_text: "Keep the existing parser tests.".into(),
-                memory_context: "Prior interpretation".into(),
-                raw_evidence: r#"{"source_kind":"ax"}"#.into(),
-                ..Default::default()
-            };
+            id: "durable-review".into(),
+            app_name: "Notes".into(),
+            window_title: "Parser regression plan".into(),
+            clean_text: "Keep the existing parser tests.".into(),
+            memory_context: "Prior interpretation".into(),
+            raw_evidence: r#"{"source_kind":"ax"}"#.into(),
+            ..Default::default()
+        };
         super::super::source::seed_test_source(&mut seed);
         store.add_batch_preserving_ids(&[seed]).await.unwrap();
         let before = store
@@ -223,7 +297,15 @@ mod tests {
     async fn previous_pipeline_checkpoint_is_due_for_new_representation() {
         let (_dir, store, before) = fixture().await;
         let claimed = try_claim(&store, &before, 1000).await.unwrap().unwrap();
-        assert!(finish_claim(&store, &claimed, claimed.clone(), WorkOutcome::NoChange, 1001).await.unwrap());
+        assert!(finish_claim(
+            &store,
+            &claimed,
+            claimed.clone(),
+            WorkOutcome::NoChange,
+            1001
+        )
+        .await
+        .unwrap());
         let mut row = store.get_memory_by_id(&before.id).await.unwrap().unwrap();
         let mut work = read_work(&row).unwrap();
         work.pipeline_version = "retained_source_review_v4".into();

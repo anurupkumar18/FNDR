@@ -19,7 +19,6 @@ import { reopenOutcomeMessage } from "@/shared/reopenOutcome";
 import { recordOnboardingFunnelEvent } from "@/shared/ipc/onboarding";
 import "./MemoryCardsPanel.css";
 import { InsightLayers } from "./InsightLayers";
-import { PreviousDescriptions } from "./PreviousDescriptions";
 import { KnowledgeGraph } from "./KnowledgeGraph";
 import { GRAPH_SIM_MAX_TICKS, useGraph } from "./useGraph";
 import { ExpandedMemoryCard } from "./ExpandedMemoryCard";
@@ -1135,9 +1134,6 @@ export function MemoryCardsPanel({
                                                 <p className="memory-graph-memory-context">
                                                     {memoryInspector.memory_context}
                                                 </p>
-                                            )}
-                                            {!memoryInspectorLoading && memoryInspector && (
-                                                <PreviousDescriptions rawEvidence={memoryInspector.raw_ocr_evidence} />
                                             )}
                                             {!memoryInspectorLoading && !memoryInspector && (
                                                 <p className="memory-graph-detail-muted">

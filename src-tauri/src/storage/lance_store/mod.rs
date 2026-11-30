@@ -200,8 +200,8 @@ pub struct Store {
 
 mod arrow_and_filters;
 mod normalize_embed_migrate;
-mod review_write;
 mod projection_erasure;
+mod review_write;
 mod schemas;
 mod text_kw;
 mod verbatim;
@@ -941,8 +941,18 @@ impl Store {
         Ok(results)
     }
 
-    pub(crate) async fn bounded_legacy_nodes(&self, limit: usize) -> Result<Vec<GraphNode>, Box<dyn std::error::Error>> {
-        let batches = self.nodes_table.query().limit(limit).execute().await?.try_collect::<Vec<_>>().await?;
+    pub(crate) async fn bounded_legacy_nodes(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<GraphNode>, Box<dyn std::error::Error>> {
+        let batches = self
+            .nodes_table
+            .query()
+            .limit(limit)
+            .execute()
+            .await?
+            .try_collect::<Vec<_>>()
+            .await?;
         Ok(batches.iter().flat_map(batch_to_nodes).collect())
     }
 
@@ -1187,7 +1197,9 @@ impl Store {
         records: &[MemoryRecord],
         may_publish: impl Fn(&MemoryRecord) -> bool,
     ) -> Result<usize, Box<dyn std::error::Error>> {
-        self.add_batch_ids_if_admitted(records, may_publish).await.map(|ids| ids.len())
+        self.add_batch_ids_if_admitted(records, may_publish)
+            .await
+            .map(|ids| ids.len())
     }
 
     pub(crate) async fn add_batch_ids_if_admitted(
@@ -1645,7 +1657,8 @@ impl Store {
             })
             .await?;
         self.prune_verbatim_versions(older_than_days).await?;
-        self.compact_observation_index_admitted(older_than_days).await?;
+        self.compact_observation_index_admitted(older_than_days)
+            .await?;
         Ok(stats)
     }
 
@@ -2971,8 +2984,10 @@ impl Store {
         if self.table.count_rows(Some(format!("id = '{id}'"))).await? == 0 {
             return Ok(0);
         }
-        self.remove_observations_for_parents(&[memory_id.to_string()]).await?;
-        self.erase_memory_projections_locked(&[memory_id.to_string()]).await?;
+        self.remove_observations_for_parents(&[memory_id.to_string()])
+            .await?;
+        self.erase_memory_projections_locked(&[memory_id.to_string()])
+            .await?;
         self.table.delete(&format!("id = '{id}'")).await?;
         self.memories_v5_table
             .delete(&format!("id = '{id}'"))
