@@ -198,6 +198,7 @@ pub struct Store {
 mod arrow_and_filters;
 mod normalize_embed_migrate;
 mod schemas;
+mod review_write;
 mod text_kw;
 mod verbatim;
 

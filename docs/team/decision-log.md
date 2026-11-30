@@ -85,6 +85,8 @@ These carry an "Accepted" status line and still shape the code. They predate the
 | [012](../decisions/012-required-model-gating.md) Required-model gating | Accepted (Gate 0) | |
 | [013](../decisions/013-release-channel-and-auto-update.md) Release channel and auto-update | Accepted (Gate 0) | |
 
+| 2026-11-30 | Memory maintenance conditionally updates the observed source row, keeps prior derived history, and uses only same-record source grounding. | Upsert, read-check-write, global store lock, cross-memory synthesis and silently pruned history (rejected) | Kunj delegated engineering choices; team review not recorded | [ADR 046](../decisions/046-conditional-memory-review.md) |
+
 ## Open: not decided, do not treat as agreed
 
 | Item | State | Where |

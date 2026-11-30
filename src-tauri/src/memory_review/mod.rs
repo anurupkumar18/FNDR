@@ -6,8 +6,8 @@
 //! serialized through `AppState::model_pipeline_lock` — drains one job at a
 //! time, asks the local inference engine to **review** the record against its
 //! bounded evidence (clean_text capped, window_title, url, current
-//! memory_context, current display_summary, synthesis_branch, same-day
-//! candidates), validates the output against the OCR evidence and the
+//! memory_context, current display_summary and synthesis_branch as prior
+//! derived interpretations), checks structural tokens against source evidence and the
 //! narration filter, regenerates `display_summary`, re-derives the insight
 //! columns, recomputes the embedding_text, and writes the upgraded record
 //! back.
@@ -82,7 +82,10 @@ pub const MAX_RELATED_MEMORY_IDS: usize = 3;
 /// when the model pipeline lock is already held by capture or by an explicit
 /// IPC call.
 pub fn allows_memory_review_worker(state: &AppState) -> bool {
-    if state.is_paused.load(Ordering::Relaxed) {
+    if state.is_paused.load(Ordering::Relaxed)
+        || state.is_incognito.load(Ordering::SeqCst)
+        || state.privacy_policy.snapshot().is_err()
+    {
         return false;
     }
     if state.inference.read().is_none() {

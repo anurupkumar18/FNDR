@@ -9,7 +9,6 @@
 //! running. The daily command goes a step further and re-checks the pressure
 //! gate inside the pipeline so a long-running batch can abort gracefully.
 
-use crate::embedding::Embedder;
 use crate::memory_review::{
     backfill_memory_review_in_range, parse_day_range_local, run_daily_memory_review,
     BackfillReviewSummary, DailyReviewSummary, InferenceReviewProvider,
@@ -28,16 +27,7 @@ pub async fn run_daily_memory_review_cmd(
     let state = state.inner().clone();
 
     let provider = build_provider(&state)?;
-    let embedder = match Embedder::new() {
-        Ok(e) => Some(e),
-        Err(err) => {
-            tracing::warn!(
-                err = %err,
-                "run_daily_memory_review: embedder unavailable; continuing without re-embed"
-            );
-            None
-        }
-    };
+    let embedder = super::common::shared_embedder()?;
 
     let (start_ms, end_ms) = parse_day_range_local(&date)?;
     let now_ms = chrono::Utc::now().timestamp_millis();
@@ -46,7 +36,7 @@ pub async fn run_daily_memory_review_cmd(
         &state,
         &state.store,
         provider.as_ref(),
-        embedder.as_ref(),
+        Some(embedder),
         &date,
         start_ms,
         end_ms,

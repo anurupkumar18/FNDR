@@ -52,6 +52,8 @@ Full documentation index (architecture, decisions, product notes, agent defaults
 - **Reopen specific share**: vault-health aggregate of memories whose stored `reopen_kind` is `browser_url`, `file_path`, or `app_deep_link` (a page, file, or deep link target, not app-only).
 - **Reopen outcome**: typed result of one reopen attempt (`Opened`, `Missing`, `AppOnly`, and the rest of `ReopenOutcome`); session counters in Engine diagnostics only, reset when the app quits.
 
+- **Memory review history**: prior derived descriptions and structured outputs retained beside the source in `raw_evidence.review_history`. It is inspectable through the memory inspector, never source evidence. Conditional updates preserve intervening edits and deletions; see ADR 046.
+
 ## Default quality bar
 
 Prefer small diffs, tests at stable boundaries, and evidence-backed debugging — see `AGENTS.md` and the `diagnose` / `tdd` skills.

@@ -17,7 +17,9 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 
 use super::allows_memory_review_worker;
-use super::pipeline::{review_one_memory, MemoryReviewOutcome, ReviewProvider};
+use super::pipeline::{
+    review_one_memory_for_state, MemoryReviewOutcome, ReviewProvider, ReviewWriteMode,
+};
 #[cfg(test)]
 use super::queue::MemoryReviewJob;
 
@@ -42,6 +44,7 @@ pub enum DeferReason {
     PressureGate,
     InferenceUnavailable,
     Paused,
+    ModelBusy,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -105,9 +108,22 @@ pub async fn tick_once(
     // Acquire the global model pipeline lock so capture and the worker never
     // talk to the LLM at the same time. The lock is released when this scope
     // ends — `_guard` makes that explicit.
-    let _guard = state.model_pipeline_lock.lock().await;
+    let Ok(_guard) = state.model_pipeline_lock.try_lock() else {
+        state.pending_memory_reviews.enqueue(job);
+        return TickOutcome::Deferred(DeferReason::ModelBusy);
+    };
 
-    match review_one_memory(store, provider, embedder, &job, now_ms).await {
+    match review_one_memory_for_state(
+        state,
+        store,
+        provider,
+        embedder,
+        &job,
+        now_ms,
+        ReviewWriteMode::ReviewedLocal,
+    )
+    .await
+    {
         Ok(outcome) => {
             match &outcome {
                 MemoryReviewOutcome::Reviewed { .. } => {
@@ -178,18 +194,21 @@ pub fn spawn(state: Arc<AppState>, interval: std::time::Duration) {
         loop {
             ticker.tick().await;
 
+            if !allows_memory_review_worker(&state) || state.pending_memory_reviews.len() == 0 {
+                continue;
+            }
             let provider = match build_inference_review_provider(&state) {
                 Some(provider) => provider,
                 None => continue,
             };
-            let embedder = match Embedder::new() {
-                Ok(embedder) => Some(embedder),
+            let embedder = match crate::ipc::commands::common::shared_embedder() {
+                Ok(embedder) => embedder,
                 Err(err) => {
                     tracing::warn!(
                         err = %err,
                         "memory_review: embedder unavailable this tick; will retry"
                     );
-                    None
+                    continue;
                 }
             };
 
@@ -198,7 +217,7 @@ pub fn spawn(state: Arc<AppState>, interval: std::time::Duration) {
                 &state,
                 &state.store,
                 provider.as_ref(),
-                embedder.as_ref(),
+                Some(embedder),
                 now_ms,
             )
             .await;

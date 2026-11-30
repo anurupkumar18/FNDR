@@ -22,7 +22,7 @@
 
 use crate::embedding::Embedder;
 use crate::memory_review::pipeline::{
-    review_one_memory_with_mode, MemoryReviewOutcome, ReviewError, ReviewWriteMode,
+    review_one_memory_for_state, MemoryReviewOutcome, ReviewError, ReviewWriteMode,
 };
 use crate::storage::Store;
 use crate::AppState;
@@ -48,7 +48,10 @@ use super::{allows_memory_review_worker, STATUS_REVIEWED_DAILY};
 /// battery / load state. Production builds always go through the full
 /// `allows_graph_idle_commit` heuristic.
 fn daily_pipeline_gate_open(state: &AppState) -> bool {
-    if state.is_paused.load(Ordering::Relaxed) {
+    if state.is_paused.load(Ordering::Relaxed)
+        || state.is_incognito.load(Ordering::SeqCst)
+        || state.privacy_policy.snapshot().is_err()
+    {
         return false;
     }
     #[cfg(test)]
@@ -134,7 +137,13 @@ pub async fn run_daily_memory_review(
         .map_err(|err| err.to_string())?
         .into_iter()
         // Leaf rows are never review candidates.
-        .filter(|record| !record.is_leaf_row())
+        .filter(|record| {
+            !record.is_leaf_row()
+                && crate::context_runtime::retrieve::memory_is_permitted(
+                    record,
+                    &state.config.read().blocklist,
+                )
+        })
         .collect::<Vec<_>>();
 
     let scanned = records.len();
@@ -162,12 +171,7 @@ pub async fn run_daily_memory_review(
         ReviewWriteMode::ReviewedDaily
     };
 
-    // We hold the model-pipeline lock for the duration of a single batch so a
-    // concurrent capture flush can't fire its own LLM call in parallel. The
-    // per-tick worker uses the same lock for the same reason.
-    let _guard = state.model_pipeline_lock.lock().await;
-
-    for record in records {
+    for (index, record) in records.into_iter().enumerate() {
         // Pressure / pause gate — re-checked on every iteration so a long
         // batch doesn't hog the system if conditions change. We use the
         // *pipeline* gate (no inference-availability check) because the
@@ -181,8 +185,7 @@ pub async fn run_daily_memory_review(
                     .saturating_sub(summary.changed + summary.would_change + summary.failed),
                 "daily review deferred: pressure gate closed mid-batch"
             );
-            summary.skipped_pressure =
-                scanned.saturating_sub(summary.changed + summary.would_change + summary.failed);
+            summary.skipped_pressure = scanned.saturating_sub(index);
             return Ok(summary);
         }
 
@@ -205,7 +208,16 @@ pub async fn run_daily_memory_review(
             enqueued_at_ms: now_ms,
         };
 
-        match review_one_memory_with_mode(store, provider, embedder, &job, now_ms, mode).await {
+        // Yield the model between records; capture never waits behind a whole day.
+        let Ok(guard) = state.model_pipeline_lock.try_lock() else {
+            summary.skipped_pressure = scanned.saturating_sub(index);
+            return Ok(summary);
+        };
+        let outcome =
+            review_one_memory_for_state(state, store, provider, embedder, &job, now_ms, mode).await;
+        drop(guard);
+        tokio::task::yield_now().await;
+        match outcome {
             Ok(MemoryReviewOutcome::Reviewed { memory_id, .. }) => {
                 if dry_run {
                     summary.would_change += 1;
@@ -330,14 +342,14 @@ pub fn spawn_daily_scheduler(state: Arc<AppState>) {
                 Some(p) => p,
                 None => continue,
             };
-            let embedder = match Embedder::new() {
-                Ok(e) => Some(e),
+            let embedder = match crate::ipc::commands::common::shared_embedder() {
+                Ok(e) => e,
                 Err(err) => {
                     tracing::warn!(
                         err = %err,
                         "daily review: embedder unavailable; will retry next tick"
                     );
-                    None
+                    continue;
                 }
             };
 
@@ -353,7 +365,7 @@ pub fn spawn_daily_scheduler(state: Arc<AppState>) {
                 &state,
                 &state.store,
                 provider.as_ref(),
-                embedder.as_ref(),
+                Some(embedder),
                 &yesterday,
                 start_ms,
                 end_ms,
