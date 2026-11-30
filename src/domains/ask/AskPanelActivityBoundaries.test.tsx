@@ -120,12 +120,12 @@ describe("AskPanel activity boundaries", () => {
         });
 
         expect(trace()).toHaveTextContent("Requesting an answer from local memory");
-        expect(trace()).not.toHaveTextContent("Grounded answer returned");
+        expect(trace()).not.toHaveTextContent("Related memories returned");
 
         await act(async () => {
             second.resolve(answer("fresh answer"));
         });
-        expect(trace()).toHaveTextContent("Grounded answer returned");
+        expect(trace()).toHaveTextContent("Related memories returned");
     });
 
     it("never places the question or the answer text in the trace", async () => {
@@ -140,7 +140,7 @@ describe("AskPanel activity boundaries", () => {
             request.resolve(answer(ANSWER_SECRET));
         });
 
-        expect(trace()).toHaveTextContent("Grounded answer returned");
+        expect(trace()).toHaveTextContent("Related memories returned");
         expect(trace()).not.toHaveTextContent("nightingale");
         expect(trace()).not.toHaveTextContent("Legal approved");
     });

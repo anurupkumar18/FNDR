@@ -67,6 +67,8 @@ pub struct ScopedAnswer {
     answer: ComposedAnswer,
     conversation_scope: ConversationScope,
     policy_stamp: crate::privacy::policy::PolicyStamp,
+    observations: Vec<crate::context_runtime::claim_support::Observation>,
+    observations_only: bool,
 }
 
 #[tauri::command]
@@ -107,19 +109,57 @@ pub async fn fndr_answer_run(
         .privacy_policy
         .bind_cancel(&stamp, &guard.control.cancelled)?;
     let (retrieval_query, next_scope) = answer_run::scoped_query(&query, scope.as_ref())?;
-    let result = tokio::select! {
+    let observations_only =
+        crate::context_runtime::claim_support::needs_observations(&query, &retrieval_query);
+    let source_request = query
+        .trim()
+        .trim_end_matches('.')
+        .eq_ignore_ascii_case("open the implementation");
+    let mut result = tokio::select! {
         result = crate::context_runtime::run_query_controlled(
             state.inner(), &query, &retrieval_query, limit.unwrap_or(DEFAULT_LIMIT).min(50),
-            ComposeMode::Answer, Some(&guard.control),
+            if observations_only || source_request { ComposeMode::Cards } else { ComposeMode::Answer }, Some(&guard.control),
         ) => result?,
         _ = guard.control.until_stopped() => return Err(guard.control.check().unwrap_err()),
     };
+    let observations = if observations_only {
+        let ids = result
+            .cards
+            .iter()
+            .map(|card| card.id.clone())
+            .collect::<Vec<_>>();
+        let mut records = tokio::select! {
+            records = state.store.get_memories_by_ids(&ids) => records.map_err(|error| error.to_string())?,
+            _ = guard.control.until_stopped() => return Err(guard.control.check().unwrap_err()),
+        };
+        let blocklist = state.config.read().blocklist.clone();
+        records.retain(|_, record| {
+            crate::context_runtime::retrieve::memory_is_visible(record, &blocklist)
+        });
+        crate::context_runtime::claim_support::observations(
+            &result.evidence,
+            &result.cards,
+            &records,
+            &next_scope.user_intent,
+            &query,
+        )
+    } else {
+        Vec::new()
+    };
+    if source_request {
+        result.answer = "Sources matching the request are shown below. Opening a source checks its current availability.".into();
+    } else if observations_only {
+        result.answer =
+            crate::context_runtime::claim_support::message(&query, &observations).into();
+    }
     state.privacy_policy.publish_if_current(&stamp, || {
         guard.finish()?;
         Ok(ScopedAnswer {
             answer: result,
             conversation_scope: next_scope,
             policy_stamp: stamp.clone(),
+            observations,
+            observations_only: observations_only || source_request,
         })
     })?
 }

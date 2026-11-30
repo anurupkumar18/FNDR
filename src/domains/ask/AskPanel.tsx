@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { fndrAnswer, fndrAnswerStop, listenPrivacyPolicyChanges, type ComposedAnswer, type ConversationScope, type MemoryCard, type PrivacyPolicyStamp } from "@/shared/ipc/tauri";
 import { useModalFocus } from "@/shared/hooks/useModalFocus";
 import { PanelState } from "@/shared/components/PanelState";
@@ -30,10 +30,11 @@ interface AskPanelProps {
 }
 
 function outcomeLabel(answer: ComposedAnswer): string {
+    if (answer.observations_only) return answer.observations?.length ? "Source observations" : "Related sources";
     if (answer.verify_outcome.kind === "not_enough_evidence") return "Not in your memories";
     if (answer.verify_outcome.kind === "partial_answer") return "Partial answer";
     const n = answer.cards.length;
-    return `Grounded in ${n} ${n === 1 ? "memory" : "memories"}`;
+    return `Related ${n === 1 ? "memory" : "memories"}: ${n}`;
 }
 
 function sourceTime(card: MemoryCard): string {
@@ -64,7 +65,7 @@ export function AskPanel({ isVisible, onClose, onOpenMemoryById }: AskPanelProps
     const asking = turns.some((turn) => turn.kind === "asking");
     useModalFocus(isVisible, dialogRef, inputRef, onClose);
 
-    useEffect(() => {
+    useLayoutEffect(() => {
         let disposed = false;
         let unlisten: (() => void) | undefined;
         policyReady.current = listenPrivacyPolicyChanges((stamp) => {
@@ -172,7 +173,7 @@ export function AskPanel({ isVisible, onClose, onOpenMemoryById }: AskPanelProps
                 `${count} ${count === 1 ? "memory" : "memories"}`,
                 routes.length ? routes.join(" + ") : null,
             ].filter(Boolean).join(" · ");
-            const resultLabel = result.verify_outcome.kind === "grounded" ? "Grounded answer returned"
+            const resultLabel = result.verify_outcome.kind === "grounded" ? "Related memories returned"
                 : result.verify_outcome.kind === "partial_answer" ? "Partial answer returned" : "Answer returned with limited evidence";
             setActivityTrace((current) => {
                 if (!current || current.id !== `ask-${id}`) return current;
@@ -184,7 +185,7 @@ export function AskPanel({ isVisible, onClose, onOpenMemoryById }: AskPanelProps
                     id: "result",
                     label: resultLabel,
                     actor: "FNDR answer service", status: result.verify_outcome.kind === "grounded" ? "completed" : "degraded",
-                    evidence: "result-metadata", atMs: finishedAtMs,
+                    evidence: "ipc-boundary", atMs: finishedAtMs,
                     detail: resultDetail,
                 });
             });
@@ -249,6 +250,15 @@ export function AskPanel({ isVisible, onClose, onOpenMemoryById }: AskPanelProps
                                     {turn.kind === "stopped" && <p className="ask-hint">Stopped waiting. The local request may still finish; its reply will not be added.</p>}
                                     {turn.kind === "answer" && <div className="ask-result">
                                         <p className="ask-answer">{turn.answer.answer}</p>
+                                        {turn.answer.observations_only ? turn.answer.observations?.map((observation, index) => {
+                                            const source = turn.answer.cards.find((card) => observation.memory_ids.includes(card.id));
+                                            return <div key={`${observation.source_sha256}-${observation.line}-${index}`} className="ask-observation">
+                                                <p><strong>{observation.label}:</strong> “{observation.quote}”</p>
+                                                {source && <button type="button" className="ask-source" onClick={() => onOpenMemoryById(source.id)}>
+                                                    {source.title} · {source.app_name} · Memory time: {sourceTime(source)} · Statement time unavailable
+                                                </button>}
+                                            </div>;
+                                        }) : turn.answer.verify_outcome.kind !== "not_enough_evidence" && <p className="ask-hint">Summary is not independently verified; check the sources for context.</p>}
                                         <div className={`ask-outcome ask-outcome--${turn.answer.verify_outcome.kind}`}>{outcomeLabel(turn.answer)}</div>
                                         <button type="button" className="ask-investigate" disabled={asking}
                                             onClick={() => investigateGoal(turn.question)}>Investigate this further</button>

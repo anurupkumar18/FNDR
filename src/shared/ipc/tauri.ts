@@ -259,6 +259,14 @@ export interface ConversationScope {
     time: string | null;
 }
 
+export interface AnswerObservation {
+    label: string;
+    quote: string;
+    memory_ids: string[];
+    source_sha256: string;
+    line: number;
+}
+
 export interface ComposedAnswer {
     query: string;
     answer: string;
@@ -269,6 +277,8 @@ export interface ComposedAnswer {
     debug_trace?: unknown;
     conversation_scope?: ConversationScope | null;
     policy_stamp?: PrivacyPolicyStamp;
+    observations?: AnswerObservation[];
+    observations_only?: boolean;
 }
 
 export interface FndrSearchResponse {

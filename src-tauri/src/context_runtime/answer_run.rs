@@ -183,6 +183,7 @@ pub fn scoped_query(
             | "why was that"
             | "how was that"
             | "tell me more"
+            | "open the implementation"
     );
     let prior = previous.filter(|scope| {
         !scope.user_intent.trim().is_empty()
@@ -273,6 +274,8 @@ mod tests {
         let (query, next) = scoped_query("Why?", Some(&first)).unwrap();
         assert_eq!(query, "authentication decision Why?");
         assert_eq!(next, first);
+        let (query, _) = scoped_query("Open the implementation.", Some(&next)).unwrap();
+        assert_eq!(query, "authentication decision Open the implementation.");
         let (query, switched) = scoped_query("deployment timeline", Some(&first)).unwrap();
         assert_eq!(query, "deployment timeline");
         assert_eq!(switched.user_intent, "deployment timeline");

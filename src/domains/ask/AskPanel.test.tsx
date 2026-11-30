@@ -161,7 +161,7 @@ describe("AskPanel", () => {
         });
         fireEvent.click(screen.getByRole("button", { name: "Search & Ask" }));
         expect(await screen.findByText(/512-token parents with 128-token children\./)).toBeInTheDocument();
-        expect(screen.getByText("Grounded in 1 memory")).toBeInTheDocument();
+        expect(screen.getByText("Related memory: 1")).toBeInTheDocument();
         fireEvent.click(screen.getByRole("button", { name: /Chunking paper results/ }));
         expect(onOpen).toHaveBeenCalledWith("demo-wed-chunking-paper");
     });
@@ -192,11 +192,11 @@ describe("AskPanel", () => {
             cards: [{ ...source, matched_routes: ["Vector", "Keyword"] }],
         }));
 
-        expect(await screen.findByText("Grounded answer returned")).toBeInTheDocument();
+        expect(await screen.findByText("Related memories returned")).toBeInTheDocument();
         fireEvent.click(screen.getByRole("button", { name: "Show Ask FNDR activity details" }));
         expect(screen.getByText(/1 memory · Vector \+ Keyword/)).toBeInTheDocument();
         expect(screen.getAllByText(/Request boundary/).length).toBeGreaterThan(0);
-        expect(screen.getAllByText(/Verified result/).length).toBeGreaterThan(0);
+        expect(screen.queryByText(/Verified result/)).not.toBeInTheDocument();
     });
 
     it("shows an honest refusal when evidence is missing", async () => {

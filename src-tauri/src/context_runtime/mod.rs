@@ -17,6 +17,7 @@ use std::collections::{HashMap, HashSet};
 use tauri::Emitter;
 
 pub mod chunk_route;
+pub mod claim_support;
 pub mod composer;
 pub mod answer_run;
 pub mod context_pack;
@@ -3606,6 +3607,72 @@ mod tests {
             project: "Atlas".into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn conversation_fixture_compares_independent_and_contextual_retrieval() {
+        use sha2::{Digest, Sha256};
+        use std::sync::{atomic::AtomicBool, Arc};
+        use std::time::{Duration, Instant};
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let state = context_visibility_state(dir.path());
+        rt.block_on(async {
+            let cases = [
+                ("auth", "authentication", "reject expired tokens before session lookup"),
+                ("billing", "billing", "calculate invoice totals before applying credits"),
+                ("release", "deployment", "wait for the staging checks before rollout"),
+            ];
+            let rows = cases.iter().map(|(id, topic, reason)| {
+                let mut record = context_visibility_record(id);
+                record.window_title = format!("{topic} implementation {id}.rs");
+                record.text = format!("{topic} implementation in {id}.rs.\nReason: {reason}.");
+                record.clean_text = record.text.clone();
+                record.snippet = record.text.clone();
+                record.url = Some(format!("https://example.test/{id}.rs"));
+                record.raw_evidence = serde_json::json!({"source_evidence": {
+                    "version": 1, "source_sha256": format!("{:x}", Sha256::digest(record.text.as_bytes())), "issues": [],
+                    "statements": [{"kind": "observation", "line": 2, "quote": record.text}]
+                }}).to_string();
+                record
+            }).collect::<Vec<_>>();
+            state.store.add_batch_preserving_ids(&rows).await.unwrap();
+            let control = || crate::inference::InferenceRunControl {
+                cancelled: Arc::new(AtomicBool::new(false)), deadline: Instant::now() + Duration::from_secs(60),
+            };
+            let baseline = run_query(&state, "Why?", 12, ComposeMode::Cards).await.unwrap();
+            let baseline_top = baseline.cards.first().map(|card| card.id.clone());
+            let mut independent_top1 = 0;
+            let mut contextual_top1 = 0;
+            let mut answered = 0;
+            let mut correct_observations = 0;
+            let mut emitted_observations = 0;
+            for (id, topic, reason) in cases {
+                independent_top1 += usize::from(baseline_top.as_deref() == Some(id));
+                let (_, scope) = answer_run::scoped_query(&format!("{topic}?"), None).unwrap();
+                let (query, _) = answer_run::scoped_query("Why?", Some(&scope)).unwrap();
+                let result = run_query_controlled(&state, "Why?", &query, 12, ComposeMode::Cards, Some(&control())).await.unwrap();
+                contextual_top1 += usize::from(result.cards.first().is_some_and(|card| card.id == id));
+                let ids = result.cards.iter().map(|card| card.id.clone()).collect::<Vec<_>>();
+                let records = state.store.get_memories_by_ids(&ids).await.unwrap();
+                let observations = claim_support::observations(&result.evidence, &result.cards, &records, topic, "Why?");
+                answered += usize::from(!observations.is_empty());
+                emitted_observations += observations.len();
+                correct_observations += observations.iter().filter(|observation| observation.memory_ids.iter().any(|source| source == id) && observation.quote.contains(reason)).count();
+            }
+            println!("independent top-1: {independent_top1}/3; contextual top-1: {contextual_top1}/3; observation answerability: {answered}/3; source precision: {correct_observations}/{emitted_observations}");
+            assert_eq!(answered, cases.len(), "selected observations did not answer all frozen cases");
+            assert_eq!(correct_observations, emitted_observations, "an unrelated source observation was emitted");
+            assert_eq!(contextual_top1, cases.len(), "contextual top-1 failed on the frozen cases");
+            assert!(contextual_top1 > independent_top1, "follow-up scope did not improve top-1 on the frozen cases");
+            let (_, scope) = answer_run::scoped_query("authentication?", None).unwrap();
+            let query = answer_run::scoped_query("Open the implementation.", Some(&scope)).unwrap().0;
+            let result = run_query_controlled(&state, "Open the implementation.", &query, 12, ComposeMode::Cards, Some(&control())).await.unwrap();
+            assert_eq!(result.cards.first().map(|card| card.id.as_str()), Some("auth"));
+            assert!(result.cards.first().and_then(|card| card.reopen_target.as_ref()).is_some());
+            let switched = answer_run::scoped_query("billing?", Some(&scope)).unwrap();
+            assert_eq!(switched.0, "billing?");
+        });
     }
 
     fn context_visibility_event(id: &str, memory_id: &str, summary: &str) -> ActivityEvent {

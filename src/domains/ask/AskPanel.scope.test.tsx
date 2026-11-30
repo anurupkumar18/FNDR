@@ -1,9 +1,9 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { AskPanel } from "./AskPanel";
-import { fndrAnswer, fndrAnswerStop, listenPrivacyPolicyChanges, type PrivacyPolicyStamp, type ComposedAnswer } from "@/shared/ipc/tauri";
+import { fndrAnswer, fndrAnswerStop, reopenMemory, listenPrivacyPolicyChanges, type PrivacyPolicyStamp, type ComposedAnswer } from "@/shared/ipc/tauri";
 
-vi.mock("@/shared/ipc/tauri", () => ({ fndrAnswer: vi.fn(), fndrAnswerStop: vi.fn().mockResolvedValue(undefined), listenPrivacyPolicyChanges: vi.fn().mockResolvedValue(() => {}) }));
+vi.mock("@/shared/ipc/tauri", () => ({ fndrAnswer: vi.fn(), fndrAnswerStop: vi.fn().mockResolvedValue(undefined), listenPrivacyPolicyChanges: vi.fn().mockResolvedValue(() => {}), reopenMemory: vi.fn().mockResolvedValue({ kind: "opened" }) }));
 
 const result = (text: string): ComposedAnswer => ({
     query: "What was the authentication decision?", answer: text,
@@ -47,6 +47,39 @@ describe("Ask run and conversation scope", () => {
         submit("Why?");
         await screen.findByText("Follow-up answer");
         expect(vi.mocked(fndrAnswer).mock.calls[2][2]?.scope).toEqual(result("").conversation_scope);
+    });
+
+    it("keeps the user topic across Why and offers an explicit source action", async () => {
+        const implementation = { id: "auth", title: "Authentication implementation", app_name: "Editor", timestamp: 0, summary: "", action: "", context: [], window_title: "auth.rs", score: 1, source_count: 1, raw_snippets: [], reopen_target: "file:///auth.rs" };
+        vi.mocked(fndrAnswer).mockResolvedValueOnce(result("First answer"))
+            .mockResolvedValueOnce(result("Reason answer"))
+            .mockResolvedValueOnce({ ...result("Sources matching the request"), cards: [implementation], observations_only: true });
+        render(<AskPanel isVisible onClose={() => {}} onOpenMemoryById={() => {}} />);
+        submit("authentication?");
+        await screen.findByText("First answer");
+        submit("Why?");
+        await screen.findByText("Reason answer");
+        submit("Open the implementation.");
+        await screen.findByText("Sources matching the request");
+        expect(vi.mocked(fndrAnswer).mock.calls[2][2]?.scope).toEqual(result("").conversation_scope);
+        expect(reopenMemory).not.toHaveBeenCalled();
+        fireEvent.click(screen.getByRole("button", { name: "Open source" }));
+        expect(reopenMemory).toHaveBeenCalledWith("auth");
+    });
+
+    it("shows source observations with their source instead of presenting inferred status", async () => {
+        vi.mocked(fndrAnswer).mockResolvedValue({
+            ...result("These are observations from the retrieved sources."), observations_only: true,
+            observations: [{ label: "Source label: Proposal", quote: "Proposal: do not release before review.", memory_ids: ["m1"], source_sha256: "a".repeat(64), line: 1 }],
+            cards: [{ id: "m1", title: "Review notes", app_name: "Notes", timestamp: 0, summary: "", action: "", context: [], window_title: "", score: 1, source_count: 1, raw_snippets: [] }],
+        });
+        const open = vi.fn();
+        render(<AskPanel isVisible onClose={() => {}} onOpenMemoryById={open} />);
+        submit("What was the decision?");
+        await screen.findByText(/Proposal: do not release before review/);
+        expect(screen.getByText("Source observations")).toBeInTheDocument();
+        fireEvent.click(screen.getByRole("button", { name: /Review notes · Notes/ }));
+        expect(open).toHaveBeenCalledWith("m1");
     });
 
     it("clears displayed answers and ignores a stale result after privacy changes", async () => {
