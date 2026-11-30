@@ -1190,6 +1190,11 @@ fn main() {
         .build(tauri::generate_context!())
         .expect("error while running tauri application");
     app.run(|app_handle, event| {
+        // ExitRequested may be prevented. Only final exit closes model admission
+        // permanently and joins every live owner before native process teardown.
+        if matches!(event, tauri::RunEvent::Exit) {
+            fndr_lib::inference::shutdown_local_models();
+        }
         if matches!(
             event,
             tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit

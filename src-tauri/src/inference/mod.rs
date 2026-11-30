@@ -5,20 +5,11 @@
 //! lives in `prompts.rs`.
 
 use crate::model_admission::{AdmissionGate, Priority};
-use llama_cpp_2::context::params::LlamaContextParams;
-use llama_cpp_2::context::LlamaContext;
 use llama_cpp_2::llama_backend::LlamaBackend;
-use llama_cpp_2::llama_batch::LlamaBatch;
-use llama_cpp_2::model::params::LlamaModelParams;
-#[allow(deprecated)]
-use llama_cpp_2::model::Special;
-use llama_cpp_2::model::{AddBos, LlamaChatMessage, LlamaChatTemplate, LlamaModel};
-use llama_cpp_2::sampling::LlamaSampler;
 use llama_cpp_2::token::LlamaToken;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::num::NonZeroU32;
-use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -27,6 +18,7 @@ use std::time::{Duration, Instant};
 pub mod extraction_evidence;
 pub mod foundation;
 mod image_semantics;
+mod local_worker;
 pub mod model_config;
 pub(crate) mod prompts;
 pub mod vlm_router;
@@ -39,9 +31,11 @@ pub(crate) use prompts::SMART_FILL_SYSTEM;
 /// InferenceEngine and the pixel runtime in `image_semantics` must share one
 /// backend instance to avoid BackendAlreadyInitialized panics from Metal/CPU init.
 static LLAMA_BACKEND: OnceLock<Arc<LlamaBackend>> = OnceLock::new();
+static LLAMA_BACKEND_INIT: Mutex<()> = Mutex::new(());
 
 pub fn get_or_init_backend() -> Result<Arc<LlamaBackend>, Box<dyn std::error::Error + Send + Sync>>
 {
+    let _initializing = LLAMA_BACKEND_INIT.lock();
     if let Some(backend) = LLAMA_BACKEND.get() {
         return Ok(Arc::clone(backend));
     }
@@ -64,7 +58,6 @@ pub fn get_or_init_backend() -> Result<Arc<LlamaBackend>, Box<dyn std::error::Er
         backend.void_logs();
     }
     let backend = Arc::new(backend);
-    // If another thread raced us, that's fine – just return our copy
     let _ = LLAMA_BACKEND.set(Arc::clone(&backend));
     Ok(backend)
 }
@@ -76,6 +69,12 @@ pub use image_semantics::{
     ImageImportSource, ImageSemanticInsight, ImportMemoryText, ImportOcrStats,
     SynthesizedVisionMemory,
 };
+
+/// Cancel and join every live local text owner, including replaced or loading
+/// models. Orderly app exit must call this before native process teardown.
+pub fn shutdown_local_models() {
+    local_worker::shutdown_all();
+}
 
 const MAX_OCR_SUMMARY_CHARS: usize = 1100;
 const MAX_SUMMARY_CHARS: usize = 220;
@@ -834,31 +833,13 @@ pub fn parse_expansion_terms(raw: &str) -> Vec<String> {
 // InferenceEngine
 // ============================================================================
 
-/// AI Inference Engine for FNDR using llama-cpp-2.
-/// Persists the LlamaContext to prevent Metal resource exhaustion crashes.
-///
-/// After a GPU OOM cascade, quit and relaunch the app before expecting stable Metal behaviour.
-///
-/// # Lifetime safety
-///
-/// The model is intentionally leaked (`Box::leak`) to obtain the `'static`
-/// reference borrowed by `LlamaContext`. Context and backend ownership are
-/// shared by engine handles; every blocking completion retains its own handle
-/// until it finishes, even if its waiting future is cancelled or the app
-/// replaces its engine. Cloning does not allocate a second context or model.
-///
-/// This does not reclaim model weights. Repeated construction still retains
-/// each loaded model for process lifetime; real unload needs a separate owned
-/// model/context design and verified destruction order.
-///
-/// Thread-safety: the model is immutable after loading, context access is
-/// serialized by its shared mutex, and each handle retains the shared backend.
+/// Cloneable inference handle. A persistent native owner keeps all model,
+/// template and context borrows local and releases them in lexical order.
+/// Blocking callers retain ownership through active decode. Explicit shutdown
+/// closes live clones and joins the native owner before orderly app exit.
 #[derive(Clone)]
 pub struct InferenceEngine {
-    model: Option<&'static LlamaModel>,
-    context: Option<Arc<Mutex<LlamaContext<'static>>>>,
-    _backend: Option<Arc<LlamaBackend>>,
-    chat_template: Option<LlamaChatTemplate>,
+    model: Option<Arc<local_worker::LocalWorker>>,
     apple: Option<Arc<Mutex<foundation::Client>>>,
     last_backend: Arc<Mutex<Option<foundation::Backend>>>,
     local_admission: Arc<AdmissionGate>,
@@ -903,37 +884,6 @@ impl InferenceRunControl {
         while self.check().is_ok() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-    }
-}
-
-struct KvCacheClearGuard<'guard, 'context> {
-    context: parking_lot::MutexGuard<'guard, LlamaContext<'context>>,
-}
-
-impl<'guard, 'context> KvCacheClearGuard<'guard, 'context> {
-    fn new(mut context: parking_lot::MutexGuard<'guard, LlamaContext<'context>>) -> Self {
-        context.clear_kv_cache();
-        Self { context }
-    }
-}
-
-impl<'guard, 'context> Deref for KvCacheClearGuard<'guard, 'context> {
-    type Target = LlamaContext<'context>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.context
-    }
-}
-
-impl<'guard, 'context> DerefMut for KvCacheClearGuard<'guard, 'context> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.context
-    }
-}
-
-impl Drop for KvCacheClearGuard<'_, '_> {
-    fn drop(&mut self) {
-        self.context.clear_kv_cache();
     }
 }
 
@@ -1008,9 +958,6 @@ fn with_model_admission<T>(
     Some(result)
 }
 
-unsafe impl Send for InferenceEngine {}
-unsafe impl Sync for InferenceEngine {}
-
 /// Prepare the actual tokenized prompt using the loaded context's budget.
 fn prepare_prompt_tokens(
     tokens: &mut Vec<LlamaToken>,
@@ -1079,9 +1026,6 @@ impl InferenceEngine {
         let Some(resolved_model) = resolved_model else {
             return Ok(Self {
                 model: None,
-                context: None,
-                _backend: None,
-                chat_template: None,
                 apple,
                 last_backend: Arc::new(Mutex::new(None)),
                 local_admission: Arc::new(AdmissionGate::default()),
@@ -1099,22 +1043,6 @@ impl InferenceEngine {
         let model_path = resolved_model.path;
 
         tracing::info!("Loading model {} from {:?}", model_id, model_path);
-
-        let backend_clone = Arc::clone(&backend);
-        let model_path_clone = model_path.clone();
-
-        let model_ref = tokio::task::spawn_blocking(move || {
-            let model_params = LlamaModelParams::default();
-            let model =
-                LlamaModel::load_from_file(&backend_clone, &model_path_clone, &model_params)?;
-
-            // See struct-level doc for the `Box::leak` rationale.
-            let model_ref: &'static LlamaModel = Box::leak(Box::new(model));
-            Ok::<&'static LlamaModel, Box<dyn std::error::Error + Send + Sync>>(model_ref)
-        })
-        .await
-        .map_err(|e| format!("Join error during model load: {}", e))?
-        .map_err(|e| format!("Model load failed: {}", e))?;
 
         // The window holds prompt plus output. Extraction rejects oversized
         // tokenized prompts; other jobs retain their leading-token truncation.
@@ -1138,34 +1066,19 @@ impl InferenceEngine {
             .unwrap_or(256)
             .min(n_batch);
 
-        let ctx_params = LlamaContextParams::default()
+        let ctx_params = llama_cpp_2::context::params::LlamaContextParams::default()
             .with_n_ctx(Some(n_ctx))
             .with_n_batch(n_batch)
             .with_n_ubatch(n_ubatch);
 
-        let context = model_ref.new_context(&backend, ctx_params)?;
-
-        let chat_template = match model_ref.chat_template(None) {
-            Ok(template) => template,
-            Err(err) => {
-                tracing::warn!(
-                    "Model {} has no baked chat template ({}); falling back to chatml",
-                    model_id,
-                    err
-                );
-                LlamaChatTemplate::new("chatml").map_err(
-                    |fallback_err| -> Box<dyn std::error::Error + Send + Sync> {
-                        Box::new(fallback_err)
-                    },
-                )?
-            }
-        };
-
+        let worker_path = model_path.clone();
+        let worker = tokio::task::spawn_blocking(move || {
+            local_worker::LocalWorker::new(backend, worker_path, ctx_params)
+        })
+        .await
+        .map_err(|error| format!("Model owner initialization: {error}"))??;
         Ok(Self {
-            model: Some(model_ref),
-            context: Some(Arc::new(Mutex::new(context))),
-            _backend: Some(backend),
-            chat_template: Some(chat_template),
+            model: Some(worker),
             apple,
             last_backend: Arc::new(Mutex::new(None)),
             local_admission: Arc::new(AdmissionGate::default()),
@@ -1284,7 +1197,8 @@ impl InferenceEngine {
         context_str: &str,
         control: InferenceRunControl,
     ) -> String {
-        self.answer_with_control(question, context_str, Some(control)).await
+        self.answer_with_control(question, context_str, Some(control))
+            .await
     }
 
     async fn answer_with_control(
@@ -1293,7 +1207,9 @@ impl InferenceEngine {
         context_str: &str,
         control: Option<InferenceRunControl>,
     ) -> String {
-        if inference_should_stop(control.as_ref()) { return String::new(); }
+        if inference_should_stop(control.as_ref()) {
+            return String::new();
+        }
         let prompt = match self.build_prompt(
             &prompts::answer_system(),
             &format!(
@@ -1313,22 +1229,33 @@ impl InferenceEngine {
         };
 
         let (raw, backend) = crate::telemetry::llm_trace::with_task(
-            "answer", prompts::LLM_PROMPT_VERSION,
+            "answer",
+            prompts::LLM_PROMPT_VERSION,
             self.complete_with_control_backend(&prompt, 150, control.clone(), false),
-        ).await;
-        if inference_should_stop(control.as_ref()) { return String::new(); }
+        )
+        .await;
+        if inference_should_stop(control.as_ref()) {
+            return String::new();
+        }
         let mut answer = crate::summariser::sentences::complete_sentences(raw.trim(), 3);
         if answer.is_empty()
             && backend == foundation::Backend::AppleFoundation
             && self.model.is_some()
         {
             let raw = crate::telemetry::llm_trace::with_task(
-                "answer", prompts::LLM_PROMPT_VERSION,
+                "answer",
+                prompts::LLM_PROMPT_VERSION,
                 self.complete_with_control_backend(&prompt, 150, control.clone(), true),
-            ).await.0;
+            )
+            .await
+            .0;
             answer = crate::summariser::sentences::complete_sentences(raw.trim(), 3);
         }
-        if inference_should_stop(control.as_ref()) { String::new() } else { answer }
+        if inference_should_stop(control.as_ref()) {
+            String::new()
+        } else {
+            answer
+        }
     }
 
     /// Score an output against a caller-supplied rubric. Evals only; kept apart
@@ -1392,18 +1319,28 @@ impl InferenceEngine {
     ///
     /// Budget: ~80 tokens, deterministic-ish (small model).
     pub async fn expand_search_query(&self, query: &str) -> Vec<String> {
-        self.expand_search_query_controlled(query, InferenceRunControl {
-            cancelled: Arc::new(AtomicBool::new(false)),
-            deadline: Instant::now() + Duration::from_millis(600),
-        }).await
+        self.expand_search_query_controlled(
+            query,
+            InferenceRunControl {
+                cancelled: Arc::new(AtomicBool::new(false)),
+                deadline: Instant::now() + Duration::from_millis(600),
+            },
+        )
+        .await
     }
 
-    pub(crate) async fn expand_search_query_controlled(&self, query: &str, mut control: InferenceRunControl) -> Vec<String> {
+    pub(crate) async fn expand_search_query_controlled(
+        &self,
+        query: &str,
+        mut control: InferenceRunControl,
+    ) -> Vec<String> {
         let q = query.trim();
         if q.is_empty() || inference_should_stop(Some(&control)) {
             return Vec::new();
         }
-        control.deadline = control.deadline.min(Instant::now() + Duration::from_millis(600));
+        control.deadline = control
+            .deadline
+            .min(Instant::now() + Duration::from_millis(600));
         let prompt = match self.build_prompt(
             prompts::QUERY_EXPANSION_SYSTEM,
             &format!(
@@ -1419,11 +1356,7 @@ impl InferenceEngine {
         let raw = crate::telemetry::llm_trace::with_task(
             "query_expansion",
             prompts::LLM_PROMPT_VERSION,
-            self.complete_with_control(
-                &prompt,
-                80,
-                Some(control),
-            ),
+            self.complete_with_control(&prompt, 80, Some(control)),
         )
         .await;
         let mut terms = parse_expansion_terms(&raw);
@@ -1770,6 +1703,26 @@ impl InferenceEngine {
         &self,
         input: &MemoryReviewPromptInput,
     ) -> Option<MemoryReviewPromptOutput> {
+        self.review_memory_record_with_control(input, None).await
+    }
+
+    pub(crate) async fn review_memory_record_controlled(
+        &self,
+        input: &MemoryReviewPromptInput,
+        control: &InferenceRunControl,
+    ) -> Option<MemoryReviewPromptOutput> {
+        self.review_memory_record_with_control(input, Some(control))
+            .await
+    }
+
+    async fn review_memory_record_with_control(
+        &self,
+        input: &MemoryReviewPromptInput,
+        control: Option<&InferenceRunControl>,
+    ) -> Option<MemoryReviewPromptOutput> {
+        if inference_should_stop(control) {
+            return None;
+        }
         if input.clean_text.trim().is_empty()
             && input.current_memory_context.trim().is_empty()
             && input.current_display_summary.trim().is_empty()
@@ -1817,8 +1770,11 @@ impl InferenceEngine {
 
         let prompt = self.build_prompt(&system_msg, &user_msg).ok()?;
         let raw = self
-            .complete_task("memory_review", &prompt, MEMORY_REVIEW_MAX_TOKENS)
+            .complete_task_controlled("memory_review", &prompt, MEMORY_REVIEW_MAX_TOKENS, control)
             .await;
+        if inference_should_stop(control) {
+            return None;
+        }
         let candidate = extract_json_object(&raw)?;
         match serde_json::from_str::<MemoryReviewPromptOutput>(&candidate) {
             Ok(mut parsed) => {
@@ -1835,12 +1791,16 @@ impl InferenceEngine {
                 );
                 let repair_prompt = self.build_prompt(&system_msg, &repair_msg).ok()?;
                 let repaired_raw = self
-                    .complete_task(
+                    .complete_task_controlled(
                         "memory_review_repair",
                         &repair_prompt,
                         MEMORY_REVIEW_MAX_TOKENS,
+                        control,
                     )
                     .await;
+                if inference_should_stop(control) {
+                    return None;
+                }
                 let repaired_candidate = extract_json_object(&repaired_raw)?;
                 serde_json::from_str::<MemoryReviewPromptOutput>(&repaired_candidate)
                     .map(|mut repaired| {
@@ -1943,32 +1903,18 @@ impl InferenceEngine {
             user_message.to_string()
         };
 
-        if self.apple.is_some() {
-            serde_json::to_string(&PromptParts {
-                system: sys,
-                user: usr,
-            })
-            .map_err(|error| error.to_string())
-        } else {
-            self.local_prompt(&sys, &usr)
-        }
+        serde_json::to_string(&PromptParts {
+            system: sys,
+            user: usr,
+        })
+        .map_err(|error| error.to_string())
     }
 
-    fn local_prompt(&self, system: &str, user: &str) -> Result<String, String> {
-        if let (Some(model), Some(template)) = (self.model, self.chat_template.as_ref()) {
-            let messages = vec![
-                LlamaChatMessage::new("system".to_string(), system.to_string())
-                    .map_err(|error| error.to_string())?,
-                LlamaChatMessage::new("user".to_string(), user.to_string())
-                    .map_err(|error| error.to_string())?,
-            ];
-            model
-                .apply_chat_template(template, &messages, true)
-                .map_err(|error| error.to_string())
-        } else {
-            Ok(format!(
-                "SYSTEM INSTRUCTIONS:\n{system}\n\nUSER REQUEST:\n{user}"
-            ))
+    /// Close the local owner and join native teardown, including live clones.
+    /// Call from a blocking owner during orderly app exit.
+    pub fn shutdown(&self) {
+        if let Some(worker) = &self.model {
+            worker.shutdown();
         }
     }
 
@@ -1976,9 +1922,8 @@ impl InferenceEngine {
     /// onto `spawn_blocking` so we don't stall the tokio runtime during long
     /// generations.
     ///
-    /// NOTE: Only one generation runs at a time across the whole engine because
-    /// `LlamaContext` is protected by a single `Mutex`. This is intentional —
-    /// the underlying KV cache is shared state.
+    /// Local generation runs serially on its native owner. Foreground admission
+    /// happens before requests reach that owner's bounded queue.
     #[cfg(test)]
     async fn complete(&self, prompt: &str, max_tokens: i32) -> String {
         self.complete_with_control(prompt, max_tokens, None).await
@@ -1989,6 +1934,25 @@ impl InferenceEngine {
         self.complete_task_with_backend(task, prompt, max_tokens)
             .await
             .0
+    }
+
+    async fn complete_task_controlled(
+        &self,
+        task: &'static str,
+        prompt: &str,
+        max_tokens: i32,
+        control: Option<&InferenceRunControl>,
+    ) -> String {
+        let Some(control) = control else {
+            return self.complete_task(task, prompt, max_tokens).await;
+        };
+        crate::telemetry::llm_trace::with_task(
+            task,
+            prompts::LLM_PROMPT_VERSION,
+            self.complete_with_control_backend(prompt, max_tokens, Some(control.clone()), false),
+        )
+        .await
+        .0
     }
 
     async fn complete_task_with_backend(
@@ -2118,13 +2082,8 @@ impl InferenceEngine {
                     control.as_ref(),
                     "local_gguf",
                     || {
-                        let local_prompt = parts
-                            .as_ref()
-                            .map(|parts| worker_engine.local_prompt(&parts.system, &parts.user))
-                            .unwrap_or_else(|| Ok(prompt_owned.clone()))
-                            .unwrap_or_default();
                         worker_engine.complete_blocking(
-                            &local_prompt,
+                            &prompt_owned,
                             max_tokens,
                             control.as_ref(),
                             &mut usage,
@@ -2143,6 +2102,7 @@ impl InferenceEngine {
                 max_tokens,
                 started,
                 backend,
+                control.is_none(),
                 #[cfg(debug_assertions)]
                 memory_journey,
             );
@@ -2166,6 +2126,7 @@ impl InferenceEngine {
         max_tokens: i32,
         started: Instant,
         backend: foundation::Backend,
+        allow_content: bool,
         #[cfg(debug_assertions)] memory_journey: Option<(
             std::sync::Arc<crate::memory_journey::MemoryJourneyRecorder>,
             String,
@@ -2197,7 +2158,7 @@ impl InferenceEngine {
                 output,
                 validator: "not_validated",
             },
-            std::env::var("FNDR_TRACE_CONTENT").as_deref() == Ok("1"),
+            allow_content && std::env::var("FNDR_TRACE_CONTENT").as_deref() == Ok("1"),
         );
         if let Some(path) = self.trace_path.as_deref() {
             if let Err(err) = crate::telemetry::llm_trace::append_trace(path, &trace) {
@@ -2221,7 +2182,7 @@ impl InferenceEngine {
                     output,
                     validator: &trace.validator,
                 },
-                true,
+                allow_content,
             );
             if let Err(error) = recorder.record_llm_trace(&journey_id, &scoped_trace) {
                 tracing::debug!("scoped Memory Journey LLM trace write failed: {error}");
@@ -2238,129 +2199,12 @@ impl InferenceEngine {
         usage: &mut TokenUsage,
         task: &str,
     ) -> String {
-        let (Some(context), Some(model)) = (self.context.as_ref(), self.model) else {
+        let Some(worker) = &self.model else {
             return String::new();
         };
-        let t0 = std::time::Instant::now();
-        let ctx = loop {
-            if inference_should_stop(control) {
-                return String::new();
-            }
-            if control.is_none() {
-                break context.lock();
-            }
-            if let Some(locked) = context.try_lock_for(Duration::from_millis(50)) {
-                break locked;
-            }
-        };
-        // Clear both before and after every request. The exit guard covers
-        // success, decode errors, cancellation, and timeout, so transient
-        // Screen Guide OCR/history cannot remain in the shared Llama KV cache.
-        let mut ctx = KvCacheClearGuard::new(ctx);
-
-        let n_batch = ctx.n_batch().max(1) as usize;
-        let n_ctx = ctx.n_ctx() as usize;
-
-        let mut tokens_list = match model.str_to_token(prompt, AddBos::Never) {
-            Ok(t) => t,
-            Err(e) => {
-                tracing::error!("Tokenization failed: {}", e);
-                return "AI Error: Tokenization failed.".to_string();
-            }
-        };
-
-        if tokens_list.is_empty() {
-            tracing::error!("Tokenization produced empty output");
-            return String::new();
-        }
-
-        usage.prompt_tokens = tokens_list.len() as u32;
-        if !prepare_prompt_tokens(&mut tokens_list, n_ctx, max_tokens, task) {
-            return String::new();
-        }
-
-        let prompt_len = tokens_list.len();
-        usage.prompt_tokens = prompt_len as u32;
-        // llama.cpp asserts n_tokens_all <= n_batch for each decode; chunk the prefill.
-        let mut batch = LlamaBatch::new(n_batch, 1);
-        let mut offset = 0usize;
-        while offset < prompt_len {
-            if inference_should_stop(control) {
-                return String::new();
-            }
-            let end = (offset + n_batch).min(prompt_len);
-            batch.clear();
-            for pos in offset..end {
-                let logits = pos == prompt_len - 1;
-                if let Err(e) = batch.add(tokens_list[pos], pos as i32, &[0], logits) {
-                    tracing::error!("Batch add failed during prefill: {:?}", e);
-                    return "AI Error: LLM batch setup failed.".to_string();
-                }
-            }
-            if let Err(e) = ctx.decode(&mut batch) {
-                tracing::error!("Decode failed: {}", e);
-                return "AI Error: LLM Decode failed.".to_string();
-            }
-            offset = end;
-        }
-
-        // Proper sampler chain: repetition penalty + greedy.
-        //
-        // - Penalties: last-64 window, repeat=1.1, freq=0.0, presence=0.0.
-        //   This kills the "summary summary summary" loops that pure-argmax
-        //   greedy was prone to on smaller models.
-        // - Greedy: deterministic argmax over the post-penalty distribution.
-        //   Keeps behavior close to the previous implementation for summarization
-        //   and JSON-extraction paths (which want determinism).
-        //
-        // If temperature/top-p sampling is ever wanted per-call, expose it via
-        // an argument; for now all callers want deterministic output.
-        let mut sampler = LlamaSampler::chain_simple([
-            LlamaSampler::penalties(64, 1.1, 0.0, 0.0),
-            LlamaSampler::greedy(),
-        ]);
-
-        let mut result = String::new();
-        let mut n_cur = tokens_list.len() as i32;
-
-        for _ in 0..max_tokens {
-            if inference_should_stop(control) {
-                return String::new();
-            }
-            let token = sampler.sample(&ctx, -1);
-            sampler.accept(token);
-
-            if model.is_eog_token(token) {
-                break;
-            }
-
-            #[allow(deprecated)]
-            let piece = model
-                .token_to_str(token, Special::Plaintext)
-                .unwrap_or_default();
-            result.push_str(&piece);
-            usage.output_tokens += 1;
-
-            batch.clear();
-            let _ = batch.add(token, n_cur, &[0], true);
-            if let Err(e) = ctx.decode(&mut batch) {
-                tracing::error!("Incremental decode failed: {}", e);
-                break;
-            }
-            n_cur += 1;
-        }
-
-        // Completion text may contain screen OCR or other private local data.
-        tracing::debug!(
-            "Completion finished ({} tokens, {} chars)",
-            n_cur - tokens_list.len() as i32,
-            result.trim().chars().count()
-        );
-        crate::telemetry::runtime_metrics::record_ms(
-            "llm.complete_ms",
-            t0.elapsed().as_millis() as u64,
-        );
-        result.trim().to_string()
+        let (output, actual_usage) = worker.complete(prompt, max_tokens, control, task);
+        *usage = actual_usage;
+        output
     }
 }
 
@@ -2385,9 +2229,6 @@ mod tests {
         let trace_path = dir.path().join("traces.jsonl");
         let engine = InferenceEngine {
             model: None,
-            context: None,
-            _backend: None,
-            chat_template: None,
             apple: Some(Arc::new(Mutex::new(foundation::Client::new(helper)))),
             last_backend: Arc::new(Mutex::new(None)),
             local_admission: Arc::new(AdmissionGate::default()),
@@ -2448,9 +2289,6 @@ mod tests {
     fn unavailable_engine() -> InferenceEngine {
         InferenceEngine {
             model: None,
-            context: None,
-            _backend: None,
-            chat_template: None,
             apple: None,
             last_backend: Arc::new(Mutex::new(None)),
             local_admission: Arc::new(AdmissionGate::default()),
@@ -2545,7 +2383,7 @@ mod tests {
     /// occurs before decoding. Keep the engine alive through runtime shutdown
     /// so a regression to borrowed jobs fails without dereferencing freed data.
     #[test]
-    #[ignore = "loads the real GGUF; known Metal teardown abort after test completion"]
+    #[ignore = "loads the real GGUF; loads installed weights and verifies native teardown"]
     fn cancelled_completion_keeps_context_owned_until_blocking_job_finishes() {
         use std::future::Future;
         use std::task::{Context, Poll};
@@ -2559,9 +2397,9 @@ mod tests {
             .expect("installed text model");
         let traces = tempfile::tempdir().expect("isolated traces");
         engine.trace_path = Some(traces.path().join("llm_traces.jsonl"));
-        let context = Arc::clone(engine.context.as_ref().expect("GGUF context"));
+        let context = Arc::clone(engine.model.as_ref().expect("GGUF owner"));
         let weak_context = Arc::downgrade(&context);
-        let guard = context.lock();
+        let guard = context.hold_for_test();
         let baseline_owners = Arc::strong_count(&context);
         let cancelled = Arc::new(AtomicBool::new(false));
         let control = InferenceRunControl {
@@ -2625,9 +2463,6 @@ mod tests {
         let trace_path = dir.path().join("llm_traces.jsonl");
         let engine = InferenceEngine {
             model: None,
-            context: None,
-            _backend: None,
-            chat_template: None,
             // This path must never be started: query expansion has no Apple route.
             apple: Some(Arc::new(Mutex::new(foundation::Client::new(
                 dir.path().join("absent-helper"),
@@ -2653,7 +2488,7 @@ mod tests {
     /// Uses installed weights and synthetic text only. The held context must
     /// remain locked until the bounded expansion has already returned.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[ignore = "loads the real GGUF; known Metal teardown abort after test completion"]
+    #[ignore = "loads the real GGUF; loads installed weights and verifies native teardown"]
     async fn query_expansion_deadline_expires_while_context_is_busy() {
         let model_dir = std::env::var_os("FNDR_INFERENCE_TEST_APP_DIR")
             .map(PathBuf::from)
@@ -2664,8 +2499,8 @@ mod tests {
         let dir = tempfile::tempdir().expect("isolated traces");
         let trace_path = dir.path().join("llm_traces.jsonl");
         engine.trace_path = Some(trace_path.clone());
-        let context = Arc::clone(engine.context.as_ref().expect("GGUF context"));
-        let guard = context.lock();
+        let context = Arc::clone(engine.model.as_ref().expect("GGUF owner"));
+        let guard = context.hold_for_test();
         let started = Instant::now();
         let result = tokio::time::timeout(
             Duration::from_millis(1500),
@@ -2673,7 +2508,7 @@ mod tests {
         )
         .await;
         let elapsed = started.elapsed();
-        let still_locked = context.try_lock().is_none();
+        let still_locked = guard.is_active();
         drop(guard);
 
         assert!(
@@ -2699,9 +2534,7 @@ mod tests {
             "expired queued work must not decode"
         );
         println!("QUERY_EXPANSION_QUEUE_MS={}", elapsed.as_millis());
-        // Retain the test context like the process-resident production model.
-        // The dependency's global Metal destructor can still abort at exit.
-        std::mem::forget(engine);
+        drop(engine);
     }
 
     #[test]
@@ -2722,6 +2555,34 @@ mod tests {
             deadline: Instant::now() - Duration::from_millis(1),
         };
         assert!(inference_should_stop(Some(&expired)));
+    }
+
+    #[tokio::test]
+    async fn cancelled_or_expired_review_never_dispatches_or_writes_a_trace() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("review-trace.jsonl");
+        let mut engine = unavailable_engine();
+        engine.trace_path = Some(path.clone());
+        let input = MemoryReviewPromptInput {
+            clean_text: "Synthetic retained source.".into(),
+            ..Default::default()
+        };
+        for control in [
+            InferenceRunControl {
+                cancelled: Arc::new(AtomicBool::new(true)),
+                deadline: Instant::now() + Duration::from_secs(60),
+            },
+            InferenceRunControl {
+                cancelled: Arc::new(AtomicBool::new(false)),
+                deadline: Instant::now() - Duration::from_secs(1),
+            },
+        ] {
+            assert!(engine
+                .review_memory_record_controlled(&input, &control)
+                .await
+                .is_none());
+            assert!(!path.exists());
+        }
     }
 
     #[test]
@@ -3042,9 +2903,7 @@ mod tests {
 
     /// Manual check (loads the real text model): `cargo test --lib complete_writes_labeled -- --ignored --nocapture`.
     ///
-    /// Read the `test ... ok` line, not the process exit code: after the test passes the process aborts at
-    /// exit (`GGML_ASSERT([rsets->data count] == 0)`), because the model is leaked on purpose and ggml's
-    /// Metal teardown finds it still alive. This is existing behavior (finding F9), not caused by tracing.
+    /// Both request assertions and normal process exit are required.
     #[tokio::test]
     #[ignore = "loads the real GGUF from the app data dir; run by hand"]
     async fn complete_writes_labeled_trace_lines_with_token_counts() {
@@ -3106,7 +2965,7 @@ mod tests {
     /// Manual check (loads the real text model): `cargo test --lib extraction_fits_default_token_budget -- --ignored --nocapture`.
     /// Eight synthetic captures must parse under the cap. A positive request
     /// retains exact observations, and an oversized prompt fails before decoding.
-    /// Read the `test ... ok` line: the process aborts at exit afterwards (finding F9).
+    /// Both request assertions and normal process exit are required.
     #[tokio::test]
     #[ignore = "loads the real GGUF from the app data dir; run by hand"]
     async fn extraction_fits_default_token_budget() {
