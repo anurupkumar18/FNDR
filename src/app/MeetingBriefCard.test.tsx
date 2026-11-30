@@ -79,7 +79,7 @@ describe("MeetingBriefCard", () => {
 
     it("shows attributed source status and opens its original memory", async () => {
         ipc.nextMeetingBrief.mockResolvedValue(ready({ memories: [
-            { id: "m1", title: "Authentication migration", appName: "Editor", timestamp: Date.now() - 1000, snippet: "Status: pending", sourceCategory: "pending", sourceLine: 2 },
+            { id: "m1", title: "Authentication migration", appName: "Editor", timestamp: Date.now() - 1000, snippet: "Authentication migration\nStatus: pending\nReview the rollout", sourceCategory: "pending", sourceLine: 2 },
             { id: "m2", title: "Authentication migration", appName: "Editor", timestamp: Date.now() - 500, snippet: "Status: complete", sourceCategory: "complete", sourceLine: 4 },
         ] }));
         const open = vi.fn();
@@ -87,7 +87,8 @@ describe("MeetingBriefCard", () => {
         expect(await screen.findByText(/Source says pending/)).toBeTruthy();
         expect(screen.getByText(/Source says complete/)).toBeTruthy();
         expect(screen.getByText(/Current status is unclear/)).toBeTruthy();
-        expect(screen.getByText("Status: pending")).toBeTruthy();
+        expect(screen.getByText(/Status: pending/)).toHaveTextContent("Review the rollout");
+        expect(screen.getByText(/Status: pending/)).toHaveStyle({ whiteSpace: "pre-wrap" });
         fireEvent.click(screen.getAllByRole("button", { name: "Open memory: Authentication migration" })[1]);
         expect(open).toHaveBeenCalledWith("m2");
     });

@@ -206,7 +206,7 @@ export function MeetingBriefCard({ onOpenMemory }: MeetingBriefCardProps) {
                                         <span className="meeting-brief-age">{age(memory.timestamp, now)}</span>
                                     </span>
                                     <span className="meeting-brief-row-title">{memory.title}</span>
-                                    {memory.snippet && <span className="meeting-brief-snippet" title={memory.sourceSha256 && memory.sourceLine ? `Source snapshot ${memory.sourceSha256}, line ${memory.sourceLine}` : undefined}>{memory.snippet}</span>}
+                                    {memory.snippet && <span className="meeting-brief-snippet" style={{ display: "block", whiteSpace: "pre-wrap" }} title={memory.sourceSha256 && memory.sourceLine ? `Source snapshot ${memory.sourceSha256}, line ${memory.sourceLine}` : undefined}>{memory.snippet}</span>}
                                 </button>
                             </li>
                         ))}

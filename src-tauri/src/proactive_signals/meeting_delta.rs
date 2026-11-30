@@ -54,10 +54,32 @@ fn words(text: &str) -> HashSet<String> {
 }
 
 fn category(quote: &str) -> SourceCategory {
-    let lower = quote.trim().to_ascii_lowercase();
-    match lower.as_str() {
-        "status: pending" => SourceCategory::Pending,
-        "status: complete" | "status: completed" => SourceCategory::Complete,
+    let context = quote.to_ascii_lowercase();
+    if [
+        "example",
+        "proposal:",
+        "please ",
+        "do not ",
+        "not yet",
+        "```",
+    ]
+    .iter()
+    .any(|marker| context.contains(marker))
+    {
+        return SourceCategory::Recorded;
+    }
+    let mut pending = false;
+    let mut complete = false;
+    for line in quote.lines() {
+        match line.trim().to_ascii_lowercase().as_str() {
+            "status: pending" => pending = true,
+            "status: complete" | "status: completed" => complete = true,
+            _ => {}
+        }
+    }
+    match (pending, complete) {
+        (true, false) => SourceCategory::Pending,
+        (false, true) => SourceCategory::Complete,
         _ => SourceCategory::Recorded,
     }
 }
@@ -261,6 +283,29 @@ mod tests {
             assert_eq!(actual, expected, "{}", case["id"]);
         }
         println!("meeting synthetic replay: positive sources surfaced {surfaced}/{positive}; unrelated surfaced {unrelated_surfaced}/{irrelevant}; attributed explicit statuses {attributed_status}/2");
+    }
+
+    #[test]
+    fn status_labels_preserve_surrounding_lines_and_ambiguous_quotes() {
+        let quote = "Authentication migration\nStatus: pending\nReview the rollout";
+        let item = observations(
+            &source("Authentication migration", quote, 150),
+            "Authentication migration",
+            100,
+            200,
+        );
+        assert_eq!(item[0].category, SourceCategory::Pending);
+        assert_eq!(item[0].quote, quote);
+        let mixed = "Status: pending\nStatus: complete";
+        assert_eq!(category(mixed), SourceCategory::Recorded);
+        assert_eq!(
+            category("Example:\nStatus: complete"),
+            SourceCategory::Recorded
+        );
+        assert_eq!(
+            category("Proposal: mark done\nStatus: complete"),
+            SourceCategory::Recorded
+        );
     }
 
     #[test]
