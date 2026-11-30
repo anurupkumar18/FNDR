@@ -35,4 +35,4 @@ The optimized replacement was built and installed with verified backup and signa
 
 0.5.1 source `ec2d0b40` produced a 62,159,961-byte ZIP (SHA256 `0f49cdb3a8677e7577bdd43d5185cfa65fd43fc9712d0cf5306b29aaae89741d`); main SHA256 `9259ec2e4c34b5e02f778ede891eda39090f56937746dae0b337a744751c213d`. Source and ZIP round-trip signatures passed; all five helpers match the tested 1b28eafd installation byte for byte. Installation completed.
 
-The 0.5.1 app is installed at `/Applications/FNDR.app`; deep strict signature and hash checks passed, with verified backup `outputs/FNDR-previous-installed-20261130-132610.zip`. The installer did not change user data. The app is closed and not yet launched after this replacement; the user has been asked to reopen, unlock, and manually check typing and Calendar.
+The 0.5.1 app is installed at `/Applications/FNDR.app`; deep strict signature and hash checks passed, with verified backup `outputs/FNDR-previous-installed-20261130-132610.zip`. The installer did not change user data. After reopening 0.5.1, the user confirmed normal typing and that Calendar worked. The authorization mechanism was not observed.

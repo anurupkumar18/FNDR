@@ -16,12 +16,12 @@ Packaged Foundation helper passed 15 actual constrained calls across 3 suites, f
 
 Newly installed Files helper plus existing EmbeddingGemma 2 assets indexed 5 synthetic files in 4.8s, 0 failed / 5 vectors, 5/5 expected first-place results, 2 code positives and 3 unrelated-code refusals. This evaluator used a disposable index. The actual installed index had five pending synthetic files / zero vectors before replacement; after unlock it reached five completed files / five vectors. The user confirmed `copper orchid` ranked first in the real UI. See `files/service.rs:index_path` and `files/store.rs:counts`. Do not seed or rewrite owner databases.
 
-The owner-vault disposable-copy gate failed 3/12 checks: one unsupported activity label and two voice checks. Known-title recall 33/33, gist 34/37, unrelated strong 0. Full-display background privacy and mixed legacy provenance remain open; rich visual descriptions and known unbound source claims are withheld. Original history remains stored and unverified descriptions are collapsed in Home/Vault. Related/aggregate metadata still has limitations. The user retracted an earlier Calendar success report: diagnostics showed not_determined, then the warning disappeared after a permission toggle and grant. Actual meeting content, overnight behavior, actual pressure, minimum hardware and launch readiness remain unqualified.
+The owner-vault disposable-copy gate failed 3/12 checks: one unsupported activity label and two voice checks. Known-title recall 33/33, gist 34/37, unrelated strong 0. Full-display background privacy and mixed legacy provenance remain open; rich visual descriptions and known unbound source claims are withheld. Original history remains stored and unverified descriptions are collapsed in Home/Vault. Related/aggregate metadata still has limitations. The user retracted an earlier Calendar success report: diagnostics showed not_determined, then the warning disappeared after a permission toggle and grant. The user subsequently confirmed Calendar worked in installed 0.5.1; the authorization mechanism and detailed meeting-content quality were not established. Overnight behavior, actual pressure, minimum hardware and launch readiness remain unqualified.
 
 ## Ordered continuation
 
 1. Complete the authorized 0.5.1 release and github.io distribution. The 0.5.1 build completed and installation completed; it has not been published. Historical signing failed; a bounded existing-key signing test is pending.
-2. Calendar Home recovery (`79881c55`, `0d01f2c5`) is tested in frontend; verify packaged behavior and meeting content separately.
+2. Calendar Home recovery (`79881c55`, `0d01f2c5`) is tested in frontend; the user confirmed it worked in installed 0.5.1. Verify detailed meeting content separately.
 3. Continue bounded native validation without submitting messages or exposing private captures. Keep all C01-C28 open until their complete release gates pass.
 
 ## Process correction
@@ -32,4 +32,4 @@ Details: [regression report](../evidence/demo-ai-regressions-2026-11-30.md), [Fi
 
 0.5.1 source `ec2d0b40` produced a 62,159,961-byte ZIP (SHA256 `0f49cdb3a8677e7577bdd43d5185cfa65fd43fc9712d0cf5306b29aaae89741d`); main SHA256 `9259ec2e4c34b5e02f778ede891eda39090f56937746dae0b337a744751c213d`. Source and ZIP round-trip signatures passed; all five helpers match the tested 1b28eafd installation byte for byte. Installation completed.
 
-The 0.5.1 app is installed at `/Applications/FNDR.app`; deep strict signature and hash checks passed, with verified backup `outputs/FNDR-previous-installed-20261130-132610.zip`. The installer did not change user data. The app is closed and not yet launched after this replacement; the user has been asked to reopen, unlock, and manually check typing and Calendar.
+The 0.5.1 app is installed at `/Applications/FNDR.app`; deep strict signature and hash checks passed, with verified backup `outputs/FNDR-previous-installed-20261130-132610.zip`. The installer did not change user data. After reopening 0.5.1, the user confirmed normal typing and that Calendar worked. The authorization mechanism was not observed.
