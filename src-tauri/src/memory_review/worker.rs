@@ -339,13 +339,14 @@ mod tests {
             }
         }
         let state = build_state().await;
-        let row = crate::storage::MemoryRecord {
+        let mut row = crate::storage::MemoryRecord {
             id: "pressure-review".into(), app_name: "Notes".into(),
             window_title: "Parser regression plan".into(),
             clean_text: "Keep the existing parser tests.".into(),
             memory_context: "Prior interpretation".into(),
             raw_evidence: r#"{"source_kind":"ax"}"#.into(), ..Default::default()
         };
+        super::super::source::seed_test_source(&mut row);
         state.store.add_batch_preserving_ids(&[row.clone()]).await.unwrap();
         let job = MemoryReviewJob { memory_id: row.id.clone(), day_bucket: String::new(), enqueued_at_ms: 1000 };
         let outcome = tokio::time::timeout(std::time::Duration::from_secs(2), review_one_memory_for_state(

@@ -149,6 +149,15 @@ impl Store {
         self.replace_review_if_unchanged_locked(before, after).await
     }
 
+    /// Caller must hold this Store's source_projection_guard.
+    pub(crate) async fn replace_review_if_unchanged_admitted(
+        &self,
+        before: &MemoryRecord,
+        after: &MemoryRecord,
+    ) -> Result<bool, Box<dyn std::error::Error>> {
+        self.replace_review_if_unchanged_locked(before, after).await
+    }
+
     async fn replace_review_if_unchanged_locked(
         &self,
         before: &MemoryRecord,

@@ -362,6 +362,7 @@ fn derive_rebuild_memory_context(
     _previous: Option<&MemoryRecord>,
     current: &MemoryRecord,
     _next: Option<&MemoryRecord>,
+    source: &crate::memory_review::source::SourceInput,
 ) -> String {
     if !current.memory_context.trim().is_empty()
         && !is_vague_memory_context(&current.memory_context)
@@ -370,10 +371,10 @@ fn derive_rebuild_memory_context(
     }
     // Session adjacency and old generated tags do not authorize copying another
     // source or promoting inferred intent into a fact. Retain this source only.
-    if current.clean_text.trim().is_empty() {
-        return current.memory_context.clone();
-    }
-    truncate_chars(current.clean_text.trim(), 900)
+    let text = source.text.trim();
+    if text.chars().count() <= 900 { return text.to_string(); }
+    let prefix: String = text.chars().take(900).collect();
+    prefix.rfind('\n').map(|end| prefix[..end].trim().to_string()).filter(|value| !value.is_empty()).unwrap_or_else(|| current.memory_context.clone())
 }
 
 pub(crate) fn classify_storage_outcome_with_config(
@@ -899,24 +900,19 @@ async fn persist_quality_repair(
     mut after: MemoryRecord,
     stamp: &crate::privacy::policy::PolicyStamp,
     contract: &str,
+    source: &crate::memory_review::source::SourceInput,
 ) -> Result<bool, String> {
     if !repair_allowed(state, before, stamp) {
         return Ok(false);
     }
-    crate::memory_review::append_review_history(
-        before,
-        &mut after,
-        chrono::Utc::now().timestamp_millis(),
-        contract,
+    crate::memory_review::append_review_history_from_source(
+        before, &mut after, chrono::Utc::now().timestamp_millis(), contract, source,
     )?;
-    if !repair_allowed(state, before, stamp) {
-        return Ok(false);
-    }
-    state
-        .store
-        .replace_review_if_unchanged(before, &after)
-        .await
-        .map_err(|error| error.to_string())
+    let _guard = state.store.source_projection_guard().await;
+    let resolved = crate::memory_review::source::resolve_admitted(state, &before.id, stamp, chrono::Utc::now().timestamp_millis()).await?;
+    let Some((current, now_source)) = resolved else { return Ok(false); };
+    if !repair_allowed(state, &current, stamp) || &now_source != source { return Ok(false); }
+    state.store.replace_review_if_unchanged_admitted(before, &after).await.map_err(|error| error.to_string())
 }
 
 /// Both manual repair commands share source admission, vector contracts,
@@ -959,9 +955,12 @@ async fn repair_quality_range(
                 continue;
             }
             scanned += 1;
+            let Some((current, source)) = crate::memory_review::source::resolve_state(state, &before.id, &stamp, chrono::Utc::now().timestamp_millis()).await? else { continue; };
+            if !repair_allowed(state, &current, &stamp) { continue; }
+            let before = current;
             let mut rebuilt = before.clone();
             if rebuild_context {
-                rebuilt.memory_context = derive_rebuild_memory_context(None, &before, None);
+                rebuilt.memory_context = derive_rebuild_memory_context(None, &before, None, &source);
             }
             rebuilt.insight_what_happened.clear();
             rebuilt.insight_why_mattered.clear();
@@ -969,7 +968,7 @@ async fn repair_quality_range(
             rebuilt.insight_context_thread.clear();
             rebuilt.insight_spans_json.clear();
             rebuilt.insight_card_confidence = 0.0;
-            crate::memory_insight::derive_insight_for_record(&mut rebuilt);
+            crate::memory_review::derive_source_insight(&mut rebuilt, &source);
             rebuilt.embedding_text = compose_memory_embedding_document(&rebuilt, None).primary_text;
             rebuilt.search_aliases = regenerate_search_aliases_basic(&rebuilt);
             if rebuild_context {
@@ -1005,6 +1004,7 @@ async fn repair_quality_range(
                     } else {
                         "manual_insight_repair_v1"
                     },
+                    &source,
                 )
                 .await?
                 {
@@ -1230,7 +1230,8 @@ mod tests {
             clean_text:
                 "Reviewed release verification evidence and discussed a conditional rollout.".into(),
             memory_context: "Release verification discussion.".into(),
-            raw_evidence: serde_json::json!({"debug_marker":format!("RAW_{id}")}).to_string(),
+            raw_evidence: serde_json::json!({"debug_marker":format!("RAW_{id}"),
+                "source_evidence": crate::inference::extraction_evidence::source_observations_from_ocr("Reviewed release verification evidence and discussed a conditional rollout.", "Editor")}).to_string(),
             ..Default::default()
         }
     }
@@ -1283,10 +1284,39 @@ mod tests {
         let mut neighbor = inspector_memory("neighbor");
         neighbor.session_id = current.session_id.clone();
         neighbor.memory_context = "PRIVATE_NEIGHBOR_CONTEXT".into();
-        let repaired = derive_rebuild_memory_context(Some(&neighbor), &current, Some(&neighbor));
-        assert_eq!(repaired, current.clean_text);
+        let source = crate::memory_review::source::host_source(&current).unwrap().unwrap();
+        let repaired = derive_rebuild_memory_context(Some(&neighbor), &current, Some(&neighbor), &source);
+        assert_eq!(repaired, source.text);
         assert!(!repaired.contains("PRIVATE_"));
         assert!(!repaired.contains("INFERRED_"));
+    }
+
+    #[test]
+    fn manual_repair_does_not_use_compacted_generated_text_and_rejects_swept_source() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let state = inspector_state(dir.path());
+        let now = chrono::Utc::now().timestamp_millis();
+        let mut record = inspector_memory("source");
+        record.timestamp = now;
+        record.raw_evidence = "{}".into();
+        record.clean_text = "Generated summary: the release shipped.".into();
+        record.memory_context = "Some activity".into();
+        record.source_type = "screen".into();
+        runtime.block_on(state.store.add_batch_preserving_ids(&[record])).unwrap();
+        runtime.block_on(state.store.put_verbatim(&[crate::storage::VerbatimEntry { memory_id: "source".into(), text: "The actual source says do not ship the release.".into(), captured_at: now }])).unwrap();
+        let before = runtime.block_on(state.store.get_memory_by_id("source")).unwrap().unwrap();
+        let stamp = state.privacy_policy.snapshot().unwrap();
+        let (_, source) = runtime.block_on(crate::memory_review::source::resolve_state(&state, "source", &stamp, now)).unwrap().unwrap();
+        let candidate = derive_rebuild_memory_context(None, &before, None, &source);
+        assert_eq!(candidate, "The actual source says do not ship the release.");
+        let mut after = before.clone();
+        after.memory_context = candidate;
+        runtime.block_on(state.store.delete_all_verbatim()).unwrap();
+        assert!(!runtime.block_on(persist_quality_repair(&state, &before, after, &stamp, "test_repair", &source)).unwrap());
+        let current = runtime.block_on(state.store.get_memory_by_id("source")).unwrap().unwrap();
+        assert_eq!(current.memory_context, before.memory_context);
+        assert_eq!(current.clean_text, before.clean_text);
     }
 
     #[test]
@@ -1319,7 +1349,8 @@ mod tests {
                 &before,
                 candidate.clone(),
                 &stamp,
-                "test_repair"
+                "test_repair",
+                &crate::memory_review::source::host_source(&before).unwrap().unwrap(),
             ))
             .unwrap());
         let current = runtime
@@ -1336,7 +1367,8 @@ mod tests {
                 &before,
                 candidate,
                 &stamp,
-                "test_repair"
+                "test_repair",
+                &crate::memory_review::source::host_source(&before).unwrap().unwrap(),
             ))
             .unwrap());
         assert!(runtime
@@ -1372,7 +1404,8 @@ mod tests {
                 &before,
                 after.clone(),
                 &old_stamp,
-                "test_repair"
+                "test_repair",
+                &crate::memory_review::source::host_source(&before).unwrap().unwrap(),
             ))
             .unwrap());
         let stamp = state.privacy_policy.snapshot().unwrap();
@@ -1382,7 +1415,8 @@ mod tests {
                 &before,
                 after,
                 &stamp,
-                "test_repair"
+                "test_repair",
+                &crate::memory_review::source::host_source(&before).unwrap().unwrap(),
             ))
             .unwrap());
         let current = runtime

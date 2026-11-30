@@ -5,9 +5,9 @@
 //! enqueued on `AppState`. A background worker — pressure-gated and
 //! serialized through `AppState::model_pipeline_lock` — drains one job at a
 //! time, asks the local inference engine to **review** the record against its
-//! bounded evidence (clean_text capped, window_title, url, current
-//! memory_context, current display_summary and synthesis_branch as prior
-//! derived interpretations), checks structural tokens against source evidence and the
+//! bounded retained host quotes or currently permitted verbatim text. Prior
+//! generated descriptions are not sent as evidence. It checks structural tokens
+//! against the retained source and applies the
 //! narration filter, regenerates `display_summary`, re-derives the insight
 //! columns, recomputes the embedding_text, and writes the upgraded record
 //! back.
@@ -30,6 +30,7 @@ mod daily;
 mod inference_provider;
 mod jobs;
 mod pipeline;
+pub(crate) mod source;
 mod queue;
 mod repair_truncated;
 pub(crate) mod settings;
@@ -41,7 +42,7 @@ pub use daily::{
     DailyReviewSummary, DAILY_REVIEW_TICK_INTERVAL,
 };
 pub use inference_provider::InferenceReviewProvider;
-pub(crate) use pipeline::{append_review_history, refresh_review_vectors};
+pub(crate) use pipeline::{append_review_history, append_review_history_from_source, derive_source_insight, refresh_review_vectors};
 pub use pipeline::{
     review_one_memory, review_one_memory_with_mode, MemoryReviewOutcome, ReviewError, ReviewInput,
     ReviewProvider, ReviewWriteMode, ReviewedMemory, SameDayCandidate,

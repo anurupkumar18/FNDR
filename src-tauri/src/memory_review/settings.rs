@@ -56,8 +56,13 @@ pub async fn retry_failed_reviews(state: &AppState) -> Result<RetryReviewSummary
         },
         Ordering::Relaxed,
     );
+    let stamp = state.privacy_policy.snapshot()?;
+    let inputs = super::source::resolve_page(state, &rows, &stamp, now).await?;
     let started = std::time::Instant::now();
     for row in rows {
+        if !inputs.contains_key(&row.id) {
+            continue;
+        }
         if !crate::context_runtime::retrieve::memory_is_permitted(
             &row,
             &state.config.read().blocklist,
@@ -98,7 +103,7 @@ pub async fn retry_failed_reviews(state: &AppState) -> Result<RetryReviewSummary
             day_bucket: row.day_bucket,
             enqueued_at_ms: now,
         };
-        pipeline::review_one_memory_for_state(
+        let outcome = pipeline::review_one_memory_for_state(
             state,
             &state.store,
             &provider,
@@ -108,7 +113,9 @@ pub async fn retry_failed_reviews(state: &AppState) -> Result<RetryReviewSummary
             pipeline::ReviewWriteMode::ReviewedDaily,
         )
         .await?;
-        summary.processed += 1;
+        if !matches!(outcome, pipeline::MemoryReviewOutcome::Skipped { ref reason, .. } if reason != "no_content_change") {
+            summary.processed += 1;
+        }
     }
     Ok(summary)
 }
