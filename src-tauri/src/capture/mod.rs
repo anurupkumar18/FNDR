@@ -2498,7 +2498,7 @@ pub async fn run_capture_loop(state: Arc<AppState>) -> Result<(), Box<dyn std::e
             &app_name,
             app_context.bundle_id.as_deref(),
             app_context.document_path.as_deref(),
-            url.as_deref(),
+            unchanged_native_url(app_context.browser_url.as_deref(), url.as_deref()),
             &config.blocklist,
         )
         .await;
@@ -5090,6 +5090,10 @@ async fn persist_capture_merge(
     Ok(())
 }
 
+fn unchanged_native_url<'a>(original: Option<&str>, sanitized: Option<&'a str>) -> Option<&'a str> {
+    sanitized.filter(|value| original == Some(*value))
+}
+
 fn attach_native_observations(
     record: &mut MemoryRecord,
     targets: &[observed_targets::ObservedTarget],
@@ -7082,6 +7086,15 @@ mod tests {
     }
 
     #[test]
+    fn native_url_observation_requires_an_unchanged_captured_value() {
+        let original = "https://example.test/path?token=secret&view=detail";
+        let sanitized = strip_url_credentials(original);
+        assert!(unchanged_native_url(Some(original), Some(&sanitized)).is_none());
+        let clean = "https://example.test/path?view=detail";
+        assert_eq!(unchanged_native_url(Some(clean), Some(clean)), Some(clean));
+    }
+
+    #[test]
     fn strip_url_credentials_removes_credential_query_params_keeps_others() {
         assert_eq!(
             strip_url_credentials("https://example.com/path?api_key=xyz&foo=bar"),
@@ -7225,6 +7238,73 @@ mod tests {
                     before + 1
                 );
             });
+    }
+
+    #[test]
+    fn persisted_capture_merge_keeps_history_and_saturation_retains_incoming() {
+        fn logical_bytes(path: &std::path::Path) -> u64 {
+            std::fs::read_dir(path)
+                .ok()
+                .into_iter()
+                .flatten()
+                .filter_map(Result::ok)
+                .map(|entry| {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        logical_bytes(&path)
+                    } else {
+                        entry.metadata().map(|m| m.len()).unwrap_or(0)
+                    }
+                })
+                .sum()
+        }
+        let dir = tempfile::tempdir().expect("temporary store");
+        let store = Arc::new(crate::storage::Store::new(dir.path()).expect("store"));
+        let state_store =
+            Arc::new(crate::storage::StateStore::new(dir.path()).expect("state store"));
+        let graph = crate::graph::GraphStore::new(store.clone());
+        let state = AppState::new(
+            dir.path().to_path_buf(),
+            crate::config::Config::default(),
+            store.clone(),
+            state_store,
+            graph,
+            None,
+        );
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            let now = chrono::Utc::now().timestamp_millis();
+            let observation = |n: u128| {
+                let mut item = observed_targets::native_target(&uuid::Uuid::from_u128(n).to_string(), now + n as i64, None, Some("https://news.ycombinator.com"), None).unwrap().remove(0);
+                item.app_name = Some("Google Chrome".into());
+                item
+            };
+            let mut existing = merge_test_record("history-existing");
+            existing.timestamp = now;
+            existing.raw_evidence = json!({"observed_targets": (1..=31).map(observation).collect::<Vec<_>>(), "review_history": [{"at_ms":1,"previous":{"memory_context":"earlier"}}]}).to_string();
+            store.add_batch(&[existing.clone()]).await.unwrap();
+            let seed_bytes = logical_bytes(dir.path());
+            let mut incoming = merge_test_record("history-incoming");
+            incoming.timestamp = now + 1;
+            incoming.raw_evidence = json!({"observed_targets": [observation(32)]}).to_string();
+            let anchor = continuity_anchor_for_memory(&incoming).unwrap();
+            let mut continuity = HashMap::from([(anchor.clone(), existing.id.clone())]);
+            let merged = merge_or_append_memory_record(&state, &mut Vec::new(), &mut continuity, incoming, None, None).await.unwrap();
+            assert_eq!(merged.id, existing.id);
+            let raw = store.get_memory_by_id(&existing.id).await.unwrap().unwrap().raw_evidence;
+            let targets = observed_targets::read_observations(&raw).unwrap();
+            assert_eq!(targets.len(), 32);
+            assert_eq!(serde_json::from_str::<serde_json::Value>(&raw).unwrap()["review_history"].as_array().unwrap().len(), 1);
+            let merged_bytes = logical_bytes(dir.path());
+            let mut overflow = merge_test_record("history-overflow");
+            overflow.timestamp = now + 2;
+            overflow.raw_evidence = json!({"observed_targets": [observation(33)]}).to_string();
+            let result = merge_or_append_memory_record(&state, &mut Vec::new(), &mut continuity, overflow.clone(), None, None).await;
+            assert!(result.is_err());
+            store.add_batch(&[overflow.clone()]).await.unwrap();
+            assert!(store.get_memory_by_id(&existing.id).await.unwrap().is_some());
+            assert!(store.get_memory_by_id(&overflow.id).await.unwrap().is_some());
+            println!("synthetic persisted capture: parent counts 1 -> 1 -> 2; logical store bytes {seed_bytes} -> {merged_bytes} -> {}", logical_bytes(dir.path()));
+        });
     }
 
     fn assert_capture_keeps_agent_note_separate(persisted: bool, seed_anchor: bool) {
