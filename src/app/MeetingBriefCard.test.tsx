@@ -9,6 +9,7 @@ const ipc = vi.hoisted(() => ({
     calendarMeetingPrepState: vi.fn(),
     openCalendarPrivacySettings: vi.fn(),
     resolveWorkSet: vi.fn(),
+    listenPrivacyPolicyChanges: vi.fn(),
 }));
 vi.mock("@/shared/ipc/tauri", () => ipc);
 
@@ -25,7 +26,10 @@ const ready = (overrides: Partial<MeetingBrief> = {}): MeetingBrief => ({
 });
 
 describe("MeetingBriefCard", () => {
-    beforeEach(() => vi.clearAllMocks());
+    beforeEach(() => {
+        vi.clearAllMocks();
+        ipc.listenPrivacyPolicyChanges.mockResolvedValue(() => {});
+    });
     afterEach(cleanup);
 
     it("labels how soon a meeting starts", () => {
@@ -60,6 +64,42 @@ describe("MeetingBriefCard", () => {
         fireEvent.click(await screen.findByRole("button", { name: "Turn on meeting prep" }));
         expect(ipc.setCalendarMeetingPrep).toHaveBeenCalledWith(true);
         await waitFor(() => expect(screen.getByRole("heading", { name: "FNDR demo walkthrough" })).toBeTruthy());
+    });
+
+    it("labels scheduled context without implying attendance or confirmed project membership", async () => {
+        ipc.nextMeetingBrief.mockResolvedValue(ready({
+            window: { kind: "previous_scheduled_occurrence", fromMs: Date.now() - 86_400_000, throughMs: Date.now() },
+            observationsAreHeuristic: true,
+        }));
+        render(<MeetingBriefCard onOpenMemory={vi.fn()} />);
+        expect(await screen.findByText(/Since the previous scheduled occurrence/)).toBeTruthy();
+        expect(screen.getByText(/Attendance isn’t assumed/)).toBeTruthy();
+        expect(screen.getByText(/Potentially related observations/)).toBeTruthy();
+    });
+
+    it("clears a displayed brief on privacy change and rejects an older in-flight result", async () => {
+        let notify: (stamp: { session: string; generation: number }) => void = () => {};
+        ipc.listenPrivacyPolicyChanges.mockImplementation(async (handler) => { notify = handler; return () => {}; });
+        let finish: (brief: MeetingBrief) => void = () => {};
+        ipc.nextMeetingBrief.mockResolvedValueOnce(ready({ policyStamp: { session: "one", generation: 0 } }))
+            .mockImplementationOnce(() => new Promise<MeetingBrief>((resolve) => { finish = resolve; }))
+            .mockResolvedValue(ready({ state: "private", memories: [], policyStamp: { session: "one", generation: 2 } }));
+        render(<MeetingBriefCard onOpenMemory={vi.fn()} />);
+        await screen.findByRole("heading", { name: "FNDR demo walkthrough" });
+        const { act } = await import("@testing-library/react");
+        await act(async () => notify({ session: "one", generation: 1 }));
+        expect(screen.queryByRole("heading", { name: "FNDR demo walkthrough" })).toBeNull();
+        await act(async () => notify({ session: "one", generation: 2 }));
+        await act(async () => finish(ready({ title: "Stale private title", policyStamp: { session: "one", generation: 0 } })));
+        expect(screen.queryByText("Stale private title")).toBeNull();
+    });
+
+    it("offers recovery after a failed brief without retaining old content", async () => {
+        ipc.nextMeetingBrief.mockRejectedValueOnce(new Error("offline")).mockResolvedValue(ready());
+        render(<MeetingBriefCard onOpenMemory={vi.fn()} />);
+        expect(await screen.findByRole("alert")).toBeTruthy();
+        fireEvent.click(screen.getByRole("button", { name: "Try meeting prep again" }));
+        expect(await screen.findByRole("heading", { name: "FNDR demo walkthrough" })).toBeTruthy();
     });
 
     it("renders nothing without a meeting", async () => {

@@ -1,7 +1,9 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
     calendarMeetingPrepState,
     nextMeetingBrief,
+    listenPrivacyPolicyChanges,
+    type PrivacyPolicyStamp,
     openCalendarPrivacySettings,
     resolveWorkSet,
     setCalendarMeetingPrep,
@@ -49,25 +51,58 @@ function age(ms: number, now: number): string {
  * meeting in the next day it stays out of the way.
  */
 export function MeetingBriefCard({ onOpenMemory }: MeetingBriefCardProps) {
+    const request = useRef(0);
+    const policy = useRef<PrivacyPolicyStamp | undefined>(undefined);
     const [brief, setBrief] = useState<MeetingBrief | null>(null);
     const [now, setNow] = useState(() => Date.now());
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState<string | null>(null);
 
     const load = useCallback(async () => {
+        const id = ++request.current;
         try {
-            setBrief(await nextMeetingBrief());
+            const next = await nextMeetingBrief();
+            if (id !== request.current) return;
+            if (next.policyStamp && policy.current && (
+                next.policyStamp.session !== policy.current.session ||
+                next.policyStamp.generation !== policy.current.generation
+            )) return;
+            if (next.policyStamp) policy.current = next.policyStamp;
+            setBrief(next);
             setError(null);
         } catch {
+            if (id !== request.current) return;
+            setBrief(null);
             setError("The meeting brief couldn’t be loaded.");
         }
     }, []);
 
     useEffect(() => {
-        void load();
-        const refresh = window.setInterval(() => void load(), REFRESH_MS);
+        let disposed = false;
+        let unlisten: (() => void) | undefined;
+        let refresh: number | undefined;
+        void listenPrivacyPolicyChanges((stamp) => {
+            if (disposed) return;
+            const previous = policy.current;
+            if (previous?.session === stamp.session && previous.generation >= stamp.generation) return;
+            policy.current = stamp;
+            ++request.current;
+            setBrief(null);
+            setError(null);
+            void load();
+        }).then((dispose) => {
+            if (disposed) { dispose(); return; }
+            unlisten = dispose;
+            void load();
+            refresh = window.setInterval(() => void load(), REFRESH_MS);
+        }).catch(() => {
+            if (!disposed) setError("The meeting brief couldn’t be loaded.");
+        });
         const tick = window.setInterval(() => setNow(Date.now()), TICK_MS);
         return () => {
+            disposed = true;
+            ++request.current;
+            unlisten?.();
             window.clearInterval(refresh);
             window.clearInterval(tick);
         };
@@ -95,7 +130,14 @@ export function MeetingBriefCard({ onOpenMemory }: MeetingBriefCardProps) {
         if (state?.status === "granted") await load();
     };
 
-    if (!brief) return null;
+    if (!brief) return error ? (
+        <section className="meeting-brief" aria-label="Meeting prep">
+            <p role="alert" className="meeting-brief-error">{error}</p>
+            <div className="meeting-brief-actions">
+                <button type="button" onClick={() => void load()}>Try meeting prep again</button>
+            </div>
+        </section>
+    ) : null;
     if (brief.state === "private" || brief.state === "no_meeting") return null;
 
     if (brief.state === "off" || brief.state === "no_access") {
@@ -141,10 +183,17 @@ export function MeetingBriefCard({ onOpenMemory }: MeetingBriefCardProps) {
                 <span className="meeting-brief-when" role="status">{startsLabel(startsAt, now)}</span>
             </div>
 
+            {brief.window && <p className="meeting-brief-note">
+                {brief.window.kind === "previous_scheduled_occurrence"
+                    ? "Since the previous scheduled occurrence"
+                    : "Recent work"} · {new Date(brief.window.fromMs).toLocaleDateString(undefined, { month: "short", day: "numeric" })}
+                {brief.window.kind === "previous_scheduled_occurrence" && " · Attendance isn’t assumed"}
+            </p>}
             {brief.memories.length > 0 ? (
                 <>
                     <p className="meeting-brief-label">
-                        {brief.thread ? <>Related work · <strong>{brief.thread.title}</strong></> : "Related work"}
+                        {brief.observationsAreHeuristic ? "Potentially related observations" : "Related work"}
+                        {brief.thread && <> · <strong>{brief.thread.title}</strong></>}
                     </p>
                     <ul className="meeting-brief-list">
                         {brief.memories.map((memory) => (

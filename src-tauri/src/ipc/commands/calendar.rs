@@ -4,8 +4,8 @@
 
 use crate::context_runtime::{retrieve_search_results, RetrieveRequest};
 use crate::proactive_signals::calendar::{
-    calendars_to_read, next_event, CalendarSource, CalendarStatus, BRIEF_AHEAD_MS,
-    BRIEF_STARTED_MS,
+    brief_window, calendars_to_read, next_event, BriefWindow, CalendarSource, CalendarStatus,
+    BRIEF_AHEAD_MS, BRIEF_HISTORY_MS,
 };
 use crate::proactive_signals::eventkit::EventKitCalendar;
 use crate::proactive_signals::meeting_prep::related_thread;
@@ -70,13 +70,11 @@ pub async fn set_calendar_meeting_prep(
     enabled: bool,
 ) -> Result<CalendarPrepState, String> {
     let next = blocking(move || switch_calendar_prep(&EventKitCalendar, enabled)).await?;
-    let mut config = state.inner().config.write();
-    let previous = config.proactive_signals.calendar_meeting_prep;
-    config.proactive_signals.calendar_meeting_prep = next.enabled;
-    if let Err(err) = config.save() {
-        config.proactive_signals.calendar_meeting_prep = previous;
-        return Err(err.to_string());
-    }
+    state.update_privacy_config(|config| {
+        let changed = config.proactive_signals.calendar_meeting_prep != next.enabled;
+        config.proactive_signals.calendar_meeting_prep = next.enabled;
+        changed
+    })?;
     Ok(next)
 }
 
@@ -125,6 +123,9 @@ pub struct MeetingBrief {
     pub strong_match: bool,
     pub thread: Option<BriefThread>,
     pub memories: Vec<BriefMemory>,
+    pub window: Option<BriefWindow>,
+    pub observations_are_heuristic: bool,
+    pub policy_stamp: Option<crate::privacy::policy::PolicyStamp>,
 }
 
 impl MeetingBrief {
@@ -136,6 +137,9 @@ impl MeetingBrief {
             strong_match: false,
             thread: None,
             memories: Vec::new(),
+            window: None,
+            observations_are_heuristic: true,
+            policy_stamp: None,
         }
     }
 }
@@ -143,6 +147,7 @@ impl MeetingBrief {
 #[tauri::command]
 pub async fn next_meeting_brief(state: State<'_, Arc<AppState>>) -> Result<MeetingBrief, String> {
     let app = state.inner();
+    let policy_stamp = app.privacy_policy.snapshot()?;
     if app.is_incognito.load(Ordering::SeqCst) {
         return Ok(MeetingBrief::empty(BriefState::Private));
     }
@@ -165,23 +170,31 @@ pub async fn next_meeting_brief(state: State<'_, Arc<AppState>>) -> Result<Meeti
         let calendars = source.calendars()?;
         let ids = calendars_to_read(&calendars, &selected);
         if ids.is_empty() {
-            return Ok(Some(Vec::new()));
+            return Ok(Some(None));
         }
-        let events = source.events(&ids, now_ms - BRIEF_STARTED_MS, now_ms + BRIEF_AHEAD_MS)?;
-        Ok(Some(next_event(events, &ids, now_ms).into_iter().collect()))
+        let events = source.events(
+            &ids,
+            now_ms.saturating_sub(BRIEF_HISTORY_MS),
+            now_ms + BRIEF_AHEAD_MS,
+        )?;
+        let picked = next_event(events.clone(), &ids, now_ms).map(|event| {
+            let window = brief_window(&event, &events, now_ms);
+            (event, window)
+        });
+        Ok(Some(picked))
     })
     .await??;
     let Some(events) = event else {
         return Ok(MeetingBrief::empty(BriefState::NoAccess));
     };
-    let Some(event) = events.into_iter().next() else {
+    let Some((event, window)) = events else {
         return Ok(MeetingBrief::empty(BriefState::NoMeeting));
     };
     let title = event.title.clone().unwrap_or_default().trim().to_string();
 
     let request = RetrieveRequest {
         query: title.clone(),
-        time: None,
+        time: Some(format!("range:{}:{}", window.from_ms, window.through_ms)),
         app: None,
         limit: BRIEF_MEMORIES,
     };
@@ -192,37 +205,57 @@ pub async fn next_meeting_brief(state: State<'_, Arc<AppState>>) -> Result<Meeti
         key: thread.key,
         title: thread.title,
     });
-    let memories = if retrieved.strong_match {
-        results
-            .into_iter()
-            .take(BRIEF_MEMORIES)
-            .map(|hit| BriefMemory {
-                title: if hit.window_title.trim().is_empty() {
-                    hit.app_name.clone()
+    let mut memories = Vec::new();
+    if retrieved.strong_match {
+        for hit in results.into_iter().take(BRIEF_MEMORIES) {
+            let Some(record) = app
+                .store
+                .get_memory_by_id(&hit.id)
+                .await
+                .map_err(|error| error.to_string())?
+            else {
+                continue;
+            };
+            let permitted = {
+                let config = app.config.read();
+                crate::context_runtime::context_memory_is_visible(&record, &config.blocklist)
+            };
+            if !permitted
+                || record.timestamp < window.from_ms
+                || record.timestamp >= window.through_ms
+            {
+                continue;
+            }
+            // Generated summaries are orientation, never proof of completion,
+            // ownership or a decision. Show retained source text as an observation.
+            let snippet: String = record.clean_text.trim().chars().take(280).collect();
+            memories.push(BriefMemory {
+                title: if record.window_title.trim().is_empty() {
+                    record.app_name.clone()
                 } else {
-                    hit.window_title.clone()
+                    record.window_title.clone()
                 },
-                id: hit.id,
-                app_name: hit.app_name,
-                timestamp: hit.timestamp,
-                snippet: if hit.display_summary.trim().is_empty() {
-                    hit.snippet
-                } else {
-                    hit.display_summary
-                },
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
-    Ok(MeetingBrief {
+                id: record.id,
+                app_name: record.app_name,
+                timestamp: record.timestamp,
+                snippet,
+            });
+        }
+    }
+
+    let brief = MeetingBrief {
         state: BriefState::Ready,
         title: Some(title),
         starts_at: Some(event.starts_at),
         strong_match: retrieved.strong_match,
         thread,
         memories,
-    })
+        window: Some(window),
+        observations_are_heuristic: true,
+        policy_stamp: Some(policy_stamp.clone()),
+    };
+    app.privacy_policy
+        .publish_if_current(&policy_stamp, || brief)
 }
 
 /// Opens System Settings at Privacy and Security, Calendars.
