@@ -163,6 +163,9 @@ jobs:
             Capture and recall can be incomplete. Historical attribution,
             background-content privacy, overnight behavior, and broader meeting
             quality remain unqualified. Verify important results against sources.
+            A retained-vault audit failed 3 of 12 checks. Earlier keyboard repetition
+            remains unexplained, although current manual typing was reported normal.
+            [Known issues and evidence](https://github.com/anurupkumar18/FNDR/blob/${{ github.ref_name }}/docs/evidence/demo-ai-regressions-2026-11-30.md).
 
             1. Download the `.dmg` below and drag FNDR to Applications.
             2. Open FNDR and follow onboarding: it asks for Screen Recording
@@ -202,6 +205,9 @@ jobs:
             Capture and recall can be incomplete. Historical attribution,
             background-content privacy, overnight behavior, and broader meeting
             quality remain unqualified. Verify important results against sources.
+            A retained-vault audit failed 3 of 12 checks. Earlier keyboard repetition
+            remains unexplained, although current manual typing was reported normal.
+            [Known issues and evidence](https://github.com/anurupkumar18/FNDR/blob/${{ github.ref_name }}/docs/evidence/demo-ai-regressions-2026-11-30.md).
 
             1. Download the `.dmg` below and drag FNDR to Applications.
             2. Open FNDR. macOS will say it can't verify the developer, because
