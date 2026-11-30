@@ -151,6 +151,7 @@ export function MemoryCardsPanel({
         error: graphError,
         coverage: graphCoverage,
         privacyRevision: graphPrivacyRevision,
+        acceptPolicyStamp: acceptGraphPolicyStamp,
         load: loadGraph,
         fetchNodeDetail,
         fetchPath,
@@ -642,7 +643,8 @@ export function MemoryCardsPanel({
             if (request !== inspectorSeq.current) return;
             const seen = policyStamp.current;
             const stamp = inspector.policy_stamp;
-            if (!stamp || (seen && (stamp.session !== seen.session || stamp.generation < seen.generation))) return;
+            if (!stamp || !acceptGraphPolicyStamp(stamp)) return;
+            if (seen && (stamp.session !== seen.session || stamp.generation < seen.generation)) return;
             if (!seen || stamp.session !== seen.session || stamp.generation > seen.generation) policyStamp.current = stamp;
             setMemoryInspector(inspector);
         } catch {

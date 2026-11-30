@@ -70,6 +70,9 @@ export function useGraph() {
         return true;
     }, []);
 
+    const acceptPolicyStamp = useCallback((stamp: PrivacyPolicyStamp): boolean =>
+        valid({ value: null, policy_stamp: stamp, coverage: "incomplete" }, serial.current), [valid]);
+
     const load = useCallback(async (opts: LoadOpts) => {
         lastOptsRef.current = opts;
         const request = ++serial.current;
@@ -121,5 +124,5 @@ export function useGraph() {
         const result = await getGodNodes(k);
         return valid(result, request) ? result.value : null;
     }, [valid]);
-    return { subgraph, loading, error, coverage, privacyRevision, load, refresh, fetchNodeDetail, fetchPath, fetchGodNodes };
+    return { subgraph, loading, error, coverage, privacyRevision, acceptPolicyStamp, load, refresh, fetchNodeDetail, fetchPath, fetchGodNodes };
 }

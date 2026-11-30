@@ -510,6 +510,31 @@ describe("MemoryCardsPanel", () => {
         expect(screen.queryByLabelText("Review backlog counts")).toBeNull();
     });
 
+    it("retracts graph detail when an inspector response has a newer privacy stamp", async () => {
+        const node = { id: "old", node_type: "memory", label: "Old graph detail", confidence: 1, source_memory_ids: ["memory-1"], created_at: "2026-01-01", updated_at: "2026-01-01", stale: false, metadata: {} };
+        const stamp = (generation: number) => ({ session: "test", generation });
+        let resolveInspector!: (value: never) => void;
+        vi.mocked(listMemoryCards).mockResolvedValue([card(1)]);
+        vi.mocked(getFullGraph)
+            .mockResolvedValueOnce({ value: { nodes: [node], edges: [] }, policy_stamp: stamp(1), coverage: "incomplete" })
+            .mockResolvedValue({ value: { nodes: [node], edges: [] }, policy_stamp: stamp(2), coverage: "incomplete" });
+        vi.mocked(getNodeDetail).mockResolvedValue({ value: node, policy_stamp: stamp(1), coverage: "incomplete" });
+        vi.mocked(getMemoryDebugInspector).mockImplementation(() => new Promise((resolve) => { resolveInspector = resolve; }));
+        const { rerender } = render(<MemoryCardsPanel isVisible onClose={() => {}} appNames={["VS Code"]} feature="graph" />);
+        fireEvent.click(await screen.findByRole("button", { name: "Select Old graph detail" }));
+        expect(await screen.findByRole("complementary", { name: "Graph node detail" })).toHaveTextContent("Old graph detail");
+        await waitFor(() => expect(getMemoryDebugInspector).toHaveBeenCalledTimes(1));
+        resolveInspector({ memory_id: "memory-1", policy_stamp: stamp(2), review_backlog: { pending: 9, pending_visual_semantics: 0, review_failed: 0 }, raw_ocr_evidence: "{}" } as never);
+        await waitFor(() => expect(screen.queryByRole("complementary", { name: "Graph node detail" })).toBeNull());
+        expect(screen.queryByLabelText("Review backlog counts")).toBeNull();
+        rerender(<MemoryCardsPanel isVisible onClose={() => {}} appNames={["VS Code"]} feature="vault" />);
+        expect(await screen.findByRole("button", { name: "Open memory: Memory 1" })).toBeInTheDocument();
+        rerender(<MemoryCardsPanel isVisible onClose={() => {}} appNames={["VS Code"]} feature="graph" />);
+        expect(await screen.findByRole("button", { name: "Select Old graph detail" })).toBeInTheDocument();
+        expect(screen.queryByRole("complementary", { name: "Graph node detail" })).toBeNull();
+        expect(screen.queryByLabelText("Review backlog counts")).toBeNull();
+    });
+
     it("puts Connections and Excluded captures in the same overflow menu", async () => {
         vi.mocked(listMemoryCards).mockResolvedValue([card(1)]);
         vi.mocked(listNeedsSignalMemoryCards).mockResolvedValue([
