@@ -685,6 +685,39 @@ mod tests {
     }
 
     #[test]
+    fn parsed_app_filter_never_broadens_to_another_app() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let state = source_statement_test_state(dir.path());
+        let editor = source_statement_record("editor-release");
+        let mut browser = source_statement_record("browser-unrelated");
+        browser.app_name = "Chrome".into();
+        browser.window_title = "Grocery shopping".into();
+        browser.clean_text = "Vegetables and bread for dinner.".into();
+        browser.text = browser.clean_text.clone();
+        browser.snippet = browser.clean_text.clone();
+        browser.memory_context = browser.clean_text.clone();
+        runtime
+            .block_on(state.store.add_batch_preserving_ids(&[editor, browser]))
+            .unwrap();
+        let filtered = runtime
+            .block_on(retrieve(
+                &state,
+                &RetrieveRequest {
+                    query: "deployment checklist in Chrome".into(),
+                    limit: 10,
+                    ..Default::default()
+                },
+            ))
+            .unwrap();
+        assert_eq!(filtered.filters.app.as_deref(), Some("Chrome"));
+        assert!(filtered
+            .hits
+            .iter()
+            .all(|hit| hit.memory_id != "editor-release"));
+    }
+
+    #[test]
     fn search_rows_authorize_nested_links_without_changing_rank_or_storage() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let dir = tempfile::tempdir().unwrap();

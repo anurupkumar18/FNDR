@@ -194,23 +194,7 @@ fn requires_observation_filter(
     apps: &[String],
     now: chrono::DateTime<chrono::Local>,
 ) -> bool {
-    let text = query.trim();
-    let lower = text.to_lowercase();
-    if lower.starts_with("code:") || (text.starts_with('"') && text.ends_with('"')) {
-        return false;
-    }
-    let literal_file = [".pdf", ".md", ".txt", ".docx", ".png", ".jpg", ".mp4"]
-        .iter()
-        .any(|suffix| lower.ends_with(suffix));
-    let observed = [
-        " saw ", " seen ", " read ", " viewed ", " opened ", " from ", " on ", " last ",
-    ]
-    .iter()
-    .any(|word| format!(" {lower} ").contains(word));
-    if literal_file && !observed {
-        return false;
-    }
-    let parsed = crate::context_runtime::query_filters::parse_query_filters(text, now, apps);
+    let parsed = crate::context_runtime::query_filters::parse_query_filters(query, now, apps);
     parsed.time.is_some() || parsed.app.is_some()
 }
 

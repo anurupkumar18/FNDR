@@ -26,17 +26,48 @@ pub struct ParsedQuery {
     pub app: Option<String>,
 }
 
+/// A whole quoted query, code query, or unqualified filename is literal.
+/// Explicit observation language outside a filename still permits a time filter.
+pub fn literal_source_query(query: &str) -> bool {
+    let text = query.trim();
+    let lower = text.to_lowercase();
+    if lower.starts_with("code:") || (text.starts_with('"') && text.ends_with('"')) {
+        return true;
+    }
+    let literal_file = [".pdf", ".md", ".txt", ".docx", ".png", ".jpg", ".mp4"]
+        .iter()
+        .any(|suffix| lower.ends_with(suffix));
+    let padded = format!(" {lower} ");
+    let observed = [
+        " saw ", " seen ", " read ", " viewed ", " opened ", " from ", " on ", " last ",
+    ]
+    .iter()
+    .any(|word| padded.contains(word));
+    literal_file && !observed
+}
+
 pub fn parse_query_filters(
     query: &str,
     now: DateTime<Local>,
     known_apps: &[String],
 ) -> ParsedQuery {
     let mut spans: Vec<(usize, usize)> = Vec::new();
-
-    let time_found = find_time(query, now);
+    if literal_source_query(query) {
+        return ParsedQuery {
+            text: query.trim().to_string(),
+            time: None,
+            app: None,
+        };
+    }
+    // Preserve byte offsets while excluding quoted literals from inferred filters.
+    static QUOTED: Lazy<Regex> = Lazy::new(|| Regex::new(r#""[^"]*""#).expect("quoted literal"));
+    let masked = QUOTED.replace_all(query, |capture: &regex::Captures<'_>| {
+        " ".repeat(capture[0].len())
+    });
+    let time_found = find_time(&masked, now);
     // "notes on Monday" with the monday.com app stored: the same words read
     // as a day and an app. Read them as the day, and never cut them twice.
-    let app = find_app(query, known_apps, time_found.map(|(span, _)| span)).map(|(span, app)| {
+    let app = find_app(&masked, known_apps, time_found.map(|(span, _)| span)).map(|(span, app)| {
         spans.push(span);
         app
     });
@@ -545,6 +576,23 @@ mod tests {
             assert_eq!(parsed.app, None, "{query}");
             assert_eq!(parsed.text, query, "{query}");
         }
+    }
+
+    #[test]
+    fn quoted_and_literal_filenames_do_not_become_observation_dates() {
+        for query in [
+            "today.md",
+            "Tuesday report.pdf",
+            "\"Tuesday report.pdf\"",
+            "code: Tuesday in Chrome",
+        ] {
+            let parsed = parse(query);
+            assert_eq!(parsed.time, None, "{query}");
+            assert_eq!(parsed.app, None, "{query}");
+        }
+        let parsed = parse("I saw \"Tuesday report.pdf\" yesterday");
+        assert_eq!(parsed.time, Some(day_range(10, 2)));
+        assert_eq!(parsed.text, "I saw \"Tuesday report.pdf\"");
     }
 
     #[test]
