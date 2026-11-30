@@ -87,6 +87,8 @@ These carry an "Accepted" status line and still shape the code. They predate the
 
 | 2026-11-30 | Memory maintenance conditionally updates the observed source row, keeps prior derived history, and uses only same-record source grounding. | Upsert, read-check-write, global store lock, cross-memory synthesis and silently pruned history (rejected) | Kunj delegated engineering choices; team review not recorded | [ADR 046](../decisions/046-conditional-memory-review.md) |
 
+| 2026-11-30 | Pixel models and MTMD contexts have a lexical native owner; global close covers loading/live text and pixel owners, and explicit installs use a pinned matching 2B bundle while main-only text remains usable. | Leaked static native state; unsafe reclamation or exit bypass; mixing smaller context into ownership; forcing projector installation for text inference | Kunj delegated engineering choices; team review not recorded | [ADR 052](../decisions/052-owned-pixel-runtime.md) |
+
 ## Open: not decided, do not treat as agreed
 
 | Item | State | Where |

@@ -48,7 +48,13 @@ pub(super) fn shutdown_all() {
     for worker in &workers {
         worker.close();
     }
+    // Close both registries before waiting for either native owner. A pixel
+    // initialization in progress is registered before it allocates native state.
+    let pixels = super::image_semantics::pixel_worker::close_all();
     for worker in workers {
+        worker.shutdown();
+    }
+    for worker in pixels {
         worker.shutdown();
     }
 }

@@ -5,9 +5,20 @@ pub const MULTIMODAL_MODEL_QUANT: &str = "Q4_K_M";
 pub const MULTIMODAL_MODEL_ID: &str = "qwen3-vl-2b";
 pub const MULTIMODAL_MODEL_FILENAME: &str = "Qwen3VL-2B-Instruct-Q4_K_M.gguf";
 pub const MULTIMODAL_MODEL_DOWNLOAD_URL: &str =
-    "https://huggingface.co/Qwen/Qwen3-VL-2B-Instruct-GGUF/resolve/main/Qwen3VL-2B-Instruct-Q4_K_M.gguf";
-pub const MULTIMODAL_MODEL_SIZE_BYTES: u64 = 1_500_000_000;
-pub const MULTIMODAL_MODEL_RAM_GB: f32 = 3.5;
+    "https://huggingface.co/Qwen/Qwen3-VL-2B-Instruct-GGUF/resolve/52d6c8ffea26cc873ac5ad116f8631268d7eb503/Qwen3VL-2B-Instruct-Q4_K_M.gguf";
+pub const MULTIMODAL_MODEL_SIZE_BYTES: u64 = 1_107_409_952;
+pub const MULTIMODAL_MODEL_SHA256: &str =
+    "089d75c52f4b7ffc56ba998ffc50aae89fcafc755f9e7208aacca281dca6c2ae";
+pub const MULTIMODAL_PROJECTOR_FILENAME: &str = "mmproj-Qwen3VL-2B-Instruct-Q8_0.gguf";
+pub const MULTIMODAL_PROJECTOR_DOWNLOAD_URL: &str =
+    "https://huggingface.co/Qwen/Qwen3-VL-2B-Instruct-GGUF/resolve/52d6c8ffea26cc873ac5ad116f8631268d7eb503/mmproj-Qwen3VL-2B-Instruct-Q8_0.gguf";
+pub const MULTIMODAL_PROJECTOR_SHA256: &str =
+    "f9a68fabba69c3b81e153367b2c7521030b0fa8bb0de400c9599c8e6725f9c82";
+pub const MULTIMODAL_PROJECTOR_SIZE_BYTES: u64 = 445_053_216;
+// Planning estimate for the unchanged 32k pixel context. The isolated 224px
+// proof peaked near 5.5 decimal GB on a 48 GB host; concurrent text adds memory.
+// This is not qualification of the complete application on an 8 GB host.
+pub const MULTIMODAL_MODEL_RAM_GB: f32 = 6.0;
 
 /// Minimum on-disk size to accept as a real Qwen3-VL-2B GGUF (rejects LFS pointers).
 pub const QWEN3_VL_2B_MAIN_GGUF_MIN_BYTES: u64 = 900_000_000;

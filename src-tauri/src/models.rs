@@ -3,8 +3,9 @@ use crate::inference::model_config::{
     EMBEDDING_MODEL_DOWNLOAD_URL, EMBEDDING_MODEL_FILENAME, EMBEDDING_MODEL_SHA256,
     EMBEDDING_MODEL_SIZE_BYTES, EMBEDDING_TOKENIZER_DOWNLOAD_URL, EMBEDDING_TOKENIZER_FILENAME,
     EMBEDDING_TOKENIZER_SHA256, MULTIMODAL_MODEL_DOWNLOAD_URL, MULTIMODAL_MODEL_FILENAME,
-    MULTIMODAL_MODEL_ID, MULTIMODAL_MODEL_RAM_GB, MULTIMODAL_MODEL_SIZE_BYTES,
-    QWEN3_VL_2B_MAIN_GGUF_MIN_BYTES,
+    MULTIMODAL_MODEL_ID, MULTIMODAL_MODEL_RAM_GB, MULTIMODAL_MODEL_SHA256,
+    MULTIMODAL_MODEL_SIZE_BYTES, MULTIMODAL_PROJECTOR_DOWNLOAD_URL, MULTIMODAL_PROJECTOR_FILENAME,
+    MULTIMODAL_PROJECTOR_SHA256, MULTIMODAL_PROJECTOR_SIZE_BYTES, QWEN3_VL_2B_MAIN_GGUF_MIN_BYTES,
 };
 use serde::Deserialize;
 use std::collections::HashSet;
@@ -46,9 +47,9 @@ pub const MODEL_CATALOG: [ModelDefinition; 2] = [
     ModelDefinition {
         id: MULTIMODAL_MODEL_ID,
         name: "Qwen3-VL · 2B",
-        description: "Multimodal memory model for 8 GB M1 Mac. Reads screenshots, OCR text, and GUI context to create structured memory records.",
-        size_bytes: MULTIMODAL_MODEL_SIZE_BYTES,
-        size_label: "~1.5 GB",
+        description: "Local text and image understanding, including the matching image projector. Pixel memory use depends on context and other loaded models.",
+        size_bytes: MULTIMODAL_MODEL_SIZE_BYTES + MULTIMODAL_PROJECTOR_SIZE_BYTES,
+        size_label: "~1.6 GB",
         quality_label: "Excellent",
         speed_label: "Balanced",
         ram_gb: MULTIMODAL_MODEL_RAM_GB,
@@ -56,14 +57,18 @@ pub const MODEL_CATALOG: [ModelDefinition; 2] = [
         required: false,
         filename: MULTIMODAL_MODEL_FILENAME,
         download_url: MULTIMODAL_MODEL_DOWNLOAD_URL,
-        sha256: None,
-        extra_files: &[],
+        sha256: Some(MULTIMODAL_MODEL_SHA256),
+        extra_files: &[ExtraModelFile {
+            filename: MULTIMODAL_PROJECTOR_FILENAME,
+            download_url: MULTIMODAL_PROJECTOR_DOWNLOAD_URL,
+            sha256: Some(MULTIMODAL_PROJECTOR_SHA256),
+        }],
     },
     ModelDefinition {
         id: MINILM_EMBEDDER_MODEL_ID,
         name: "MiniLM · Search Embedder",
         description: "Required search embedding model (384-d). Capture stays paused until this model is installed.",
-        size_bytes: EMBEDDING_MODEL_SIZE_BYTES,
+        size_bytes: EMBEDDING_MODEL_SIZE_BYTES + 711_661,
         size_label: "~90 MB",
         quality_label: "Required",
         speed_label: "Fast",
@@ -210,7 +215,13 @@ pub fn candidate_model_dirs(app_data_dir: Option<&Path>) -> Vec<PathBuf> {
 }
 
 pub fn is_model_available(model_id: &str, app_data_dir: Option<&Path>) -> bool {
-    resolve_specific_model(model_id, app_data_dir).is_some()
+    // Existing main-only Qwen installs retain text inference and onboarding.
+    // Pixel readiness is a separate capability, not a loss of the text model.
+    if model_id == MULTIMODAL_MODEL_ID {
+        resolve_model(Some(model_id), app_data_dir).is_some()
+    } else {
+        resolve_specific_model(model_id, app_data_dir).is_some()
+    }
 }
 
 pub fn resolve_model(
@@ -242,10 +253,18 @@ fn resolve_specific_model(model_id: &str, app_data_dir: Option<&Path>) -> Option
     for dir in candidate_model_dirs(app_data_dir) {
         for search_dir in [dir.clone(), dir.join(model_id)] {
             let path = search_dir.join(definition.filename);
-            let extras_present = definition
-                .extra_files
-                .iter()
-                .all(|extra| search_dir.join(extra.filename).is_file());
+            let extras_present = if model_id == MULTIMODAL_MODEL_ID {
+                // Keep supported F16 and historical filename spellings usable.
+                // Availability means present; downloaded files are checksum-verified.
+                QWEN3_VL_2B_MMPROJ_FILENAMES
+                    .iter()
+                    .any(|name| search_dir.join(name).is_file())
+            } else {
+                definition
+                    .extra_files
+                    .iter()
+                    .all(|extra| search_dir.join(extra.filename).is_file())
+            };
             if path.is_file() && extras_present {
                 return Some(ResolvedModel { definition, path });
             }
@@ -407,11 +426,12 @@ mod tests {
         let model = model_by_id("qwen3-vl-2b");
         assert!(model.is_some(), "qwen3-vl-2b not in MODEL_CATALOG");
         let m = model.unwrap();
-        assert!(
-            m.ram_gb <= 4.0,
-            "Qwen3-VL-2B should be <= 4 GB RAM, got {}",
-            m.ram_gb
+        assert_eq!(m.ram_gb, MULTIMODAL_MODEL_RAM_GB);
+        assert_eq!(
+            m.size_bytes,
+            MULTIMODAL_MODEL_SIZE_BYTES + MULTIMODAL_PROJECTOR_SIZE_BYTES
         );
+        assert_eq!(m.extra_files[0].filename, MULTIMODAL_PROJECTOR_FILENAME);
         assert!(m.recommended, "Qwen3-VL-2B should be recommended");
         assert_eq!(m.filename, "Qwen3VL-2B-Instruct-Q4_K_M.gguf");
     }
@@ -469,8 +489,14 @@ mod tests {
     fn expected_sha256_lookup_covers_main_and_extra_files() {
         assert!(expected_sha256_for("minilm-l6-v2", "all-MiniLM-L6-v2.onnx").is_some());
         assert!(expected_sha256_for("minilm-l6-v2", "tokenizer.json").is_some());
-        // Qwen has no pinned digest yet; downloads must keep working without one.
-        assert!(expected_sha256_for("qwen3-vl-2b", "Qwen3VL-2B-Instruct-Q4_K_M.gguf").is_none());
+        assert_eq!(
+            expected_sha256_for("qwen3-vl-2b", "Qwen3VL-2B-Instruct-Q4_K_M.gguf"),
+            Some(MULTIMODAL_MODEL_SHA256)
+        );
+        assert_eq!(
+            expected_sha256_for("qwen3-vl-2b", MULTIMODAL_PROJECTOR_FILENAME),
+            Some(MULTIMODAL_PROJECTOR_SHA256)
+        );
         assert!(expected_sha256_for("unknown-model", "whatever.bin").is_none());
     }
 
@@ -499,6 +525,30 @@ mod tests {
         .expect_err("corrupted content must fail verification");
         assert!(err.contains("sha256"), "{err}");
         std::fs::remove_dir_all(temp_dir).unwrap();
+    }
+
+    #[test]
+    fn pixel_catalog_requires_matching_projector_but_text_resolution_does_not() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = models_dir(temp.path());
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join(MULTIMODAL_MODEL_FILENAME), b"synthetic weights").unwrap();
+        assert!(resolve_model(Some(MULTIMODAL_MODEL_ID), Some(temp.path())).is_some());
+        assert!(is_model_available(MULTIMODAL_MODEL_ID, Some(temp.path())));
+        assert!(!qwen3_vl_2b_fully_available(Some(temp.path())));
+        std::fs::write(
+            dir.join("mmproj-Qwen3VL-4B-Instruct-Q8_0.gguf"),
+            b"wrong family",
+        )
+        .unwrap();
+        assert!(is_model_available(MULTIMODAL_MODEL_ID, Some(temp.path())));
+        assert!(!qwen3_vl_2b_fully_available(Some(temp.path())));
+        for filename in QWEN3_VL_2B_MMPROJ_FILENAMES {
+            std::fs::write(dir.join(filename), b"synthetic projector").unwrap();
+            assert!(is_model_available(MULTIMODAL_MODEL_ID, Some(temp.path())));
+            assert!(qwen3_vl_2b_fully_available(Some(temp.path())));
+            std::fs::remove_file(dir.join(filename)).unwrap();
+        }
     }
 
     #[test]

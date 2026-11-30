@@ -70,7 +70,9 @@ pub use image_semantics::{
     SynthesizedVisionMemory,
 };
 
-/// Cancel and join every live local text owner, including replaced or loading
+pub(crate) use image_semantics::pixel_worker::unload_for_delete as unload_pixel_model_for_delete;
+
+/// Cancel and join every live local text and pixel owner, including replaced or loading
 /// models. Orderly app exit must call this before native process teardown.
 pub fn shutdown_local_models() {
     local_worker::shutdown_all();
