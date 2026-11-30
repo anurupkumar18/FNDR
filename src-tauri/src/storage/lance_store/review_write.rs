@@ -17,8 +17,12 @@ impl Store {
         let mut filters = vec!["is_soft_deleted = false".to_string()];
         // The pinned SQL planner parses the negated i64 minimum through f64.
         // Unbounded endpoints need no predicate and avoid that precision loss.
-        if start_ms != i64::MIN { filters.push(format!("timestamp >= {start_ms}")); }
-        if end_ms != i64::MAX { filters.push(format!("timestamp <= {end_ms}")); }
+        if start_ms != i64::MIN {
+            filters.push(format!("timestamp >= {start_ms}"));
+        }
+        if end_ms != i64::MAX {
+            filters.push(format!("timestamp <= {end_ms}"));
+        }
         let batches: Vec<RecordBatch> = self
             .table
             .query()
@@ -32,6 +36,77 @@ impl Store {
         Ok(batches.iter().flat_map(batch_to_memory_records).collect())
     }
 
+    /// Capture computes outside the writer gate. A competing source edit,
+    /// review or erasure rejects the merge before any child data is touched.
+    /// This serializes this Store's writers, not cross-table readers/crashes.
+    pub(crate) async fn replace_capture_if_unchanged(
+        &self,
+        before: &MemoryRecord,
+        after: &MemoryRecord,
+        incoming_text: &str,
+        may_publish: impl Fn() -> bool,
+        admit_verbatim: impl Fn(&MemoryRecord, &str, i64) -> Option<String>,
+    ) -> Result<bool, Box<dyn std::error::Error>> {
+        let normalized = normalize_record_for_index(after);
+        if !is_indexable_memory_record(&normalized) {
+            return Ok(false);
+        }
+        let _write = self.write_admission.lock().await;
+        if !may_publish() {
+            return Ok(false);
+        }
+        let Some((predicate, changes)) = self
+            .prepare_review_update_locked(before, &normalized)
+            .await?
+        else {
+            return Ok(false);
+        };
+        let existing_text = self.verbatim_entry_unchecked(&before.id).await?;
+        let retained_text = existing_text.as_ref().and_then(|entry| {
+            admit_verbatim(before, &entry.text, entry.captured_at)
+                .map(|text| (text, entry.captured_at))
+        });
+        let incoming = incoming_text.trim();
+        let combined = match retained_text.as_ref() {
+            Some((older, _)) if incoming.is_empty() || older.contains(incoming) => older.clone(),
+            Some((older, _)) => format!("{older}\n\n{incoming}"),
+            None => incoming.to_string(),
+        };
+        // One verbatim row cannot encode per-span ages. Keep the oldest age
+        // rather than renewing old retained words each time capture merges.
+        let captured_at = retained_text
+            .as_ref()
+            .map(|(_, at)| (*at).min(normalized.timestamp))
+            .unwrap_or(normalized.timestamp);
+        let next_text = admit_verbatim(&normalized, &combined, captured_at);
+        if !may_publish() {
+            return Ok(false);
+        }
+        // Remove stale derived indexes before publishing the changed parent.
+        // Logical writers cannot change the compared row while admitted.
+        self.delete_chunks_for_memories_locked(&[before.id.clone()])
+            .await?;
+        self.memories_v5_table
+            .delete(&format!("id = '{}'", sql_escape(&before.id)))
+            .await?;
+        if !self.apply_review_update_locked(predicate, changes).await? {
+            return Err("Capture merge source changed outside the admitted writer".into());
+        }
+        if existing_text.is_some() && retained_text.is_none() {
+            self.delete_verbatim_for_memories_locked(&[before.id.clone()])
+                .await?;
+        }
+        if let Some(text) = next_text.filter(|text| !text.trim().is_empty()) {
+            self.put_verbatim_locked(&[VerbatimEntry {
+                memory_id: normalized.id.clone(),
+                text,
+                captured_at,
+            }])
+            .await?;
+        }
+        Ok(true)
+    }
+
     /// One Lance UPDATE checks the observed row and changes only revised columns.
     /// It has no insert branch: deletion and competing edits win over stale review.
     pub(crate) async fn replace_review_if_unchanged(
@@ -39,11 +114,47 @@ impl Store {
         before: &MemoryRecord,
         after: &MemoryRecord,
     ) -> Result<bool, Box<dyn std::error::Error>> {
+        let _write = self.write_admission.lock().await;
+        self.replace_review_if_unchanged_locked(before, after).await
+    }
+
+    async fn replace_review_if_unchanged_locked(
+        &self,
+        before: &MemoryRecord,
+        after: &MemoryRecord,
+    ) -> Result<bool, Box<dyn std::error::Error>> {
+        let Some((predicate, changes)) = self.prepare_review_update_locked(before, after).await?
+        else {
+            return Ok(false);
+        };
+        self.apply_review_update_locked(predicate, changes).await
+    }
+
+    async fn prepare_review_update_locked(
+        &self,
+        before: &MemoryRecord,
+        after: &MemoryRecord,
+    ) -> Result<Option<(String, Vec<(String, String)>)>, Box<dyn std::error::Error>> {
         if before.id.is_empty() || before.id != after.id || before.is_soft_deleted {
             return Err("Invalid review memory identity".into());
         }
+        let batches: Vec<RecordBatch> = self
+            .table
+            .query()
+            .only_if(format!("id = '{}'", sql_escape(&before.id)))
+            .limit(1)
+            .execute()
+            .await?
+            .try_collect()
+            .await?;
+        let Some(actual) = batches.iter().find(|batch| batch.num_rows() > 0) else {
+            return Ok(None);
+        };
+        let Some(current) = batch_to_memory_records(actual).into_iter().next() else {
+            return Ok(None);
+        };
         let old = records_to_batch(&[before.clone()])?;
-        // Callers supply a complete derivative; re-normalizing here could alter source fields.
+        let observed = records_to_batch(&[current])?;
         let new = records_to_batch(&[after.clone()])?;
         let mut conditions = Vec::new();
         let mut changes = Vec::new();
@@ -53,13 +164,21 @@ impl Store {
             if matches!(name.as_str(), "last_accessed_at" | "decay_score") {
                 continue;
             }
-            let previous = old.column(index);
+            let expected = old.column(index);
             let next = new.column(index);
-            let changed = previous.to_data() != next.to_data();
+            let changed = expected.to_data() != next.to_data();
             // Unchanged vectors do not affect model input and are not overwritten.
             if !changed && matches!(field.data_type(), DataType::FixedSizeList(_, _)) {
                 continue;
             }
+            if expected.to_data() != observed.column(index).to_data() {
+                return Ok(None);
+            }
+            // Hydration supplies legacy fallbacks. Compare the caller's view,
+            // but predicate on real stored values and write only caller changes.
+            let previous = actual
+                .column_by_name(name)
+                .ok_or("Missing stored review column")?;
             conditions.push(if previous.is_null(0) {
                 format!("{name} IS NULL")
             } else if matches!(field.data_type(), DataType::List(_))
@@ -79,9 +198,17 @@ impl Store {
             }
         }
         if changes.is_empty() {
-            return Ok(false);
+            return Ok(None);
         }
-        let mut update = self.table.update().only_if(balanced_and(&conditions));
+        Ok(Some((balanced_and(&conditions), changes)))
+    }
+
+    async fn apply_review_update_locked(
+        &self,
+        predicate: String,
+        changes: Vec<(String, String)>,
+    ) -> Result<bool, Box<dyn std::error::Error>> {
+        let mut update = self.table.update().only_if(predicate);
         for (name, value) in changes {
             update = update.column(name, value);
         }
@@ -203,6 +330,189 @@ mod tests {
             .unwrap()
             .unwrap();
         (dir, store, before)
+    }
+
+    #[tokio::test]
+    async fn capture_merge_and_review_cannot_overwrite_each_others_history() {
+        let (_dir, store, before) = fixture().await;
+        let mut reviewed = before.clone();
+        reviewed.raw_evidence = r#"{"review_history":[{"previous":"retained"}]}"#.into();
+        let mut merged = before.clone();
+        merged
+            .clean_text
+            .push_str(" A later observation adds a regression case.");
+        let (review, capture) = tokio::join!(
+            store.replace_review_if_unchanged(&before, &reviewed),
+            store.replace_capture_if_unchanged(&before, &merged, "", || true, |_, _, _| None),
+        );
+        assert_ne!(
+            review.unwrap(),
+            capture.unwrap(),
+            "exactly one observed-row owner wins"
+        );
+        let row = store.get_memory_by_id(&before.id).await.unwrap().unwrap();
+        assert!(row.raw_evidence == reviewed.raw_evidence || row.clean_text == merged.clean_text);
+        assert_eq!(
+            store.table.count_rows(None).await.unwrap(),
+            1,
+            "successful merges retain card count"
+        );
+    }
+
+    #[tokio::test]
+    async fn capture_merge_does_not_recreate_forgotten_parent_or_swept_verbatim() {
+        let (_dir, store, before) = fixture().await;
+        store
+            .put_verbatim(&[VerbatimEntry {
+                memory_id: before.id.clone(),
+                text: "expired old words".into(),
+                captured_at: 1,
+            }])
+            .await
+            .unwrap();
+        store.delete_all_verbatim().await.unwrap();
+        let mut merged = before.clone();
+        merged.clean_text.push_str(" Fresh source observation.");
+        assert!(store
+            .replace_capture_if_unchanged(
+                &before,
+                &merged,
+                "new words",
+                || true,
+                |_, text, _| Some(text.to_string())
+            )
+            .await
+            .unwrap());
+        assert_eq!(
+            store
+                .verbatim_text_unchecked(&before.id)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("new words")
+        );
+        let observed = store.get_memory_by_id(&before.id).await.unwrap().unwrap();
+        store.delete_memory_by_id(&before.id).await.unwrap();
+        assert!(!store
+            .replace_capture_if_unchanged(
+                &observed,
+                &merged,
+                "old words",
+                || true,
+                |_, text, _| Some(text.to_string())
+            )
+            .await
+            .unwrap());
+        assert!(store.get_memory_by_id(&before.id).await.unwrap().is_none());
+        assert!(store
+            .verbatim_text_unchecked(&before.id)
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn capture_merge_keeps_oldest_verbatim_age_and_filters_expired_carry() {
+        let (_dir, store, before) = fixture().await;
+        store
+            .put_verbatim(&[VerbatimEntry {
+                memory_id: before.id.clone(),
+                text: "old words".into(),
+                captured_at: 10,
+            }])
+            .await
+            .unwrap();
+        let mut merged = before.clone();
+        merged.timestamp = 100;
+        merged.clean_text.push_str(" Another source observation.");
+        assert!(store
+            .replace_capture_if_unchanged(
+                &before,
+                &merged,
+                "new words",
+                || true,
+                |_, text, at| {
+                    assert!(at == 10 || at == 100);
+                    Some(text.to_string())
+                }
+            )
+            .await
+            .unwrap());
+        let entry = store
+            .verbatim_entry_unchecked(&before.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            entry.captured_at, 10,
+            "merge cannot renew carried source age"
+        );
+        let current = store.get_memory_by_id(&before.id).await.unwrap().unwrap();
+        let mut next = current.clone();
+        next.timestamp = 200;
+        next.clean_text.push_str(" Final source observation.");
+        assert!(store
+            .replace_capture_if_unchanged(
+                &current,
+                &next,
+                "fresh words",
+                || true,
+                |_, text, at| (at >= 100).then(|| text.to_string())
+            )
+            .await
+            .unwrap());
+        let entry = store
+            .verbatim_entry_unchecked(&before.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(entry.text, "fresh words");
+        assert_eq!(entry.captured_at, 200);
+    }
+
+    #[tokio::test]
+    async fn capture_conflict_and_revoked_admission_leave_child_data_untouched() {
+        let (_dir, store, before) = fixture().await;
+        store
+            .upsert_memory_chunks(&[MemoryChunkRecord {
+                id: "child".into(),
+                memory_id: before.id.clone(),
+                chunk_index: 0,
+                line_kind: "plain".into(),
+                text: "Original source chunk".into(),
+                embedding: vec![0.01; BGE_V5_DIMENSIONS],
+                created_at: 1,
+                app_name: before.app_name.clone(),
+                window_title: before.window_title.clone(),
+                day_bucket: String::new(),
+                content_hash: "original".into(),
+            }])
+            .await
+            .unwrap();
+        let mut after = before.clone();
+        after.clean_text.push_str(" New source words.");
+        assert!(!store
+            .replace_capture_if_unchanged(&before, &after, "", || false, |_, _, _| None)
+            .await
+            .unwrap());
+        assert_eq!(
+            store
+                .list_chunks_for_memory(&before.id)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(store
+            .replace_capture_if_unchanged(&before, &after, "", || true, |_, _, _| None)
+            .await
+            .unwrap());
+        assert!(store
+            .list_chunks_for_memory(&before.id)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(store.get_memory_by_id(&before.id).await.unwrap().is_some());
     }
 
     #[tokio::test]

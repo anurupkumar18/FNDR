@@ -174,6 +174,7 @@ const INDEX_NOISE_HOSTS: &[&str] = &[
 /// LanceDB-backed store for memory records.
 pub struct Store {
     data_dir: PathBuf,
+    write_admission: tokio::sync::Mutex<()>,
     table: Table,
     rows_since_fts_optimize: AtomicUsize,
     memories_v5_table: Table,
@@ -197,8 +198,8 @@ pub struct Store {
 
 mod arrow_and_filters;
 mod normalize_embed_migrate;
-mod schemas;
 mod review_write;
+mod schemas;
 mod text_kw;
 mod verbatim;
 
@@ -291,6 +292,7 @@ impl Store {
         Ok(Self {
             data_dir,
             table,
+            write_admission: tokio::sync::Mutex::new(()),
             rows_since_fts_optimize: AtomicUsize::new(0),
             memories_v5_table,
             memory_chunks_table,
@@ -1135,6 +1137,15 @@ impl Store {
         &self,
         records: &[MemoryRecord],
     ) -> Result<(), Box<dyn std::error::Error>> {
+        let _write = self.write_admission.lock().await;
+        self.replace_memories_preserving_chunks_locked(records)
+            .await
+    }
+
+    async fn replace_memories_preserving_chunks_locked(
+        &self,
+        records: &[MemoryRecord],
+    ) -> Result<(), Box<dyn std::error::Error>> {
         if records.is_empty() {
             return Ok(());
         }
@@ -1149,7 +1160,7 @@ impl Store {
             .map(|record| record.id.clone())
             .collect();
         if !forgotten.is_empty() {
-            self.delete_verbatim_for_memories(&forgotten).await?;
+            self.delete_verbatim_for_memories_locked(&forgotten).await?;
         }
         let normalized = records
             .iter()
@@ -1178,6 +1189,7 @@ impl Store {
         before: &MemoryRecord,
         after: &MemoryRecord,
     ) -> Result<bool, Box<dyn std::error::Error>> {
+        let _write = self.write_admission.lock().await;
         if before.id != after.id || before.id.trim().is_empty() {
             return Err("Invalid maintenance memory id".into());
         }
@@ -1294,6 +1306,7 @@ impl Store {
         &self,
         records: &[MemoryRecord],
     ) -> Result<(), Box<dyn std::error::Error>> {
+        let _write = self.write_admission.lock().await;
         if records.is_empty() {
             return Ok(());
         }
@@ -1312,6 +1325,7 @@ impl Store {
         &self,
         chunks: &[MemoryChunkRecord],
     ) -> Result<(), Box<dyn std::error::Error>> {
+        let _write = self.write_admission.lock().await;
         if chunks.is_empty() {
             return Ok(());
         }
@@ -1341,6 +1355,14 @@ impl Store {
     /// Delete child chunks for a bounded parent batch with one pair of count
     /// probes instead of repeating both probes for every parent.
     pub async fn delete_chunks_for_memories(
+        &self,
+        memory_ids: &[String],
+    ) -> Result<usize, Box<dyn std::error::Error>> {
+        let _write = self.write_admission.lock().await;
+        self.delete_chunks_for_memories_locked(memory_ids).await
+    }
+
+    async fn delete_chunks_for_memories_locked(
         &self,
         memory_ids: &[String],
     ) -> Result<usize, Box<dyn std::error::Error>> {
@@ -1453,6 +1475,14 @@ impl Store {
         &self,
         older_than_days: i64,
     ) -> Result<OptimizeStats, Box<dyn std::error::Error>> {
+        let _write = self.write_admission.lock().await;
+        self.compact_and_prune_locked(older_than_days).await
+    }
+
+    async fn compact_and_prune_locked(
+        &self,
+        older_than_days: i64,
+    ) -> Result<OptimizeStats, Box<dyn std::error::Error>> {
         self.table
             .optimize(OptimizeAction::Compact {
                 options: CompactionOptions::default(),
@@ -1487,7 +1517,8 @@ impl Store {
     /// Reclaim old versions of every table changed by a privacy erasure.
     /// The app data directory's instance lock makes immediate pruning safe.
     pub async fn compact_and_prune_erased_data(&self) -> Result<(), Box<dyn std::error::Error>> {
-        self.compact_and_prune(0).await?;
+        let _write = self.write_admission.lock().await;
+        self.compact_and_prune_locked(0).await?;
         for table in [
             &self.memories_v5_table,
             &self.memory_chunks_table,
@@ -1741,8 +1772,9 @@ impl Store {
         &self,
         records: &[MemoryRecord],
     ) -> Result<(), String> {
+        let _write = self.write_admission.lock().await;
         if records.is_empty() {
-            self.delete_all().await.map_err(|e| e.to_string())?;
+            self.delete_all_locked().await.map_err(|e| e.to_string())?;
             return Ok(());
         }
 
@@ -1908,6 +1940,14 @@ impl Store {
         &self,
         records: &[MemoryRecord],
     ) -> Result<(), Box<dyn std::error::Error>> {
+        let _write = self.write_admission.lock().await;
+        self.insert_memory_batch_locked(records).await
+    }
+
+    async fn insert_memory_batch_locked(
+        &self,
+        records: &[MemoryRecord],
+    ) -> Result<(), Box<dyn std::error::Error>> {
         if records.is_empty() {
             return Ok(());
         }
@@ -1929,6 +1969,7 @@ impl Store {
         &self,
         updates: &[(String, f32)],
     ) -> Result<(), Box<dyn std::error::Error>> {
+        let _write = self.write_admission.lock().await;
         for (id, new_decay) in updates {
             let escaped_id = sql_escape(id);
             self.table
@@ -1943,6 +1984,7 @@ impl Store {
 
     /// Touch accessed records: reset decay to 1.0 and update last_accessed_at.
     pub async fn touch_accessed(&self, ids: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+        let _write = self.write_admission.lock().await;
         let now_ms = chrono::Utc::now().timestamp_millis();
         for id in ids {
             let escaped_id = sql_escape(id);
@@ -1964,6 +2006,7 @@ impl Store {
         &self,
         domain: &str,
     ) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+        let _write = self.write_admission.lock().await;
         let escaped = sql_escape(&domain.to_lowercase());
         let filter = format!(
             "LOWER(window_title) LIKE '%{}%' OR LOWER(url) LIKE '%{}%'",
@@ -1972,9 +2015,10 @@ impl Store {
         let ids = self.memory_ids_for_filter(&filter).await?;
         self.table.delete(&filter).await?;
         for id in &ids {
-            self.delete_chunks_for_memory(id).await?;
+            self.delete_chunks_for_memories_locked(&[id.clone()])
+                .await?;
         }
-        self.delete_verbatim_for_memories(&ids).await?;
+        self.delete_verbatim_for_memories_locked(&ids).await?;
         Ok(ids)
     }
 
@@ -2038,13 +2082,21 @@ impl Store {
         &self,
         filter: &str,
     ) -> Result<(Vec<String>, usize), Box<dyn std::error::Error>> {
+        let _write = self.write_admission.lock().await;
+        self.delete_memories_matching_locked(filter).await
+    }
+
+    async fn delete_memories_matching_locked(
+        &self,
+        filter: &str,
+    ) -> Result<(Vec<String>, usize), Box<dyn std::error::Error>> {
         let ids = self.memory_ids_for_filter(filter).await?;
         if ids.is_empty() {
             return Ok((ids, 0));
         }
         self.table.delete(filter).await?;
-        let chunks = self.delete_chunks_for_memories(&ids).await?;
-        self.delete_verbatim_for_memories(&ids).await?;
+        let chunks = self.delete_chunks_for_memories_locked(&ids).await?;
+        self.delete_verbatim_for_memories_locked(&ids).await?;
         for id_batch in ids.chunks(128) {
             if let Some(v5_filter) = build_string_match_filter("id", id_batch) {
                 self.memories_v5_table.delete(&v5_filter).await?;
@@ -2678,12 +2730,17 @@ impl Store {
 
     /// Delete all records.
     pub async fn delete_all(&self) -> Result<(), Box<dyn std::error::Error>> {
+        let _write = self.write_admission.lock().await;
+        self.delete_all_locked().await
+    }
+
+    async fn delete_all_locked(&self) -> Result<(), Box<dyn std::error::Error>> {
         self.table.delete("id IS NOT NULL").await?;
         self.memories_v5_table.delete("id IS NOT NULL").await?;
         self.memory_chunks_table
             .delete("memory_id IS NOT NULL")
             .await?;
-        self.delete_all_verbatim().await?;
+        self.delete_all_verbatim_locked().await?;
         Ok(())
     }
 
@@ -2722,6 +2779,7 @@ impl Store {
     /// rows. Imported rows follow `import_retention_days` instead
     /// ([`Self::delete_imports_older_than`]), so this sweep never takes them.
     pub async fn delete_older_than(&self, days: u32) -> Result<usize, Box<dyn std::error::Error>> {
+        let _write = self.write_admission.lock().await;
         let cutoff = chrono::Utc::now() - chrono::Duration::days(days as i64);
         let cutoff_ms = cutoff.timestamp_millis();
         let filter = format!(
@@ -2732,8 +2790,8 @@ impl Store {
 
         // Count before deletion.
         let before = self.table.count_rows(None).await?;
-        self.delete_chunks_for_memories(&ids).await?;
-        self.delete_verbatim_for_memories(&ids).await?;
+        self.delete_chunks_for_memories_locked(&ids).await?;
+        self.delete_verbatim_for_memories_locked(&ids).await?;
         let graph_ids: Vec<String> = ids.iter().map(|id| format!("memory:{id}")).collect();
         for batch in graph_ids.chunks(128) {
             self.delete_graph_nodes(batch).await?;
@@ -2750,14 +2808,23 @@ impl Store {
         &self,
         memory_id: &str,
     ) -> Result<usize, Box<dyn std::error::Error>> {
+        let _write = self.write_admission.lock().await;
+        self.delete_memory_by_id_locked(memory_id).await
+    }
+
+    async fn delete_memory_by_id_locked(
+        &self,
+        memory_id: &str,
+    ) -> Result<usize, Box<dyn std::error::Error>> {
         let before = self.table.count_rows(None).await?;
         let id = sql_escape(memory_id);
         self.table.delete(&format!("id = '{id}'")).await?;
         self.memories_v5_table
             .delete(&format!("id = '{id}'"))
             .await?;
-        self.delete_chunks_for_memory(memory_id).await?;
-        self.delete_verbatim_for_memories(&[memory_id.to_string()])
+        self.delete_chunks_for_memories_locked(&[memory_id.to_string()])
+            .await?;
+        self.delete_verbatim_for_memories_locked(&[memory_id.to_string()])
             .await?;
         let after = self.table.count_rows(None).await?;
         Ok(before.saturating_sub(after))

@@ -136,12 +136,54 @@ pub async fn keep_batch(
 
 /// `keep_batch` for the live capture flush.
 pub async fn keep_flushed_batch(state: &AppState, records: &[MemoryRecord]) {
-    let config = state.config.read().clone();
-    let private = state.is_incognito.load(std::sync::atomic::Ordering::SeqCst);
-    match keep_batch(&state.store, records, &config, private).await {
-        Ok(_) => {}
-        Err(err) => tracing::warn!("Verbatim text not kept for a flushed batch: {err}"),
+    let Ok(stamp) = state.privacy_policy.snapshot() else {
+        return;
+    };
+    if keep_flushed_batch_at_policy(state, records, &stamp)
+        .await
+        .is_err()
+    {
+        tracing::warn!("Verbatim flush could not be retained");
     }
+}
+
+/// A flush carries this stamp across parent resolution and Store admission.
+/// The capture caller may supply an earlier capture/flush stamp as well.
+pub(crate) async fn keep_flushed_batch_at_policy(
+    state: &AppState,
+    records: &[MemoryRecord],
+    stamp: &crate::privacy::policy::PolicyStamp,
+) -> Result<usize, String> {
+    let entries = records
+        .iter()
+        .map(|record| VerbatimEntry {
+            memory_id: record.id.clone(),
+            text: source_text(record).to_string(),
+            captured_at: record.timestamp,
+        })
+        .collect::<Vec<_>>();
+    state
+        .store
+        .put_verbatim_if_admitted(&entries, |parent, entry| {
+            let config = state.config.read();
+            if !state.privacy_policy.is_current(stamp)
+                || chrono::Utc::now()
+                    .timestamp_millis()
+                    .saturating_sub(entry.captured_at)
+                    > i64::from(config.verbatim.retention_days) * 86_400_000
+            {
+                return None;
+            }
+            admit(
+                parent,
+                &entry.text,
+                &config,
+                state.is_incognito.load(std::sync::atomic::Ordering::SeqCst),
+            )
+            .ok()
+        })
+        .await
+        .map_err(|e| e.to_string())
 }
 
 /// The text a persisted memory holds now, read before a merge replaces its

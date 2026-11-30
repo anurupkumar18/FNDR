@@ -66,6 +66,56 @@ fn state(dir: &std::path::Path, config: Config) -> Arc<AppState> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn stale_flush_after_policy_aba_cannot_restore_swept_text() {
+    let dir = tempdir().unwrap();
+    let state = state(dir.path(), on());
+    let mut row = record("pending-flush", PAGE);
+    row.timestamp = chrono::Utc::now().timestamp_millis();
+    land(&state.store, &[row.clone()]).await;
+    let stamp = state.privacy_policy.snapshot().unwrap();
+    state.set_incognito(true);
+    state.store.delete_all_verbatim().await.unwrap();
+    state.set_incognito(false);
+    keep_flushed_batch_at_policy(&state, &[row], &stamp)
+        .await
+        .unwrap();
+    assert_eq!(state.store.verbatim_stats().await.unwrap().rows, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn live_flush_requires_current_parent_and_retained_capture_age() {
+    let dir = tempdir().unwrap();
+    let state = state(dir.path(), on());
+    let mut row = record("pending-flush", PAGE);
+    row.timestamp = chrono::Utc::now().timestamp_millis() - 40 * DAY;
+    land(&state.store, &[row.clone()]).await;
+    let stamp = state.privacy_policy.snapshot().unwrap();
+    keep_flushed_batch_at_policy(&state, &[row.clone()], &stamp)
+        .await
+        .unwrap();
+    assert_eq!(state.store.verbatim_stats().await.unwrap().rows, 0);
+    state.store.delete_memory_by_id(&row.id).await.unwrap();
+    row.timestamp = chrono::Utc::now().timestamp_millis();
+    keep_flushed_batch_at_policy(&state, &[row], &stamp)
+        .await
+        .unwrap();
+    assert_eq!(state.store.verbatim_stats().await.unwrap().rows, 0);
+    let mut fresh = record("fresh-flush", PAGE);
+    fresh.timestamp = chrono::Utc::now().timestamp_millis();
+    land(&state.store, &[fresh.clone()]).await;
+    assert_eq!(
+        keep_flushed_batch_at_policy(&state, &[fresh.clone()], &stamp)
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(text_of(&state.store, &fresh.id)
+        .await
+        .unwrap()
+        .contains("Phone:"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn the_store_drops_the_page_text_but_verbatim_keeps_it() {
     let (_dir, store) = store();
     let rec = record("m1", PAGE);
@@ -417,6 +467,11 @@ async fn measure_disk_growth() {
                 captured_at: NOW,
             })
             .collect();
+        let parents = entries
+            .iter()
+            .map(|entry| record(&entry.memory_id, &entry.text))
+            .collect::<Vec<_>>();
+        land(&store, &parents).await;
         store.put_verbatim(&entries).await.unwrap();
     }
     let stats = store.verbatim_stats().await.unwrap();
