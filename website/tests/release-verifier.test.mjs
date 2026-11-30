@@ -52,24 +52,32 @@ test('signing preflight selects only a verified configured or empty password', a
     const sig = Buffer.from('untrusted comment: signature\nsignature').toString('base64');
     const key = Buffer.from('untrusted comment: key\nkey').toString('base64');
     await writeFile(config, JSON.stringify({version:'0.5.1',plugins:{updater:{pubkey:key}}}));
-    await writeFile(signer, `#!/bin/sh\nif [ "$TEST_MODE" = timeout ]; then exec sleep 3; fi\nif [ "$TEST_MODE" = fail ]; then exit 1; fi\nif [ "$TEST_MODE" = empty ] && [ -n "$TAURI_SIGNING_PRIVATE_KEY_PASSWORD" ]; then exit 1; fi\nprintf '${sig}' > "$3.sig"\n`);
+    await writeFile(signer, `#!/bin/sh\nif [ "$TEST_MODE" = timeout ]; then exec sleep 3; fi\nif [ "$TEST_MODE" = fail ]; then echo "secret-sentinel Wrong password for that key" >&2; exit 1; fi\nif [ "$TEST_MODE" = decode ]; then echo "secret-sentinel failed to decode secret key" >&2; exit 1; fi\nif [ "$TEST_MODE" = empty ] && [ -n "$TAURI_SIGNING_PRIVATE_KEY_PASSWORD" ]; then exit 1; fi\nprintf '${sig}' > "$3.sig"\n`);
     await writeFile(verifier, '#!/bin/sh\n[ "$TEST_MODE" != wrongkey ]\n');
     await chmod(signer, 0o755);
     await chmod(verifier, 0o755);
-    const run = async (mode, timeout = '1000') => {
+    const run = async (mode, timeout = '1000', password = 'configured-fixture', executable = signer) => {
       await writeFile(output, '');
-      const result = spawnSync(process.execPath, [preflight, config, signer, timeout], {env:{...process.env,PATH:`${dir}:${process.env.PATH}`,GITHUB_OUTPUT:output,TAURI_SIGNING_PRIVATE_KEY:'fixture',TAURI_SIGNING_PRIVATE_KEY_PASSWORD:'configured-fixture',TEST_MODE:mode}});
-      return {status:result.status, output:await (await import('node:fs/promises')).readFile(output,'utf8')};
+      const result = spawnSync(process.execPath, [preflight, config, executable, timeout], {env:{...process.env,PATH:`${dir}:${process.env.PATH}`,GITHUB_OUTPUT:output,TAURI_SIGNING_PRIVATE_KEY:'fixture',TAURI_SIGNING_PRIVATE_KEY_PASSWORD:password,TEST_MODE:mode}});
+      return {status:result.status, output:await (await import('node:fs/promises')).readFile(output,'utf8'), logs: `${result.stdout ?? ''}${result.stderr ?? ''}`};
     };
-    assert.deepEqual(await run('configured'), {status:0,output:'mode=configured\n'});
-    assert.deepEqual(await run('empty'), {status:0,output:'mode=empty\n'});
-    for (const mode of ['fail','wrongkey']) {
+    assert.equal((await run('configured')).output, 'mode=configured\n');
+    assert.equal((await run('empty')).output, 'mode=empty\n');
+    for (const mode of ['fail','decode','wrongkey']) {
       const result = await run(mode);
       assert.notEqual(result.status, 0);
       assert.equal(result.output, '');
+      assert.ok(!result.logs.includes('secret-sentinel'));
+      assert.match(result.logs, mode === 'fail' ? /signer_password_rejected/ : mode === 'decode' ? /signer_key_decode_rejected/ : /verification_failed/);
     }
     const timeout = await run('timeout', '100');
     assert.notEqual(timeout.status, 0);
     assert.equal(timeout.output, '');
+    assert.match(timeout.logs, /code=timeout/);
+    const missing = await run('configured', '1000', 'configured-fixture', join(dir, 'missing'));
+    assert.match(missing.logs, /code=executor_missing/);
+    const skipped = await run('fail', '1000', '');
+    assert.match(skipped.logs, /same_candidate_skipped/);
+    assert.equal((skipped.logs.match(/signer_password_rejected/g) || []).length, 1);
   } finally { await rm(dir, {recursive:true,force:true}); }
 });
