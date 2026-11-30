@@ -98,7 +98,7 @@ pub fn parse_query_filters(
 /// A date in the subject may describe an event rather than capture time.
 fn is_observation_time(query: &str, (start, end): (usize, usize)) -> bool {
     static FUTURE_ACTION: Lazy<Regex> = Lazy::new(|| {
-        Regex::new(r"(?i)\b(?:will|shall|going to|want to|intend to|hope to|plan to|planning to|scheduled to)\s+(?:read|see|view|open|work|write|draft|send|say|capture|record)\b").expect("future action")
+        Regex::new(r"(?i)\b(?:will|shall|going to|want to|intend to|hope to|plan to|planning to|scheduled to)\s+(?:(?:probably|maybe|also|soon)\s+)?(?:read|see|view|open|work|write|draft|send|say|capture|record)\b").expect("future action")
     });
     static OBSERVED: Lazy<Regex> = Lazy::new(|| {
         Regex::new(r"(?i)\b(?:saw|seen|viewed|opened|worked|working|wrote|drafted|sent|said|captured|recorded)\b").expect("observation intent")
@@ -620,6 +620,8 @@ mod tests {
             "standup notes Saturday",
             "I will read Tuesday",
             "I want to read Tuesday",
+            "I will probably read Tuesday",
+            "I read next Tuesday",
             "read receipt Friday",
             "scheduled discussion from yesterday",
         ] {
