@@ -26,6 +26,8 @@ pub(crate) struct ObservedTarget {
 pub(crate) struct Target {
     pub kind: String,
     pub value: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_path: Option<String>,
 }
 
 fn valid_observation(item: &ObservedTarget) -> bool {
@@ -44,15 +46,22 @@ fn valid_observation(item: &ObservedTarget) -> bool {
     }
     match (item.acquisition.as_str(), item.target.kind.as_str()) {
         ("ax_document", "file_path") => {
-            let path = Path::new(&item.target.value);
-            path.is_absolute()
-                && !path
-                    .components()
-                    .any(|part| matches!(part, Component::ParentDir))
+            let valid_path = |value: &str| {
+                let path = Path::new(value);
+                value.len() <= 4096
+                    && !value.chars().any(char::is_control)
+                    && path.is_absolute()
+                    && !path
+                        .components()
+                        .any(|part| matches!(part, Component::ParentDir))
+            };
+            valid_path(&item.target.value)
+                && item.target.policy_path.as_deref().is_none_or(valid_path)
         }
         ("browser_native_url", "url") => url::Url::parse(&item.target.value).is_ok_and(|url| {
             matches!(url.scheme(), "http" | "https")
                 && url.host_str().is_some()
+                && item.target.policy_path.is_none()
                 && url.username().is_empty()
                 && url.password().is_none()
                 && super::strip_url_credentials(&item.target.value) == item.target.value
@@ -87,6 +96,7 @@ pub(crate) fn native_target(
         target: Target {
             kind: kind.into(),
             value: value.into(),
+            policy_path: None,
         },
         source_snapshot_id: source_snapshot_id.map(str::to_owned),
     };
@@ -128,6 +138,24 @@ pub(crate) fn read_observations(raw: &str) -> Result<Vec<ObservedTarget>, String
         return Err("Duplicate target observation identity.".into());
     }
     Ok(targets)
+}
+
+pub(crate) fn target_permitted(target: &Target, blocklist: &[String]) -> bool {
+    if target.kind == "file_path" && target.policy_path.is_none() {
+        return false;
+    }
+    !crate::privacy::Blocklist::is_context_blocked(Some(&target.value), None, blocklist)
+        && target.policy_path.as_deref().is_none_or(|path| {
+            !crate::privacy::Blocklist::is_context_blocked(Some(path), None, blocklist)
+        })
+}
+
+pub(crate) fn targets_permitted(raw: &str, blocklist: &[String]) -> bool {
+    read_observations(raw).is_ok_and(|targets| {
+        targets
+            .iter()
+            .all(|observation| target_permitted(&observation.target, blocklist))
+    })
 }
 
 pub(crate) fn merge_histories(existing: &str, incoming: &str) -> Result<Value, String> {
@@ -201,6 +229,31 @@ mod tests {
             None
         )
         .is_err());
+    }
+
+    #[test]
+    fn target_privacy_uses_current_blocklist_and_malformed_metadata_fails_closed() {
+        let mut observations = native_target(
+            &id(1),
+            100,
+            Some("/tmp/private-project/paper.pdf"),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(!targets_permitted(&json!({"observed_targets": observations}).to_string(), &[]));
+        observations[0].target.policy_path = Some("/tmp/private-project/paper.pdf".into());
+        let raw = json!({"observed_targets": observations}).to_string();
+        assert!(targets_permitted(&raw, &[]));
+        assert!(!targets_permitted(&raw, &["private-project".into()]));
+        let mut alias = native_target(&id(2), 100, Some("/tmp/alias.pdf"), None, None).unwrap();
+        alias[0].target.policy_path = Some("/tmp/private-project/paper.pdf".into());
+        assert!(!targets_permitted(
+            &json!({"observed_targets": alias}).to_string(),
+            &["private-project".into()]
+        ));
+        assert!(!targets_permitted(r#"{"observed_targets": [42]}"#, &[]));
+        assert!(targets_permitted("legacy unreadable evidence", &[]));
     }
 
     #[test]
