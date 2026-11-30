@@ -201,6 +201,7 @@ pub struct Store {
 mod arrow_and_filters;
 mod normalize_embed_migrate;
 mod review_write;
+mod projection_erasure;
 mod schemas;
 mod text_kw;
 mod verbatim;
@@ -1296,6 +1297,7 @@ impl Store {
             .collect();
         if !forgotten.is_empty() {
             self.remove_observations_for_parents(&forgotten).await?;
+            self.erase_memory_projections_locked(&forgotten).await?;
             self.delete_verbatim_for_memories_locked(&forgotten).await?;
         }
         let normalized = records
@@ -1664,6 +1666,13 @@ impl Store {
             &self.graph_nodes_table,
             &self.graph_edges_table,
             &self.tasks_table,
+            &self.activity_events_table,
+            &self.project_contexts_table,
+            &self.decision_ledger_table,
+            &self.context_packs_table,
+            &self.context_deltas_table,
+            &self.entity_aliases_table,
+            &self.knowledge_pages_table,
         ] {
             table
                 .optimize(OptimizeAction::Compact {
@@ -2151,6 +2160,7 @@ impl Store {
         );
         let ids = self.memory_ids_for_filter(&filter).await?;
         self.remove_observations_for_parents(&ids).await?;
+        self.erase_memory_projections_locked(&ids).await?;
         self.table.delete(&filter).await?;
         for id in &ids {
             self.delete_chunks_for_memories_locked(&[id.clone()])
@@ -2233,6 +2243,7 @@ impl Store {
             return Ok((ids, 0));
         }
         self.remove_observations_for_parents(&ids).await?;
+        self.erase_memory_projections_locked(&ids).await?;
         self.table.delete(filter).await?;
         let chunks = self.delete_chunks_for_memories_locked(&ids).await?;
         self.delete_verbatim_for_memories_locked(&ids).await?;
@@ -2875,6 +2886,7 @@ impl Store {
 
     async fn delete_all_locked(&self) -> Result<(), Box<dyn std::error::Error>> {
         self.clear_observation_index().await?;
+        self.clear_memory_projections_locked().await?;
         self.table.delete("id IS NOT NULL").await?;
         self.memories_v5_table.delete("id IS NOT NULL").await?;
         self.memory_chunks_table
@@ -2929,6 +2941,7 @@ impl Store {
         let ids = self.memory_ids_for_filter(&filter).await?;
 
         self.remove_observations_for_parents(&ids).await?;
+        self.erase_memory_projections_locked(&ids).await?;
         // Count before deletion.
         let before = self.table.count_rows(None).await?;
         self.delete_chunks_for_memories_locked(&ids).await?;
@@ -2959,7 +2972,11 @@ impl Store {
     ) -> Result<usize, Box<dyn std::error::Error>> {
         let before = self.table.count_rows(None).await?;
         let id = sql_escape(memory_id);
+        if self.table.count_rows(Some(format!("id = '{id}'"))).await? == 0 {
+            return Ok(0);
+        }
         self.remove_observations_for_parents(&[memory_id.to_string()]).await?;
+        self.erase_memory_projections_locked(&[memory_id.to_string()]).await?;
         self.table.delete(&format!("id = '{id}'")).await?;
         self.memories_v5_table
             .delete(&format!("id = '{id}'"))

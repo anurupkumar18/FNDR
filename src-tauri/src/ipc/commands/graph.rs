@@ -124,6 +124,7 @@ async fn commit_graph_updates_internal(
     if !bypass_resource_gate && !crate::system_resources::allows_graph_idle_commit(state.as_ref()) {
         return Ok(());
     }
+    let stamp = state.privacy_policy.snapshot()?;
     let pending: Vec<crate::PendingGraphUpdate> = {
         let mut q = state.pending_graph_updates.lock();
         std::mem::take(&mut *q)
@@ -146,9 +147,23 @@ async fn commit_graph_updates_internal(
     // Nodes are stored without a vector. Nothing searched node vectors (the
     // one reader, `search_graph`, had no caller), and embedding about four
     // nodes per capture took the shared embedder from search (2026-10-13).
+    let mut seen = std::collections::HashSet::new();
     for batch in pending.iter().chain(low_confidence.iter()) {
-        let is_low_confidence = batch.overall_confidence < 0.5;
-        for n in &batch.nodes {
+        if !seen.insert(batch.memory_id.clone()) {
+            continue;
+        }
+        let _write = state.store.source_projection_guard().await;
+        let Some(current) = crate::context_runtime::current_projection_source(
+            &state, &batch.memory_id, &stamp,
+        ).await? else {
+            continue;
+        };
+        // Queue payloads are hints only. Recompute from the exact current parent
+        // while deletion/replacement is excluded; never replay serialized nodes.
+        let normalized = crate::storage::normalize_record_for_index(&current);
+        let extracted = crate::capture::entity_extractor::extract(&normalized);
+        let is_low_confidence = extracted.overall_confidence < 0.5;
+        for n in &extracted.nodes {
             let mut node = n.clone();
             if is_low_confidence {
                 low_conf_nodes += 1;
@@ -161,7 +176,7 @@ async fn commit_graph_updates_internal(
             gs.upsert_node(&node).await.map_err(|e| e.to_string())?;
             merged_nodes += 1;
         }
-        for e in &batch.edges {
+        for e in &extracted.edges {
             if is_low_confidence {
                 low_conf_edges += 1;
             }
@@ -172,7 +187,15 @@ async fn commit_graph_updates_internal(
             merged_edges += 1;
         }
     }
-    let stale = gs.mark_stale(30).await.map_err(|e| e.to_string())?;
+    let stale = {
+        // mark_stale also rewrites nodes; serialize its read/modify/write with erasure.
+        let _write = state.store.source_projection_guard().await;
+        if state.privacy_policy.is_current(&stamp) {
+            gs.mark_stale(30).await.map_err(|e| e.to_string())?
+        } else {
+            0
+        }
+    };
     let elapsed_ms = t0.elapsed().as_millis() as u64;
     runtime_metrics::record_ms("graph.commit_ms", elapsed_ms);
     tracing::info!(
@@ -223,4 +246,46 @@ pub async fn backfill_graph_from_existing_memories(
         queued,
         low_confidence_queued,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::{MemoryRecord, StateStore, Store};
+
+    #[test]
+    fn queued_projection_reloads_sources_and_never_replays_missing_or_private_payloads() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::new(dir.path()).unwrap());
+        let state = Arc::new(AppState::new(dir.path().to_path_buf(), Default::default(),
+            store.clone(), Arc::new(StateStore::new(dir.path()).unwrap()),
+            crate::graph::GraphStore::new(store.clone()), None));
+        rt.block_on(async {
+            let record = |id: &str, project: &str| MemoryRecord {
+                id: id.into(), app_name: "Editor".into(), project: project.into(),
+                clean_text: "Reviewed deployment implementation and release checks".into(),
+                snippet: "Deployment checks".into(), ..Default::default()
+            };
+            let stale = record("current", "STALE_PROJECT");
+            let current = record("current", "CurrentProject");
+            let deleted = record("deleted", "PRIVATE_DELETED");
+            let mut private = record("private", "PRIVATE_BLOCKED");
+            private.app_name = "PrivateWorkspace".into();
+            store.add_batch_preserving_ids(&[current, deleted.clone(), private.clone()]).await.unwrap();
+            for row in [stale, deleted.clone(), private, record("missing", "PRIVATE_MISSING")] {
+                state.enqueue_graph_from_flushed_memory(&row);
+            }
+            store.delete_memory_by_id(&deleted.id).await.unwrap();
+            state.config.write().blocklist = vec!["privateworkspace".into()];
+            commit_graph_updates_now(state.clone()).await.unwrap();
+            let graph = GraphStore::new(store);
+            let nodes = graph.all_nodes().await.unwrap();
+            assert!(nodes.iter().any(|node| node.label == "CurrentProject"));
+            let json = serde_json::to_string(&nodes).unwrap();
+            assert!(!json.contains("STALE_PROJECT"));
+            assert!(!json.contains("PRIVATE_"));
+            assert!(nodes.iter().all(|node| node.source_memory_ids == ["current"]));
+        });
+    }
 }
