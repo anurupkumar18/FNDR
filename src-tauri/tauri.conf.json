@@ -30,7 +30,7 @@
     },
     "plugins": {
         "updater": {
-            "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEQ3MEU5QThBMDU2RDAzQkMKUldTOEEyMEZpcG9PMTRtRWluOEJCd1dmRW9jdjRwUk9yRWN1VFNiSCtLWVBTakFVWnpYdE9mcXcK",
+            "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDI2OUVFN0NFMTNFQkY4MkMKUldRcytPc1R6dWVlSnVGVVdQOEN1V1h3SjUxQlIzYnJ1bzlJU1NlWVBVc204MzZNSnNkcU04dTYK",
             "endpoints": [
                 "https://github.com/anurupkumar18/FNDR/releases/latest/download/latest.json"
             ]
