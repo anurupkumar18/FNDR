@@ -37,6 +37,7 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm test
+      - run: node --test website/tests/*.test.mjs
 
   build-release:
     name: Build and publish macOS release
