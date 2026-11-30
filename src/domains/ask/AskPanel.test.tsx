@@ -3,7 +3,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { AskPanel } from "./AskPanel";
 import { fndrAnswer, type ComposedAnswer, type MemoryCard } from "@/shared/ipc/tauri";
 
-vi.mock("@/shared/ipc/tauri", () => ({ fndrAnswer: vi.fn(), reopenMemory: vi.fn() }));
+vi.mock("@/shared/ipc/tauri", () => ({ fndrAnswer: vi.fn(), fndrAnswerStop: vi.fn().mockResolvedValue(undefined), listenPrivacyPolicyChanges: vi.fn().mockResolvedValue(() => {}), reopenMemory: vi.fn() }));
 
 const source: MemoryCard = {
     id: "demo-wed-chunking-paper",
@@ -52,7 +52,7 @@ describe("AskPanel", () => {
         expect(screen.getByText("First question")).toBeInTheDocument();
         expect(screen.getByText("Second question")).toBeInTheDocument();
         expect(screen.getByText("First grounded reply.")).toBeInTheDocument();
-        expect(screen.getByText("Each message searches local memories independently.")).toBeInTheDocument();
+        expect(screen.getByText("Follow-up questions can use the previous question’s topic.")).toBeInTheDocument();
     });
 
     it("starts a new chat without accepting a late reply from the previous one", async () => {

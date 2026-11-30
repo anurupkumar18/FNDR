@@ -1482,7 +1482,12 @@ export function createPreviewIpcHandler(): PreviewIpcHandler {
                 }
                 return `Preview-only summary for “${query}”: ${snippets.slice(0, 2).join(" ")}`;
             }
-            case "fndr_answer": {
+            case "fndr_answer_register":
+                return "preview-ticket";
+            case "fndr_answer_stop":
+                return null;
+            case "fndr_answer":
+            case "fndr_answer_run": {
                 const query = requiredString(payload, "query", command);
                 const hasPreviewEvidence = /accessibility|browser|contrast|design|fndr|home|keyboard|permission|preview|roadmap|ui|ux/i.test(query);
                 const matchingCards = hasPreviewEvidence
@@ -1506,6 +1511,7 @@ export function createPreviewIpcHandler(): PreviewIpcHandler {
                             reason: "No preview memory matched this question.",
                         },
                         surfacing_reasons: [],
+                        policy_stamp: { session: "preview", generation: 0 },
                     };
                     return refusal;
                 }
@@ -1523,6 +1529,8 @@ export function createPreviewIpcHandler(): PreviewIpcHandler {
                         urls: [],
                     },
                     cards,
+                    conversation_scope: { user_intent: query, app: null, time: null },
+                    policy_stamp: { session: "preview", generation: 0 },
                     verify_outcome: { kind: "grounded", confidence: 0.94 },
                     surfacing_reasons: cards.map((card) => ({
                         headline: `Matched ${card.title}`,

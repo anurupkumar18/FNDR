@@ -18,6 +18,7 @@ use tauri::Emitter;
 
 pub mod chunk_route;
 pub mod composer;
+pub mod answer_run;
 pub mod context_pack;
 pub mod entity_route;
 pub mod evidence_pack;
@@ -2700,6 +2701,7 @@ fn memory_to_evidence(record: &MemoryRecord, source_type: String) -> EvidenceRef
         snippet: trim_chars(&record.clean_text, 220),
         timestamp: record.timestamp,
         privacy_class: classify_privacy(record),
+        ..Default::default()
     }
 }
 
@@ -3344,6 +3346,17 @@ pub(crate) async fn retrieve_fused(
     time_filter: Option<&str>,
     app_filter: Option<&str>,
 ) -> FusedRetrieval {
+    retrieve_fused_controlled(state, query, limit, time_filter, app_filter, None).await
+}
+
+pub(crate) async fn retrieve_fused_controlled(
+    state: &AppState,
+    query: &str,
+    limit: usize,
+    time_filter: Option<&str>,
+    app_filter: Option<&str>,
+    control: Option<&crate::inference::InferenceRunControl>,
+) -> FusedRetrieval {
     let plan = query_plan::plan(query, &query_plan::PlanHints::default());
     let weights = context_pack::FusionWeights::for_intent(plan.intent);
 
@@ -3369,7 +3382,13 @@ pub(crate) async fn retrieve_fused(
     let search_config = state.config.read().search.clone().normalized();
     // A loaded local model widens short abstract queries before they are
     // embedded, as Search did before it moved onto `retrieve` (VS-25).
-    let expansion = crate::search::llm_query_expansion(inference.as_deref(), query).await;
+    let expansion = match (control, inference.as_deref()) {
+        (Some(control), Some(engine)) if crate::search::QueryProfile::from_query(query).is_abstract_concept_query() => {
+            engine.expand_search_query_controlled(query, control.clone()).await
+        }
+        (Some(_), _) => Vec::new(),
+        (None, _) => crate::search::llm_query_expansion(inference.as_deref(), query).await,
+    };
     let mut ctx = retrieval_routes::RouteCtx::new(&state.store, &search_config)
         .with_limits(
             limit.max(ROUTE_CANDIDATE_POOL),
@@ -3410,27 +3429,48 @@ pub async fn run_query(
     limit: usize,
     mode: ComposeMode,
 ) -> Result<context_pack::ComposedAnswer, String> {
+    run_query_controlled(state, query, query, limit, mode, None).await
+}
+
+pub(crate) async fn run_query_controlled(
+    state: &AppState,
+    question: &str,
+    retrieval_query: &str,
+    limit: usize,
+    mode: ComposeMode,
+    control: Option<&crate::inference::InferenceRunControl>,
+) -> Result<context_pack::ComposedAnswer, String> {
+    if let Some(control) = control {
+        control.check()?;
+    }
     // Through `retrieve`, so Ask reads time and app phrases as filters the
     // same way Search and agents do (VS-11).
     let request = RetrieveRequest {
-        query: query.to_string(),
+        query: retrieval_query.to_string(),
         limit,
         ..Default::default()
     };
     let (
         _,
         FusedRetrieval {
-            plan,
+            mut plan,
             weights,
             route_hits,
             fused,
             inference,
             ..
         },
-    ) = retrieve::retrieve_with_fused(state, &request).await;
+    ) = retrieve::retrieve_with_fused_controlled(state, &request, control).await;
+    if let Some(control) = control {
+        control.check()?;
+    }
+    plan.raw = question.to_string();
     let debug_trace = search_debug_trace(&plan, &route_hits, &fused, &weights);
     let blocklist = state.config.read().blocklist.clone();
     let evidence = evidence_pack::collect_evidence(&fused, &state.store, &blocklist).await;
+    if let Some(control) = control {
+        control.check()?;
+    }
     let outcome = verifier::verify(&plan, &fused, &evidence);
 
     let answer = match mode {
@@ -3447,13 +3487,15 @@ pub async fn run_query(
             }
         }
         ComposeMode::Answer => {
-            let mut answer = composer::compose_answer(
+            let mut answer = composer::compose_answer_controlled(
                 &plan,
                 &fused,
                 &evidence,
                 outcome,
                 inference.as_deref(),
                 &state.store,
+                control,
+                Some(retrieval_query),
             )
             .await;
             answer.debug_trace = Some(debug_trace);
@@ -3461,6 +3503,16 @@ pub async fn run_query(
         }
     };
 
+    if let Some(control) = control {
+        control.check()?;
+        let ids = fused.iter().map(|hit| hit.memory_id.clone()).collect::<Vec<_>>();
+        let records = state.store.get_memories_by_ids(&ids).await.map_err(|error| error.to_string())?;
+        let blocklist = state.config.read().blocklist.clone();
+        if ids.iter().any(|id| records.get(id).is_none_or(|record| !retrieve::memory_is_visible(record, &blocklist))) {
+            return Err("The answer's sources are no longer available.".into());
+        }
+        control.check()?;
+    }
     Ok(answer)
 }
 

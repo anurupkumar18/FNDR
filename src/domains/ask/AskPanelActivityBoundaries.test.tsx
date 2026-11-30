@@ -3,7 +3,7 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { AskPanel } from "./AskPanel";
 import { fndrAnswer, type ComposedAnswer } from "@/shared/ipc/tauri";
 
-vi.mock("@/shared/ipc/tauri", () => ({ fndrAnswer: vi.fn() }));
+vi.mock("@/shared/ipc/tauri", () => ({ fndrAnswer: vi.fn(), fndrAnswerStop: vi.fn().mockResolvedValue(undefined), listenPrivacyPolicyChanges: vi.fn().mockResolvedValue(() => {}) }));
 
 const QUESTION_SECRET = "what did legal say about project nightingale";
 const ANSWER_SECRET = "Legal approved the nightingale acquisition on Tuesday";
@@ -113,7 +113,7 @@ describe("AskPanel activity boundaries", () => {
         ask("first question");
         ask("second question");
         expect(fndrAnswer).toHaveBeenCalledTimes(1);
-        fireEvent.click(screen.getByRole("button", { name: "Stop waiting" }));
+        fireEvent.click(screen.getByRole("button", { name: "Stop" }));
         ask("second question");
         await act(async () => {
             first.resolve(answer("stale answer"));

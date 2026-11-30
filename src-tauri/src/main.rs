@@ -844,6 +844,9 @@ fn main() {
             // FNDR agentic-graph-rag namespace (Phase 4)
             ipc::commands::retrieval::fndr_search,
             ipc::commands::retrieval::fndr_answer,
+            ipc::commands::retrieval::fndr_answer_register,
+            ipc::commands::retrieval::fndr_answer_run,
+            ipc::commands::retrieval::fndr_answer_stop,
             ipc::commands::retrieval::fndr_build_context_pack,
             ipc::commands::retrieval::fndr_get_related_memories,
             ipc::commands::retrieval::fndr_get_memory_source_statements,

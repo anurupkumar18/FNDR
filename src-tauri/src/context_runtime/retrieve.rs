@@ -422,27 +422,37 @@ pub(crate) async fn retrieve_with_fused(
     state: &AppState,
     request: &RetrieveRequest,
 ) -> (RetrieveResult, FusedRetrieval) {
+    retrieve_with_fused_controlled(state, request, None).await
+}
+
+pub(crate) async fn retrieve_with_fused_controlled(
+    state: &AppState,
+    request: &RetrieveRequest,
+    control: Option<&crate::inference::InferenceRunControl>,
+) -> (RetrieveResult, FusedRetrieval) {
     let limit = request.limit.max(1);
     let (filters, words_without_phrases) = read_filters(state, request).await;
-    let mut retrieval = retrieve_fused(
+    let mut retrieval = super::retrieve_fused_controlled(
         state,
         &filters.query,
         limit,
         filters.time.as_deref(),
         filters.app.as_deref(),
+        control,
     )
     .await;
     let parsed_filter = (request.time.is_none() && filters.time.is_some())
         || (request.app.is_none() && filters.app.is_some());
-    let filters = if retrieval.fused.is_empty() && parsed_filter {
+    let filters = if retrieval.fused.is_empty() && parsed_filter && control.is_none_or(|c| c.check().is_ok()) {
         // A phrase we read as a filter matched nothing: search everything
         // with the words as typed rather than show an empty page.
-        retrieval = retrieve_fused(
+        retrieval = super::retrieve_fused_controlled(
             state,
             &request.query,
             limit,
             request.time.as_deref(),
             request.app.as_deref(),
+            control,
         )
         .await;
         RetrieveFilters {

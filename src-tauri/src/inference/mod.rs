@@ -883,9 +883,27 @@ struct TokenUsage {
 }
 
 #[derive(Clone)]
-struct InferenceRunControl {
-    cancelled: Arc<AtomicBool>,
-    deadline: Instant,
+pub(crate) struct InferenceRunControl {
+    pub cancelled: Arc<AtomicBool>,
+    pub deadline: Instant,
+}
+
+impl InferenceRunControl {
+    pub fn check(&self) -> Result<(), String> {
+        if self.cancelled.load(Ordering::SeqCst) {
+            Err("Answer stopped.".into())
+        } else if Instant::now() >= self.deadline {
+            Err("Answer timed out.".into())
+        } else {
+            Ok(())
+        }
+    }
+
+    pub async fn until_stopped(&self) {
+        while self.check().is_ok() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
 }
 
 struct KvCacheClearGuard<'guard, 'context> {
@@ -1257,6 +1275,25 @@ impl InferenceEngine {
 
     /// Answer contextual questions using retrieved memories (RAG)
     pub async fn answer(&self, question: &str, context_str: &str) -> String {
+        self.answer_with_control(question, context_str, None).await
+    }
+
+    pub(crate) async fn answer_controlled(
+        &self,
+        question: &str,
+        context_str: &str,
+        control: InferenceRunControl,
+    ) -> String {
+        self.answer_with_control(question, context_str, Some(control)).await
+    }
+
+    async fn answer_with_control(
+        &self,
+        question: &str,
+        context_str: &str,
+        control: Option<InferenceRunControl>,
+    ) -> String {
+        if inference_should_stop(control.as_ref()) { return String::new(); }
         let prompt = match self.build_prompt(
             &prompts::answer_system(),
             &format!(
@@ -1275,18 +1312,23 @@ impl InferenceEngine {
             }
         };
 
-        let (raw, backend) = self
-            .complete_task_with_backend("answer", &prompt, 150)
-            .await;
+        let (raw, backend) = crate::telemetry::llm_trace::with_task(
+            "answer", prompts::LLM_PROMPT_VERSION,
+            self.complete_with_control_backend(&prompt, 150, control.clone(), false),
+        ).await;
+        if inference_should_stop(control.as_ref()) { return String::new(); }
         let mut answer = crate::summariser::sentences::complete_sentences(raw.trim(), 3);
         if answer.is_empty()
             && backend == foundation::Backend::AppleFoundation
             && self.model.is_some()
         {
-            let raw = self.complete_task_local("answer", &prompt, 150).await;
+            let raw = crate::telemetry::llm_trace::with_task(
+                "answer", prompts::LLM_PROMPT_VERSION,
+                self.complete_with_control_backend(&prompt, 150, control.clone(), true),
+            ).await.0;
             answer = crate::summariser::sentences::complete_sentences(raw.trim(), 3);
         }
-        answer
+        if inference_should_stop(control.as_ref()) { String::new() } else { answer }
     }
 
     /// Score an output against a caller-supplied rubric. Evals only; kept apart
@@ -1350,11 +1392,18 @@ impl InferenceEngine {
     ///
     /// Budget: ~80 tokens, deterministic-ish (small model).
     pub async fn expand_search_query(&self, query: &str) -> Vec<String> {
+        self.expand_search_query_controlled(query, InferenceRunControl {
+            cancelled: Arc::new(AtomicBool::new(false)),
+            deadline: Instant::now() + Duration::from_millis(600),
+        }).await
+    }
+
+    pub(crate) async fn expand_search_query_controlled(&self, query: &str, mut control: InferenceRunControl) -> Vec<String> {
         let q = query.trim();
-        if q.is_empty() {
+        if q.is_empty() || inference_should_stop(Some(&control)) {
             return Vec::new();
         }
-        let deadline = Instant::now() + Duration::from_millis(600);
+        control.deadline = control.deadline.min(Instant::now() + Duration::from_millis(600));
         let prompt = match self.build_prompt(
             prompts::QUERY_EXPANSION_SYSTEM,
             &format!(
@@ -1373,10 +1422,7 @@ impl InferenceEngine {
             self.complete_with_control(
                 &prompt,
                 80,
-                Some(InferenceRunControl {
-                    cancelled: Arc::new(AtomicBool::new(false)),
-                    deadline,
-                }),
+                Some(control),
             ),
         )
         .await;

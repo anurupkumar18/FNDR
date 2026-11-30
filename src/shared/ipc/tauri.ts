@@ -247,6 +247,18 @@ export type VerifyOutcome =
     | { kind: "partial_answer"; missing: string[] }
     | { kind: "not_enough_evidence"; reason: string };
 
+export interface PrivacyPolicyStamp { session: string; generation: number }
+
+export function listenPrivacyPolicyChanges(handler: (stamp: PrivacyPolicyStamp) => void): Promise<() => void> {
+    return listen<PrivacyPolicyStamp>("privacy-policy-changed", (event) => handler(event.payload));
+}
+
+export interface ConversationScope {
+    user_intent: string;
+    app: string | null;
+    time: string | null;
+}
+
 export interface ComposedAnswer {
     query: string;
     answer: string;
@@ -255,6 +267,8 @@ export interface ComposedAnswer {
     verify_outcome: VerifyOutcome;
     surfacing_reasons: SurfacingReason[];
     debug_trace?: unknown;
+    conversation_scope?: ConversationScope | null;
+    policy_stamp?: PrivacyPolicyStamp;
 }
 
 export interface FndrSearchResponse {
@@ -266,8 +280,28 @@ export async function fndrSearch(query: string, limit?: number): Promise<FndrSea
     return invoke("fndr_search", { query, limit });
 }
 
-export async function fndrAnswer(query: string, limit?: number): Promise<ComposedAnswer> {
-    return invoke("fndr_answer", { query, limit });
+export async function fndrAnswer(query: string, limit?: number, options?: {
+    chat_id: string;
+    run_id: string;
+    scope?: ConversationScope;
+    isCurrent?: () => boolean;
+    ready?: Promise<void>;
+}): Promise<ComposedAnswer> {
+    if (!options) return invoke("fndr_answer", { query, limit });
+    await options.ready;
+    if (options.isCurrent && !options.isCurrent()) throw new Error("Answer stopped.");
+    const ticket = await invoke<string>("fndr_answer_register", { chatId: options.chat_id, runId: options.run_id });
+    if (options.isCurrent && !options.isCurrent()) {
+        await fndrAnswerStop(options.chat_id, options.run_id);
+        throw new Error("Answer stopped.");
+    }
+    const answer = await invoke<ComposedAnswer>("fndr_answer_run", { query, limit, chatId: options.chat_id, runId: options.run_id, ticket, scope: options.scope });
+    if (!answer.policy_stamp) throw new Error("Answer privacy status unavailable.");
+    return answer;
+}
+
+export async function fndrAnswerStop(chatId: string, runId: string): Promise<void> {
+    return invoke("fndr_answer_stop", { chatId, runId });
 }
 
 export async function fndrBuildContextPack(args: {
@@ -377,6 +411,9 @@ export interface MeetingBriefMemory {
 
 /** The next calendar meeting and what FNDR remembers that bears on it. */
 export interface MeetingBrief {
+    policyStamp?: PrivacyPolicyStamp;
+    window?: { kind: "previous_scheduled_occurrence" | "recent"; fromMs: number; throughMs: number };
+    observationsAreHeuristic?: boolean;
     state: MeetingBriefState;
     title: string | null;
     startsAt: number | null;
