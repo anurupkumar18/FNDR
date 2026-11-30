@@ -90,6 +90,7 @@ pub struct BriefMemory {
     pub snippet: String,
     pub source_category: SourceCategory,
     pub source_line: u32,
+    pub source_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -240,6 +241,8 @@ pub async fn next_meeting_brief(state: State<'_, Arc<AppState>>) -> Result<Meeti
                 snippet: observation.quote,
                 source_category: observation.category,
                 source_line: observation.line,
+                source_sha256: (!observation.source_sha256.is_empty())
+                    .then_some(observation.source_sha256),
             });
             if memories.len() >= BRIEF_MEMORIES {
                 break;

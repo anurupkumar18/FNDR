@@ -419,6 +419,7 @@ export interface MeetingBriefMemory {
     snippet: string;
     sourceCategory?: "recorded" | "pending" | "complete" | "captured_text";
     sourceLine?: number;
+    sourceSha256?: string | null;
 }
 
 /** The next calendar meeting and what FNDR remembers that bears on it. */

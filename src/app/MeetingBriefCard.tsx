@@ -199,14 +199,14 @@ export function MeetingBriefCard({ onOpenMemory }: MeetingBriefCardProps) {
                     {mixedStatuses && <p className="meeting-brief-note">Current status is unclear; these sources may refer to different items or times.</p>}
                     <ul className="meeting-brief-list">
                         {brief.memories.map((memory) => (
-                            <li key={`${memory.id}-${memory.sourceLine ?? 0}-${memory.snippet}`}>
+                            <li key={`${memory.id}-${memory.sourceSha256 ?? "capture"}-${memory.sourceLine ?? 0}-${memory.snippet}`}>
                                 <button type="button" onClick={() => onOpenMemory(memory.id)} aria-label={`Open memory: ${memory.title}`}>
                                     <span className="meeting-brief-row-top">
                                         <span className="meeting-brief-app">{memory.appName}{memory.sourceCategory && <> · {memory.sourceCategory === "pending" ? "Source says pending" : memory.sourceCategory === "complete" ? "Source says complete" : memory.sourceCategory === "captured_text" ? "Captured text; may contain errors" : "Source recorded"}</>}</span>
                                         <span className="meeting-brief-age">{age(memory.timestamp, now)}</span>
                                     </span>
                                     <span className="meeting-brief-row-title">{memory.title}</span>
-                                    {memory.snippet && <span className="meeting-brief-snippet">{memory.snippet}</span>}
+                                    {memory.snippet && <span className="meeting-brief-snippet" title={memory.sourceSha256 && memory.sourceLine ? `Source snapshot ${memory.sourceSha256}, line ${memory.sourceLine}` : undefined}>{memory.snippet}</span>}
                                 </button>
                             </li>
                         ))}

@@ -210,9 +210,8 @@ mod tests {
             mut surfaced,
             mut irrelevant,
             mut unrelated_surfaced,
-            mut baseline_status,
             mut attributed_status,
-        ) = (0, 0, 0, 0, 0, 0);
+        ) = (0, 0, 0, 0, 0);
         for case in cases {
             let title = case["title"].as_str().unwrap();
             let quote = case["quote"].as_str().unwrap();
@@ -236,8 +235,6 @@ mod tests {
                 surfaced += usize::from(!result.is_empty());
             }
             if expected == "pending" || expected == "complete" {
-                // The previous card showed unclassified text; it exposed no attributed status label.
-                baseline_status += 0;
                 attributed_status +=
                     usize::from(result.first().is_some_and(|item| {
                         serde_json::to_value(item.category).unwrap() == expected
@@ -255,7 +252,7 @@ mod tests {
                 .unwrap_or_else(|| "none".into());
             assert_eq!(actual, expected, "{}", case["id"]);
         }
-        println!("meeting synthetic replay: positive sources surfaced {surfaced}/{positive}; unrelated surfaced {unrelated_surfaced}/{irrelevant}; attributed explicit statuses baseline {baseline_status}/2, candidate {attributed_status}/2");
+        println!("meeting synthetic replay: positive sources surfaced {surfaced}/{positive}; unrelated surfaced {unrelated_surfaced}/{irrelevant}; attributed explicit statuses {attributed_status}/2");
     }
 
     #[test]
