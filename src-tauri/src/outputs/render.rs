@@ -100,7 +100,7 @@ fn line_text(text: &str, project: Option<&str>, bold: &str) -> String {
     }
 }
 
-const EMPTY_SECTION: &str = "Nothing recorded.";
+const EMPTY_SECTION: &str = "No eligible information found for this section.";
 
 pub fn render(doc: &OutputDoc, format: OutputFormat, show_citations: bool) -> String {
     let sources = Sources::of(doc);
@@ -293,7 +293,7 @@ mod tests {
         assert!(text.contains("- Wrote the plan [1]"));
         assert!(text.contains("1. memory `mem-1`"));
         assert!(text.contains("2. memory `mem-2`"));
-        assert!(text.contains("_Nothing recorded._"));
+        assert!(text.contains("_No eligible information found for this section._"));
     }
 
     #[test]

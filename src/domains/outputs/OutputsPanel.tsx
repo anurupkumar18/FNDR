@@ -199,6 +199,7 @@ export function OutputsPanel({ isVisible, onClose, onOpenMemoryById }: OutputsPa
                     </label>
                     <label>From <input type="date" value={fromDate} onChange={(event) => setFromDate(event.target.value)} /></label>
                     <label>Through <input type="date" value={throughDate} onChange={(event) => setThroughDate(event.target.value)} /></label>
+                    <button type="button" className="ui-action-btn" onClick={() => { const today = localDay(0); setFromDate(today); setThroughDate(today); }}>Today</button>
                     <label className="outputs-check"><input className="fndr-switch" type="checkbox" checked={polish} onChange={(event) => setPolish(event.target.checked)} /> Reword with local model</label>
                     <button type="button" className="rcpt-primary" onClick={generate} disabled={busy}>Generate</button>
                 </div>
@@ -221,7 +222,7 @@ export function OutputsPanel({ isVisible, onClose, onOpenMemoryById }: OutputsPa
                         <h3>{doc.title}</h3>
                         {doc.sections.map((section) => <section key={section.heading}>
                             <h4>{section.heading}</h4>
-                            {section.lines.length === 0 ? <p>Nothing recorded.</p> : <ul>{section.lines.map((line, index) => <li key={`${section.heading}-${index}`}>
+                            {section.lines.length === 0 ? <p>No eligible information found for this section.</p> : <ul>{section.lines.map((line, index) => <li key={`${section.heading}-${index}`}>
                                 {line.text} {line.citations.map((citation) => citation.memory_id ?
                                     <button className="outputs-citation" type="button" key={`${citation.kind}-${citation.id}`} onClick={() => onOpenMemoryById(citation.memory_id!)} aria-label={`Open memory ${citation.memory_id}`} title={`Source ${citation.id}`}>[{citation.id}]</button> :
                                     <span key={`${citation.kind}-${citation.id}`} title={citation.id}>[{citation.id}]</span>)}

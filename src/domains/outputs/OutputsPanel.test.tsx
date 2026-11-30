@@ -83,6 +83,17 @@ describe("OutputsPanel", () => {
         expect(openMemory).toHaveBeenCalledWith("memory-1");
     });
 
+    it("offers today without changing the default yesterday range", async () => {
+        render(<OutputsPanel isVisible onClose={vi.fn()} onOpenMemoryById={vi.fn()} />);
+        const from = screen.getByLabelText("From") as HTMLInputElement;
+        const through = screen.getByLabelText("Through") as HTMLInputElement;
+        const yesterday = from.value;
+        expect(through.value).toBe(yesterday);
+        fireEvent.click(screen.getByRole("button", { name: "Today" }));
+        expect(from.value).toBe(through.value);
+        expect(from.value).not.toBe(yesterday);
+    });
+
     it("keeps citations in saved output", async () => {
         vi.mocked(ipc.saveDailyOutput).mockResolvedValue("/tmp/standup.md");
         render(<OutputsPanel isVisible onClose={vi.fn()} onOpenMemoryById={vi.fn()} />);
