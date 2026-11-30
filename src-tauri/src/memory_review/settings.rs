@@ -33,6 +33,7 @@ pub async fn retry_failed_reviews(state: &AppState) -> Result<RetryReviewSummary
     use super::{daily, jobs, pipeline, InferenceReviewProvider, MemoryReviewJob};
     use std::sync::atomic::Ordering;
     let mut summary = RetryReviewSummary::default();
+    crate::system_resources::prepare_review_resources(state, true).await;
     if !daily::daily_pipeline_gate_open(state) || state.inference.read().is_none() {
         summary.deferred = true;
         return Ok(summary);

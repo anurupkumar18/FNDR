@@ -61,7 +61,7 @@ pub(crate) fn daily_pipeline_gate_open(state: &AppState) -> bool {
         return true;
     }
     #[cfg(not(test))]
-    crate::system_resources::allows_graph_idle_commit(state)
+    crate::system_resources::review_denial(state, true).is_none()
 }
 
 /// Scheduler tick cadence. We only do real work at most once per calendar day,
@@ -134,6 +134,7 @@ pub async fn run_daily_memory_review(
     now_ms: i64,
     dry_run: bool,
 ) -> Result<DailyReviewSummary, String> {
+    crate::system_resources::prepare_review_resources(state, true).await;
     let records = store
         .scan_review_rows(start_ms, end_ms, 0, 64)
         .await
@@ -312,6 +313,7 @@ pub fn parse_day_range_local(day: &str) -> Result<(i64, i64), String> {
 /// Scan one bounded page across all retained days. Completed/no-op rows are
 /// durable terminal work; a restart only repeats this cheap eligibility scan.
 pub(crate) async fn scan_catch_up(state: &AppState, now_ms: i64) -> Result<usize, String> {
+    crate::system_resources::prepare_review_resources(state, false).await;
     if !allows_memory_review_worker(state) {
         return Ok(0);
     }

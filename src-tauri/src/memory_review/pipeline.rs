@@ -257,6 +257,7 @@ pub(crate) async fn review_one_memory_for_state(
     now_ms: i64,
     mode: ReviewWriteMode,
 ) -> Result<MemoryReviewOutcome, String> {
+    crate::system_resources::prepare_review_resources(state, mode != ReviewWriteMode::ReviewedLocal).await;
     let stamp = state.privacy_policy.snapshot()?;
     review_one_memory_inner(
         store,
@@ -270,7 +271,7 @@ pub(crate) async fn review_one_memory_for_state(
     .await
 }
 
-fn allowed(record: &MemoryRecord, control: Option<(&AppState, &PolicyStamp)>) -> bool {
+fn allowed(record: &MemoryRecord, control: Option<(&AppState, &PolicyStamp)>, mode: ReviewWriteMode) -> bool {
     control.is_none_or(|(state, stamp)| {
         !state.is_paused.load(Ordering::SeqCst)
             && !state.is_incognito.load(std::sync::atomic::Ordering::SeqCst)
@@ -279,6 +280,7 @@ fn allowed(record: &MemoryRecord, control: Option<(&AppState, &PolicyStamp)>) ->
                 &state.config.read().blocklist,
             )
             && state.privacy_policy.is_current(stamp)
+            && crate::system_resources::review_denial(state, mode != ReviewWriteMode::ReviewedLocal).is_none()
     })
 }
 
@@ -310,7 +312,7 @@ async fn review_one_memory_inner(
     };
 
     let mut before = record.clone();
-    if !allowed(&before, control) {
+    if !allowed(&before, control, mode) {
         return Ok(skipped(job, "policy_changed"));
     }
 
@@ -330,6 +332,13 @@ async fn review_one_memory_inner(
     if record.clean_text.trim().is_empty() {
         return Ok(skipped(job, "source_text_unavailable"));
     }
+    #[cfg(not(test))]
+    let _budget = if control.is_some() && mode == ReviewWriteMode::ReviewedLocal {
+        let Some(permit) = crate::system_resources::reserve_review_budget() else {
+            return Ok(skipped(job, "review_time_budget"));
+        };
+        Some(permit)
+    } else { None };
     let started = Instant::now();
     let completed_at = || now_ms.saturating_add(started.elapsed().as_millis() as i64);
     let native = InferenceRunControl {
@@ -367,7 +376,7 @@ async fn review_one_memory_inner(
         value = provider.review_controlled(&input, native.cancelled.clone(), native.deadline) => value,
         _ = async {
             loop {
-                if native.check().is_err() || !allowed(&before, control) { break; }
+                if native.check().is_err() || !allowed(&before, control, mode) { break; }
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         } => {
@@ -376,7 +385,7 @@ async fn review_one_memory_inner(
             Err("Review stopped or timed out".into())
         }
     };
-    if native.check().is_err() || !allowed(&before, control) {
+    if native.check().is_err() || !allowed(&before, control, mode) {
         timed_out |= Instant::now() >= native.deadline && !native.cancelled.load(Ordering::SeqCst);
         if mode.persists() {
             jobs::finish_claim(
@@ -472,7 +481,7 @@ async fn review_one_memory_inner(
         }
         return Ok(skipped(job, "embedding_unavailable"));
     }
-    if native.check().is_err() || !allowed(&before, control) {
+    if native.check().is_err() || !allowed(&before, control, mode) {
         if mode.persists() {
             jobs::finish_claim(
                 store,

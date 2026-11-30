@@ -96,7 +96,7 @@ pub fn allows_memory_review_worker(state: &AppState) -> bool {
     if state.inference.read().is_none() {
         return false;
     }
-    crate::system_resources::allows_graph_idle_commit(state)
+    crate::system_resources::review_denial(state, false).is_none()
 }
 
 /// Return why a record should not enter the LLM review queue.

@@ -991,6 +991,10 @@ fn prepare_prompt_tokens(
 }
 
 impl InferenceEngine {
+    pub(crate) fn foreground_pending(&self) -> bool {
+        self.local_admission.foreground_pending() || self.apple_admission.foreground_pending()
+    }
+
     /// Initialize the engine using the preferred available local model.
     pub async fn new(
         app_data_dir: Option<PathBuf>,

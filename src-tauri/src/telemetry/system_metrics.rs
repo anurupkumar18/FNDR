@@ -78,6 +78,11 @@ pub struct ProcessCounters {
     pub phys_footprint_bytes: u64,
 }
 
+/// Read only host memory counters, without enabling the display/GPU sampler.
+pub(crate) fn host_memory_for_admission() -> HostMemorySnapshot {
+    sample_host_memory()
+}
+
 pub fn process_counters() -> ProcessCounters {
     sample_process_counters()
 }

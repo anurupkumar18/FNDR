@@ -22,6 +22,7 @@ struct State {
     background: VecDeque<u64>,
     next_ticket: u64,
     active: bool,
+    active_foreground: bool,
     foreground_streak: usize,
 }
 
@@ -63,10 +64,17 @@ impl State {
             }
         }
         self.active = true;
+        self.active_foreground = priority == Priority::Foreground;
     }
 }
 
 impl AdmissionGate {
+    /// Includes an active foreground call so idle work does not join its queue.
+    pub(crate) fn foreground_pending(&self) -> bool {
+        self.state.lock().map(|state| state.active_foreground || !state.foreground.is_empty())
+            .unwrap_or(true)
+    }
+
     pub(crate) fn enter(&self, priority: Priority) -> Result<Permit<'_>, String> {
         self.enter_inner(priority, None)?
             .ok_or_else(|| "Uncontrolled model admission was cancelled".to_string())
@@ -143,6 +151,7 @@ impl Drop for Permit<'_> {
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         state.active = false;
+        state.active_foreground = false;
         self.gate.changed.notify_all();
     }
 }
@@ -155,6 +164,22 @@ mod tests {
         mpsc, Arc, Barrier,
     };
     use std::time::Duration;
+
+    #[test]
+    fn foreground_presence_tracks_active_and_queued_requests() {
+        let gate = AdmissionGate::default();
+        assert!(!gate.foreground_pending());
+        let background = gate.enter(Priority::Background).unwrap();
+        assert!(!gate.foreground_pending());
+        gate.state.lock().unwrap().foreground.push_back(99);
+        assert!(gate.foreground_pending());
+        gate.state.lock().unwrap().foreground.clear();
+        drop(background);
+        let foreground = gate.enter(Priority::Foreground).unwrap();
+        assert!(gate.foreground_pending());
+        drop(foreground);
+        assert!(!gate.foreground_pending());
+    }
 
     #[test]
     fn foreground_passes_an_older_waiting_background_request() {
