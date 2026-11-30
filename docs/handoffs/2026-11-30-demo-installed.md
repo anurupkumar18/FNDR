@@ -4,7 +4,7 @@ The replacement app is installed, backed up and signature-verified. The user rep
 
 ## Current state
 
-Production source `1b28eafd60914748bb7d4e0647a75aa874e533d4` built in 10m 03s; later Calendar recovery and 0.5.1 version commits add production changes. Installed path `/Applications/FNDR.app`; main SHA256 `1481804c2840c357e4c4257c1583b6aa964320bfa4d8e560b133608b5d4f1240`. ZIP SHA256 `d9e628a9afb848c4ec8b86a4a52d45d626d21c98a6b2c0c5b26dc84462e53e70`. The user-facing output folder has the ZIP, verified previous-version backup and installation/build receipts. Installer left profile/models untouched and did not launch the app.
+The previously installed production source `1b28eafd60914748bb7d4e0647a75aa874e533d4` built in 10m 03s; later Calendar recovery and 0.5.1 version commits add production changes. Its main SHA256 `1481804c2840c357e4c4257c1583b6aa964320bfa4d8e560b133608b5d4f1240`. ZIP SHA256 `d9e628a9afb848c4ec8b86a4a52d45d626d21c98a6b2c0c5b26dc84462e53e70`. The user-facing output folder has the ZIP, verified previous-version backup and installation/build receipts. Its installer left profile/models untouched and did not launch the app.
 
 Branch `feat/pixel-context-owner` is published on both GitHub and GitLab. Review head before this evidence-only handoff is `f6a6767e`. [GitHub 76](https://github.com/anurupkumar18/FNDR/pull/76) / [GitLab 70](https://capstone.cs.utah.edu/fndr/fndr/-/merge_requests/70) remain Draft, stacked on the AI fabric parent. No merge. Worktree is clean except the intentionally untracked dependency symlink; no worker owns in-flight source edits.
 
