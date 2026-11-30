@@ -364,7 +364,7 @@ async fn compose_visual_capture_record(
     // Removed ungrounded low-RAM visual capture gate: store captures even without OCR/VLM grounding
 
     let structure_started = Instant::now();
-    let (insight, source_evidence) = if !vlm_route.runs_pixel_vlm() {
+    let (insight, _source_evidence) = if !vlm_route.runs_pixel_vlm() {
         let reason = vlm_route
             .fallback_reason()
             .unwrap_or_else(|| vlm_route.label());
@@ -421,13 +421,14 @@ async fn compose_visual_capture_record(
     };
     runtime_metrics::since_ms("mem.structure_ms", structure_started);
 
-    let composed = compose_import_memory_context_with_title(
+    let mut composed = compose_import_memory_context_with_title(
         &synthetic_filename,
         &insight,
         None,
         ImageImportSource::ScreenCapture,
         Some(window_title),
     );
+    neutralize_unbound_visual(&mut composed, app_name, window_title, observed_text);
     let synthesis_branch = match insight.model_id.as_str() {
         "llm_ocr_grounded" => "llm_ocr_grounded_visual_fallback",
         "ocr_only" | "" => "visual_metadata_fallback",
@@ -437,31 +438,17 @@ async fn compose_visual_capture_record(
 
     let session_key = build_session_key(app_name, window_title, url);
     let session_id = build_session_id(&now, app_name, bundle_id, &session_key);
-    let display_summary = if !insight.summary_short.trim().is_empty() {
-        insight
-            .summary_short
-            .trim()
-            .chars()
-            .take(200)
-            .collect::<String>()
+    let display_summary = composed
+        .memory_context
+        .chars()
+        .take(200)
+        .collect::<String>();
+    let topic = "unknown".to_string();
+    let user_intent = String::new();
+    let retained_text = if observed_text.trim().is_empty() {
+        composed.memory_context.as_str()
     } else {
-        composed
-            .memory_context
-            .chars()
-            .take(160)
-            .collect::<String>()
-    };
-    let topic = if !composed.topic.trim().is_empty() {
-        composed.topic.clone()
-    } else {
-        "unknown".to_string()
-    };
-    let user_intent = if source_evidence.is_some() {
-        String::new()
-    } else if !composed.user_intent.trim().is_empty() {
-        composed.user_intent.clone()
-    } else {
-        composed.activity_type.clone()
+        observed_text
     };
 
     // Fold synthesis-derived concept terms (search_aliases + topic_categories)
@@ -483,15 +470,11 @@ async fn compose_visual_capture_record(
         &shadow_extras,
     );
     let chunking_config = state.config.read().chunking.clone();
-    let source_type = if url.is_some() {
-        "browser_visual".to_string()
-    } else {
-        "screen_visual".to_string()
-    };
+    let source_type = "screen_visual".to_string();
     let mut embedding_seed = MemoryRecord {
         app_name: app_name.to_string(),
         window_title: window_title.to_string(),
-        clean_text: composed.memory_context.clone(),
+        clean_text: retained_text.to_string(),
         snippet: display_summary.clone(),
         display_summary: display_summary.clone(),
         summary_source: "visual_capture".to_string(),
@@ -504,14 +487,14 @@ async fn compose_visual_capture_record(
         memory_context: composed.memory_context.clone(),
         search_aliases: composed.search_aliases.clone(),
         activity_type: composed.activity_type.clone(),
-        entities: insight.entities.clone(),
-        tags: insight.topics.clone(),
-        extraction_confidence: insight.confidence,
+        entities: Vec::new(),
+        tags: Vec::new(),
+        extraction_confidence: 0.0,
         synthesis_branch: synthesis_branch.to_string(),
         topic_categories: composed.topic_categories.clone(),
         insight_what_happened: composed.insight_what_happened.clone(),
         insight_why_mattered: composed.insight_why_mattered.clone(),
-        insight_card_confidence: insight.confidence,
+        insight_card_confidence: 0.0,
         ..Default::default()
     };
     crate::memory_insight::derive_insight_for_record(&mut embedding_seed);
@@ -560,7 +543,8 @@ async fn compose_visual_capture_record(
     );
     let raw_evidence = upsert_embedding_manifest(&json!({
         "source_kind": "visual_capture",
-        "source_evidence": source_evidence,
+        "source_scope": "screen_unbound_v1",
+        "source_evidence": null,
         "vision_model_id": insight.model_id,
         "semantic_confidence": insight.confidence,
         "synthesis_branch": synthesis_branch,
@@ -598,7 +582,7 @@ async fn compose_visual_capture_record(
         window_title: window_title.to_string(),
         session_id,
         text: String::new(),
-        clean_text: composed.memory_context.clone(),
+        clean_text: retained_text.to_string(),
         ocr_confidence: observed_confidence,
         ocr_block_count: observed_block_count.min(u32::MAX as usize) as u32,
         snippet: display_summary.clone(),
@@ -626,13 +610,13 @@ async fn compose_visual_capture_record(
         raw_evidence,
         search_aliases: composed.search_aliases.clone(),
         activity_type: composed.activity_type.clone(),
-        entities: insight.entities.clone(),
-        tags: insight.topics.clone(),
+        entities: Vec::new(),
+        tags: Vec::new(),
         embedding_text: embedding_document.primary_text.clone(),
         embedding_model: "all-MiniLM-L6-v2".to_string(),
         embedding_dim: EMBEDDING_DIM as u32,
-        evidence_confidence: insight.confidence,
-        extraction_confidence: insight.confidence,
+        evidence_confidence: 0.0,
+        extraction_confidence: 0.0,
         synthesis_branch: synthesis_branch.to_string(),
         topic_categories: composed.topic_categories.clone(),
         insight_what_happened: embedding_seed.insight_what_happened.clone(),
@@ -640,7 +624,7 @@ async fn compose_visual_capture_record(
         insight_what_changed: embedding_seed.insight_what_changed.clone(),
         insight_context_thread: embedding_seed.insight_context_thread.clone(),
         insight_spans_json: embedding_seed.insight_spans_json.clone(),
-        insight_card_confidence: insight.confidence,
+        insight_card_confidence: 0.0,
         schema_version: 2,
         enrichment_status: String::new(), // Lifecycle: pending review
         ..Default::default()
@@ -978,17 +962,103 @@ fn merge_unique_strings(existing: &mut Vec<String>, incoming: impl IntoIterator<
     }
 }
 
-/// What a capture summarized without a model may claim about the activity.
-/// Error text beside file names is debugging. Anything else is unknown: the
-/// screen text alone does not say what the person was doing, and until
-/// 2026-10-07 this returned "reviewing" for everything, which stored a third
-/// of the vault as `reviewing_agent_output`.
-fn infer_fallback_activity(clean_text: &str, has_files: bool) -> &'static str {
-    let lower = clean_text.to_ascii_lowercase();
-    if has_files && (lower.contains("error") || lower.contains("failed")) {
-        "debugging"
+fn native_document_target(targets: &[observed_targets::ObservedTarget]) -> Option<&str> {
+    targets
+        .iter()
+        .find(|target| {
+            target.acquisition == "ax_document"
+                && target.target.kind == "file_path"
+                && target.target.policy_path.is_some()
+        })
+        .map(|target| target.target.value.as_str())
+}
+
+fn screen_text_summary(app: &str, window: &str, files: &[String], text: &str) -> String {
+    let mut summary = if window.trim().is_empty() || window.trim().eq_ignore_ascii_case(app.trim())
+    {
+        format!("Foreground app: {}.", app.trim())
     } else {
-        "unknown"
+        format!(
+            "Foreground window: {} in {}.",
+            window.trim().trim_end_matches('.'),
+            app.trim()
+        )
+    };
+    if !files.is_empty() {
+        summary.push_str(&format!(
+            " Screen text mentioned: {}.",
+            files.iter().take(4).cloned().collect::<Vec<_>>().join(", ")
+        ));
+    } else if let Some(line) = text.lines().map(str::trim).find(|line| !line.is_empty()) {
+        summary.push_str(&format!(
+            " Screen text included: {}.",
+            line.chars()
+                .take(140)
+                .collect::<String>()
+                .trim_end_matches('.')
+        ));
+    }
+    summary
+}
+
+fn neutralize_unbound_visual(
+    composed: &mut crate::inference::ImportMemoryText,
+    app: &str,
+    window: &str,
+    text: &str,
+) {
+    let mentions = extract_file_references(text);
+    let summary = screen_text_summary(app, window, &mentions, text);
+    composed.memory_context = summary.clone();
+    composed.embedding_text.clear();
+    composed.search_aliases = mentions;
+    composed.topic = "unknown".into();
+    composed.activity_type = "unknown".into();
+    composed.user_intent.clear();
+    composed.insight_what_happened = summary;
+    composed.insight_why_mattered.clear();
+    composed.topic_categories.clear();
+}
+
+fn constrain_capture_attribution(
+    extraction: &mut StructuredMemoryExtraction,
+    app: &str,
+    window: &str,
+    text: &str,
+    source_kind: &str,
+    targets: &[observed_targets::ObservedTarget],
+) {
+    let document = native_document_target(targets);
+    extraction
+        .files_touched
+        .retain(|path| document.is_some_and(|verified| path.trim() == verified));
+    if source_kind == "ocr" {
+        extraction.files_touched.clear();
+        let mentions = extract_file_references(text);
+        extraction.memory_context = screen_text_summary(app, window, &mentions, text);
+        extraction.insight_what_happened = extraction.memory_context.clone();
+        extraction.insight_why_mattered.clear();
+        extraction.activity_type = "unknown".into();
+        extraction.user_intent.clear();
+        extraction.workflow.clear();
+        extraction.outcome.clear();
+        extraction.project.clear();
+        extraction.topic.clear();
+        extraction.topic_categories.clear();
+        extraction.tags.clear();
+        extraction.entities.clear();
+        extraction.search_aliases.clear();
+        extraction.errors.clear();
+        extraction.symbols_changed.clear();
+        extraction.commands.clear();
+        extraction.decisions.clear();
+        extraction.results.clear();
+        extraction.next_steps.clear();
+        extraction.todos.clear();
+        extraction.blockers.clear();
+        extraction.open_questions.clear();
+        extraction.source_evidence = None;
+        merge_unique_strings(&mut extraction.search_aliases, mentions);
     }
 }
 
@@ -1046,7 +1116,7 @@ fn build_low_ram_semantic_fusion(
         app_name.trim().chars().take(120).collect::<String>()
     };
 
-    let activity = infer_fallback_activity(text, !files.is_empty());
+    let activity = "unknown";
 
     // Say only what is known: which files or which window, in which app. A
     // line of body text is not the subject, and no goal is on the screen.
@@ -1057,11 +1127,8 @@ fn build_low_ram_semantic_fusion(
         semantic_title.trim()
     };
     let mut sentences = Vec::new();
-    sentences.push(if !files.is_empty() {
-        format!(
-            "Viewed {} in {app}.",
-            files.iter().take(4).cloned().collect::<Vec<_>>().join(", ")
-        )
+    sentences.push(if source_kind == "ocr" || !files.is_empty() {
+        screen_text_summary(app, title, &files, text)
     } else if title.is_empty() || title.eq_ignore_ascii_case(app) {
         format!("Used {app}.")
     } else {
@@ -1136,7 +1203,7 @@ fn build_low_ram_semantic_fusion(
             memory_context: sentences.join(" "),
             workflow: String::new(),
             user_intent: String::new(),
-            files_touched: files,
+            files_touched: Vec::new(),
             entities,
             search_aliases: aliases,
             confidence,
@@ -1949,6 +2016,10 @@ fn emit_extraction_quality_anomaly(state: &AppState, payload: serde_json::Value)
             "payload": payload
         }),
     );
+}
+
+fn overlay_capture_allowed(stamp: Option<u64>, is_current: impl FnOnce(u64) -> bool) -> bool {
+    stamp.is_some_and(is_current)
 }
 
 fn capture_is_suppressed_by_screen_guide(generation: u64) -> bool {
@@ -2864,6 +2935,15 @@ pub async fn run_capture_loop(state: Arc<AppState>) -> Result<(), Box<dyn std::e
             continue;
         }
 
+        let overlay_stamp = crate::smart_fill::overlay::capture_stamp();
+        if !overlay_capture_allowed(
+            overlay_stamp,
+            crate::smart_fill::overlay::capture_stamp_is_current,
+        ) {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            continue;
+        }
+
         // Capture screen. Check on both sides of the synchronous OS call: if
         // Screen Guide appeared while the call was in flight, discard these
         // bytes before hashing, OCR, inference, or storage can observe them.
@@ -2909,6 +2989,12 @@ pub async fn run_capture_loop(state: Arc<AppState>) -> Result<(), Box<dyn std::e
                 continue;
             }
         };
+        if !overlay_capture_allowed(
+            overlay_stamp,
+            crate::smart_fill::overlay::capture_stamp_is_current,
+        ) {
+            continue;
+        }
         let screen_guide_capture_epoch_after =
             state.screen_guide_capture_epoch.load(Ordering::SeqCst);
         let screen_guide_generation_after =
@@ -3166,6 +3252,12 @@ pub async fn run_capture_loop(state: Arc<AppState>) -> Result<(), Box<dyn std::e
                     ocr_result.block_count,
                 )
             };
+        if !overlay_capture_allowed(
+            overlay_stamp,
+            crate::smart_fill::overlay::capture_stamp_is_current,
+        ) {
+            continue;
+        }
         let ocr_latency = ocr_start.elapsed();
         tracing::info!(
             "Capture text source={} chars={} latency_ms={} confidence={:.2} blocks={}",
@@ -3366,7 +3458,11 @@ pub async fn run_capture_loop(state: Arc<AppState>) -> Result<(), Box<dyn std::e
                     runtime_metrics::since_ms("capture.semantic_ms", semantic_started);
                     match visual_compose_result {
                         Ok(mut record) => {
-                            if !state.privacy_policy.is_current(&capture_stamp) {
+                            if !overlay_capture_allowed(
+                                overlay_stamp,
+                                crate::smart_fill::overlay::capture_stamp_is_current,
+                            ) || !state.privacy_policy.is_current(&capture_stamp)
+                            {
                                 continue;
                             }
                             batch_stamp = Some(capture_stamp.clone());
@@ -3838,8 +3934,21 @@ pub async fn run_capture_loop(state: Arc<AppState>) -> Result<(), Box<dyn std::e
                 extraction_issues = validated.1;
             }
         }
-        let capture_source_evidence =
-            text_capture_source_evidence(structured_memory.as_mut(), &qwen_cleaned_text, &app_name);
+        if let Some(memory) = structured_memory.as_mut() {
+            constrain_capture_attribution(
+                memory,
+                &app_name,
+                &window_title,
+                &text,
+                source_kind,
+                &observed_targets,
+            );
+        }
+        let capture_source_evidence = if source_kind == "ocr" {
+            None
+        } else {
+            text_capture_source_evidence(structured_memory.as_mut(), &qwen_cleaned_text, &app_name)
+        };
         // Count "this memory's structured fields are likely hallucinated"
         // signals. Two or more of these stacked with grounding < 0.5 means
         // the row would land as a Willow/Shottr-style polluted card —
@@ -4109,22 +4218,16 @@ pub async fn run_capture_loop(state: Arc<AppState>) -> Result<(), Box<dyn std::e
             &prior_chain,
             &config.memory_quality,
         );
-        let document_path = macos::document_path_for(&app_context);
+        let document_path = native_document_target(&observed_targets);
         let app_deep_link = crate::memory::reopen::app_deep_link_for(
             app_context.bundle_id.as_deref(),
-            &window_title,
-            document_path.as_deref(),
+            "",
+            document_path,
         );
         let mut reopen_target = build_reopen_target(
             url.as_deref(),
             app_deep_link.as_deref(),
-            macos::preferred_reopen_file_path(
-                document_path.as_deref(),
-                structured_memory
-                    .as_ref()
-                    .map(|memory| memory.files_touched.as_slice())
-                    .unwrap_or(&[]),
-            ),
+            document_path,
             app_context.bundle_id.as_deref(),
             &app_name,
             now.timestamp_millis(),
@@ -4552,6 +4655,7 @@ pub async fn run_capture_loop(state: Arc<AppState>) -> Result<(), Box<dyn std::e
             "window_title": window_title.clone(),
             "url": url.clone(),
             "source_kind": source_kind,
+            "source_scope": if source_kind == "ocr" { "screen_unbound_v1" } else { "focused_text_v1" },
             "ocr_confidence": observed_confidence,
             "ocr_block_count": observed_block_count,
             "semantic_page": semantic_page.as_ref().map(|page| {
@@ -4834,7 +4938,11 @@ pub async fn run_capture_loop(state: Arc<AppState>) -> Result<(), Box<dyn std::e
             insight_spans_json: embedding_seed.insight_spans_json.clone(),
             insight_card_confidence: 0.0,
         };
-        if !state.privacy_policy.is_current(&capture_stamp) {
+        if !overlay_capture_allowed(
+            overlay_stamp,
+            crate::smart_fill::overlay::capture_stamp_is_current,
+        ) || !state.privacy_policy.is_current(&capture_stamp)
+        {
             continue;
         }
         attach_native_observations(&mut record, &observed_targets, &unavailable_targets);
@@ -7141,6 +7249,15 @@ mod tests {
     }
 
     #[test]
+    fn smart_fill_overlay_blocks_capture_and_invalidates_transient_visibility() {
+        assert!(!overlay_capture_allowed(None, |_| true));
+        assert!(overlay_capture_allowed(Some(4), |current| current == 4));
+        // A visible-then-hidden overlay advances the native generation.
+        assert!(!overlay_capture_allowed(Some(4), |current| current == 6));
+        assert!(!overlay_capture_allowed(Some(4), |_| false));
+    }
+
+    #[test]
     fn screen_guide_generation_suppresses_durable_capture() {
         assert!(!capture_is_suppressed_by_screen_guide(0));
         assert!(capture_is_suppressed_by_screen_guide(1));
@@ -7822,30 +7939,212 @@ Activity patterns and insights dashboard
         // No goal is stated on screen, so none is written.
         assert!(fusion.extraction.user_intent.is_empty());
         assert_eq!(fusion.extraction.activity_type, "unknown");
-        assert!(
-            fusion
-                .extraction
-                .memory_context
-                .starts_with("Viewed README.md"),
-            "{}",
-            fusion.extraction.memory_context
-        );
+        assert!(fusion
+            .extraction
+            .memory_context
+            .contains("Screen text mentioned:"));
+        assert!(!fusion
+            .extraction
+            .memory_context
+            .contains("Viewed README.md"));
         assert!(!fusion.extraction.memory_context.starts_with("Topic:"));
         assert!(!fusion
             .extraction
             .search_aliases
             .iter()
             .any(|alias| alias.contains("tspbn")));
+        assert!(fusion.extraction.files_touched.is_empty());
         assert!(fusion
             .extraction
-            .files_touched
+            .search_aliases
             .iter()
-            .any(|file| file == "README.md"));
+            .any(|value| value == "README.md"));
+    }
+
+    #[test]
+    fn full_display_visual_fallback_does_not_attribute_model_actions_to_foreground() {
+        let insight = crate::inference::ImageSemanticInsight {
+            summary_short: "Viewed STATUS_REPORT.md in Messages".into(),
+            summary_detailed: "Edited a report and completed it".into(),
+            activity_type: Some("editing".into()),
+            user_intent: Some("ship the report".into()),
+            entities: vec!["Viewed STATUS_REPORT.md".into()],
+            topics: vec!["completed report".into()],
+            search_aliases: vec!["edited STATUS_REPORT.md".into()],
+            ..Default::default()
+        };
+        let mut composed = compose_import_memory_context_with_title(
+            "screen.png",
+            &insight,
+            None,
+            ImageImportSource::ScreenCapture,
+            Some("Messages"),
+        );
+        neutralize_unbound_visual(
+            &mut composed,
+            "Messages",
+            "Messages",
+            "Screen includes STATUS_REPORT.md and a short chat",
+        );
+        assert!(composed
+            .memory_context
+            .contains("Screen text mentioned: STATUS_REPORT.md"));
+        assert!(!composed.memory_context.contains("Viewed"));
+        assert_eq!(composed.insight_what_happened, composed.memory_context);
+        assert!(composed.insight_why_mattered.is_empty());
+        assert!(composed.user_intent.is_empty() && composed.topic_categories.is_empty());
+        assert_eq!(composed.activity_type, "unknown");
+        assert_eq!(composed.search_aliases, ["STATUS_REPORT.md"]);
+        assert!(composed.embedding_text.is_empty());
+    }
+
+    #[test]
+    fn full_display_filenames_are_mentions_not_foreground_file_activity() {
+        let text = "A screen shows STATUS_REPORT.md and DRAFT_NOTES.md alongside a failed build. The Messages window itself contains a short conversation.\n$ cargo test";
+        let quality = text_cleanup::CaptureQualityStats {
+            total_lines: 4,
+            kept_lines: 4,
+            low_conf_lines: 0,
+            dropped_noise_lines: 0,
+            dropped_low_signal_lines: 0,
+            avg_line_score: 0.8,
+        };
+        let fusion = build_low_ram_semantic_fusion(
+            "Messages", "Messages", None, text, None, &quality, "ocr",
+        )
+        .unwrap();
         assert!(fusion
             .extraction
-            .files_touched
+            .memory_context
+            .contains("Screen text mentioned: STATUS_REPORT.md, DRAFT_NOTES.md"));
+        assert!(!fusion.extraction.memory_context.contains("Viewed"));
+        assert_eq!(fusion.extraction.activity_type, "unknown");
+        assert!(fusion.extraction.files_touched.is_empty());
+        assert!(fusion
+            .extraction
+            .search_aliases
             .iter()
-            .any(|file| file == "DESIGN_DIRECTION.md"));
+            .any(|s| s == "STATUS_REPORT.md"));
+        let mut model = StructuredMemoryExtraction {
+            memory_context: "Viewed STATUS_REPORT.md in Messages.".into(),
+            files_touched: vec!["/tmp/STATUS_REPORT.md".into()],
+            activity_type: "debugging".into(),
+            commands: vec!["cargo test".into()],
+            insight_what_happened: "Viewed STATUS_REPORT.md in Messages.".into(),
+            insight_why_mattered: "Edited a document.".into(),
+            outcome: "done".into(),
+            topic: "Viewed STATUS_REPORT.md in Messages".into(),
+            topic_categories: vec!["Viewed STATUS_REPORT.md in Messages".into()],
+            tags: vec!["Edited STATUS_REPORT.md".into()],
+            entities: vec!["Opened STATUS_REPORT.md".into()],
+            search_aliases: vec!["Viewed STATUS_REPORT.md".into()],
+            errors: vec!["Failed while editing STATUS_REPORT.md".into()],
+            next_steps: vec!["Update STATUS_REPORT.md".into()],
+            results: vec!["Edited STATUS_REPORT.md".into()],
+            ..Default::default()
+        };
+        constrain_capture_attribution(&mut model, "Messages", "Messages", text, "ocr", &[]);
+        assert!(!model.memory_context.contains("Viewed"));
+        assert!(model.memory_context.contains("Screen text mentioned:"));
+        assert!(model.files_touched.is_empty());
+        assert_eq!(model.activity_type, "unknown");
+        assert!(model.commands.is_empty());
+        assert_eq!(model.insight_what_happened, model.memory_context);
+        assert!(model.insight_why_mattered.is_empty());
+        assert!(model.topic.is_empty() && model.topic_categories.is_empty());
+        assert!(model.tags.is_empty() && model.entities.is_empty() && model.errors.is_empty());
+        assert!(model
+            .search_aliases
+            .iter()
+            .any(|alias| alias == "STATUS_REPORT.md"));
+        assert!(!model
+            .search_aliases
+            .iter()
+            .any(|alias| alias.contains("Viewed")));
+        assert!(
+            model.outcome.is_empty() && model.next_steps.is_empty() && model.results.is_empty()
+        );
+        assert!(native_document_target(&[]).is_none());
+    }
+
+    #[test]
+    fn admitted_ax_document_supports_current_target_without_guessing_other_files() {
+        let mut target = observed_targets::native_target(
+            "00000000-0000-4000-8000-000000000001",
+            1,
+            Some("/tmp/current.rs"),
+            None,
+            None,
+        )
+        .unwrap()
+        .remove(0);
+        target.target.policy_path = Some("/tmp/current.rs".into());
+        let targets = vec![target];
+        let mut extraction = StructuredMemoryExtraction {
+            files_touched: vec!["/tmp/current.rs".into(), "/tmp/other.rs".into()],
+            commands: vec!["cargo test".into()],
+            ..Default::default()
+        };
+        let source = "/tmp/current.rs /tmp/other.rs\n$ cargo test";
+        validate_structured_memory_extraction(&mut extraction, "Editor", "Editor", source, source);
+        constrain_capture_attribution(&mut extraction, "Editor", "Editor", source, "ax", &targets);
+        assert_eq!(native_document_target(&targets), Some("/tmp/current.rs"));
+        assert_eq!(extraction.files_touched, ["/tmp/current.rs"]);
+        assert_eq!(extraction.commands, ["cargo test"]);
+        let mut unresolved = targets;
+        unresolved[0].target.policy_path = None;
+        assert!(native_document_target(&unresolved).is_none());
+    }
+
+    #[test]
+    fn screen_and_focused_capture_merges_never_certify_unbound_screen_text() {
+        let mut focused = MemoryRecord {
+            id: "focused".into(),
+            app_name: "Editor".into(),
+            window_title: "Parser".into(),
+            clean_text: "Keep the parser test passing.".into(),
+            ..Default::default()
+        };
+        crate::memory_review::source::seed_test_source(&mut focused);
+        let screen = MemoryRecord {
+            id: "screen".into(),
+            app_name: "Editor".into(),
+            window_title: "Parser".into(),
+            clean_text: "UNBOUND background text.".into(),
+            raw_evidence: json!({"source_scope":"screen_unbound_v1"}).to_string(),
+            ..Default::default()
+        };
+        let mut focused_after_screen = focused.clone();
+        focused_after_screen.is_consolidated = true;
+        focused_after_screen.raw_evidence =
+            merge_text_source_evidence(&screen.raw_evidence, &focused.raw_evidence);
+        crate::memory_review::source::preserve_merged_source_origin(
+            &screen,
+            &focused,
+            &mut focused_after_screen,
+        );
+        let current =
+            crate::memory_review::source::authorized_current_evidence(&focused_after_screen, &[])
+                .unwrap()
+                .unwrap();
+        assert!(current
+            .statements
+            .iter()
+            .all(|item| !item.quote.contains("UNBOUND")));
+        let mut screen_after_focused = screen.clone();
+        screen_after_focused.is_consolidated = true;
+        screen_after_focused.raw_evidence =
+            merge_text_source_evidence(&focused.raw_evidence, &screen.raw_evidence);
+        crate::memory_review::source::preserve_merged_source_origin(
+            &focused,
+            &screen,
+            &mut screen_after_focused,
+        );
+        assert!(crate::memory_review::source::authorized_current_evidence(
+            &screen_after_focused,
+            &[]
+        )
+        .is_err());
     }
 
     #[test]
@@ -7873,7 +8172,7 @@ Activity patterns and insights dashboard
         let context = &fusion.extraction.memory_context;
         // The title names the capture. A line of body text is not its subject.
         assert!(
-            context.starts_with("Viewed Storage notes - Google Docs in Google Chrome."),
+            context.starts_with("Foreground window: Storage notes - Google Docs in Google Chrome."),
             "{context}"
         );
         for banned in [
@@ -7894,7 +8193,9 @@ Activity patterns and insights dashboard
             build_low_ram_semantic_fusion("Notes", "Notes", None, page, None, &quality, "ocr")
                 .expect("enough text");
         assert!(
-            bare.extraction.memory_context.starts_with("Used Notes."),
+            bare.extraction
+                .memory_context
+                .starts_with("Foreground app: Notes."),
             "{}",
             bare.extraction.memory_context
         );
