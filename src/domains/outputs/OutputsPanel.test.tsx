@@ -91,6 +91,42 @@ describe("OutputsPanel", () => {
         expect(screen.queryByText(/Privacy settings changed/)).toBeNull();
     });
 
+    it("recovers after an unavailable initial snapshot when a later policy event arrives", async () => {
+        let notify!: (stamp: ipc.PrivacyPolicyStamp) => void;
+        vi.mocked(ipc.listenPrivacyPolicyChanges).mockImplementation(async (handler) => { notify = handler; return () => {}; });
+        vi.mocked(ipc.getPrivacyPolicyStamp).mockRejectedValueOnce(new Error("Privacy mutation in progress"))
+            .mockResolvedValueOnce({ session: "test", generation: 2 });
+        render(<OutputsPanel isVisible onClose={vi.fn()} onOpenMemoryById={vi.fn()} />);
+        fireEvent.click(screen.getByRole("button", { name: "Generate" }));
+        expect(await screen.findByRole("alert")).toHaveTextContent("Privacy mutation in progress");
+        expect(ipc.generateDailyOutput).not.toHaveBeenCalled();
+        await act(async () => notify({ session: "test", generation: 2 }));
+        await waitFor(() => expect(ipc.getPrivacyPolicyStamp).toHaveBeenCalledTimes(2));
+        vi.mocked(ipc.generateDailyOutput).mockResolvedValueOnce({ ...doc, policy_stamp: { session: "test", generation: 2 } });
+        fireEvent.click(screen.getByRole("button", { name: "Generate" }));
+        expect(await screen.findByText(/Source recorded in Editor/)).toBeInTheDocument();
+    });
+
+    it("retries once when the recovery event arrives before a failed snapshot settles", async () => {
+        let notify!: (stamp: ipc.PrivacyPolicyStamp) => void;
+        let reject!: (reason: Error) => void;
+        vi.mocked(ipc.listenPrivacyPolicyChanges).mockImplementation(async (handler) => { notify = handler; return () => {}; });
+        vi.mocked(ipc.getPrivacyPolicyStamp).mockImplementationOnce(() => new Promise((_, fail) => { reject = fail; }))
+            .mockResolvedValueOnce({ session: "test", generation: 3 });
+        render(<OutputsPanel isVisible onClose={vi.fn()} onOpenMemoryById={vi.fn()} />);
+        await waitFor(() => expect(ipc.getPrivacyPolicyStamp).toHaveBeenCalledTimes(1));
+        await act(async () => notify({ session: "test", generation: 3 }));
+        await act(async () => reject(new Error("Privacy mutation in progress")));
+        await waitFor(() => expect(ipc.getPrivacyPolicyStamp).toHaveBeenCalledTimes(2));
+        vi.mocked(ipc.generateDailyOutput).mockResolvedValueOnce({ ...doc, policy_stamp: { session: "test", generation: 2 } });
+        fireEvent.click(screen.getByRole("button", { name: "Generate" }));
+        expect(await screen.findByRole("alert")).toHaveTextContent("Privacy status changed");
+        expect(screen.queryByText(/Source recorded in Editor/)).toBeNull();
+        vi.mocked(ipc.generateDailyOutput).mockResolvedValueOnce({ ...doc, policy_stamp: { session: "test", generation: 3 } });
+        fireEvent.click(screen.getByRole("button", { name: "Generate" }));
+        expect(await screen.findByText(/Source recorded in Editor/)).toBeInTheDocument();
+    });
+
     it("keeps a newer event watermark while the initial snapshot is pending", async () => {
         let notify!: (stamp: ipc.PrivacyPolicyStamp) => void;
         let finish!: (stamp: ipc.PrivacyPolicyStamp) => void;

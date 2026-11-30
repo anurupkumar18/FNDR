@@ -97,22 +97,50 @@ export function OutputsPanel({ isVisible, onClose, onOpenMemoryById }: OutputsPa
     useEffect(() => {
         let disposed = false;
         let unlisten: (() => void) | undefined;
+        let subscribed = false;
+        let initialized = false;
+        let retryAfterFlight = false;
+        let inFlight: Promise<void> | undefined;
+
+        const refresh = () => {
+            if (disposed) return;
+            if (!subscribed || inFlight) { retryAfterFlight = true; return; }
+            const task = getPrivacyPolicyStamp().then((snapshot) => {
+                if (disposed) return;
+                const observed = policy.current;
+                if (observed && observed.session !== snapshot.session) throw new Error("Privacy status changed. Try again.");
+                if (!observed || snapshot.generation > observed.generation) policy.current = snapshot;
+                initialized = true;
+            });
+            inFlight = task;
+            policyReady.current = task;
+            void task.then(() => {
+                inFlight = undefined;
+                retryAfterFlight = false;
+            }, () => {
+                inFlight = undefined;
+                if (retryAfterFlight && !disposed) { retryAfterFlight = false; refresh(); }
+            });
+        };
+
         policyReady.current = listenPrivacyPolicyChanges((stamp) => {
             if (disposed) return;
             const previous = policy.current;
-            if (previous?.session === stamp.session && previous.generation >= stamp.generation) return;
+            if (previous?.session === stamp.session && previous.generation >= stamp.generation) {
+                if (!initialized) refresh();
+                return;
+            }
             policy.current = stamp;
             generation.current += 1;
             setDoc(null); setCard(null); setLastTrustId(null);
             if (generation.current > 1) setMessage("Privacy settings changed. Generate the output again.");
-        }).then(async (dispose) => {
+            if (!initialized) refresh();
+        }).then((dispose) => {
             if (disposed) { dispose(); return; }
             unlisten = dispose;
-            const initial = await getPrivacyPolicyStamp();
-            if (disposed) return;
-            const observed = policy.current;
-            if (observed && observed.session !== initial.session) throw new Error("Privacy status changed. Try again.");
-            if (!observed || initial.generation > observed.generation) policy.current = initial;
+            subscribed = true;
+            refresh();
+            return policyReady.current;
         });
         void policyReady.current.catch(() => {});
         return () => { disposed = true; generation.current += 1; unlisten?.(); };
