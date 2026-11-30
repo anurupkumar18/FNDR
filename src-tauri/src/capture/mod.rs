@@ -7397,24 +7397,21 @@ mod tests {
 
                 let anchor = continuity_anchor_for_memory(&incoming).expect("continuity anchor");
                 let mut continuity_index = HashMap::from([(anchor, existing.id.clone())]);
-                let before = runtime_metrics::counter("mem.outcome.merged_persisted");
+                let mut batch = Vec::new();
+                let (merged, counters) = runtime_metrics::observe_test_counters(Box::pin(
+                    merge_or_append_memory_record(
+                        &state,
+                        &mut batch,
+                        &mut continuity_index,
+                        incoming,
+                        None,
+                        None,
+                    ),
+                ))
+                .await;
 
-                let merged = merge_or_append_memory_record(
-                    &state,
-                    &mut Vec::new(),
-                    &mut continuity_index,
-                    incoming,
-                    None,
-                    None,
-                )
-                .await
-                .expect("persisted continuity merge");
-
-                assert_eq!(merged.id, existing.id);
-                assert_eq!(
-                    runtime_metrics::counter("mem.outcome.merged_persisted"),
-                    before + 1
-                );
+                assert_eq!(merged.expect("persisted continuity merge").id, existing.id);
+                assert_eq!(counters.get("mem.outcome.merged_persisted"), Some(&1));
             });
     }
 

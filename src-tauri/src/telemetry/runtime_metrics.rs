@@ -174,8 +174,28 @@ pub fn record_ms_with_meta(op: &'static str, ms: u64, meta: Option<&'static str>
     global().record_ms_with_meta(op, ms, meta);
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    static TEST_COUNTERS: std::sync::Arc<Mutex<HashMap<&'static str, u64>>>;
+}
+
+/// Test-only observation of bumps in this task; spawned tasks do not inherit the scope.
+#[cfg(test)]
+pub(crate) async fn observe_test_counters<T>(
+    future: impl std::future::Future<Output = T>,
+) -> (T, HashMap<&'static str, u64>) {
+    let observed = std::sync::Arc::new(Mutex::new(HashMap::new()));
+    let result = TEST_COUNTERS.scope(observed.clone(), future).await;
+    let counters = observed.lock().clone();
+    (result, counters)
+}
+
 pub fn bump(counter: &'static str) {
     global().bump(counter);
+    #[cfg(test)]
+    let _ = TEST_COUNTERS.try_with(|observed| {
+        *observed.lock().entry(counter).or_insert(0) += 1;
+    });
 }
 
 /// Return the current value of a named counter without changing it.
@@ -412,6 +432,23 @@ mod tests {
         m.bump("c1");
         let (_, c, _) = m.snapshot_inner();
         assert_eq!(c.get("c1"), Some(&2));
+    }
+
+    #[tokio::test]
+    async fn scoped_counter_excludes_other_tasks_but_keeps_global_bumps() {
+        const NAME: &str = "test.scoped_counter_isolation";
+        let before = counter(NAME);
+        let (_, observed) = observe_test_counters(async {
+            bump(NAME);
+            tokio::spawn(async {
+                bump(NAME);
+            })
+            .await
+            .unwrap();
+        })
+        .await;
+        assert_eq!(observed.get(NAME), Some(&1));
+        assert_eq!(counter(NAME), before + 2);
     }
 
     #[test]
