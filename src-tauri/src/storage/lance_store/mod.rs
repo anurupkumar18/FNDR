@@ -1175,6 +1175,16 @@ impl Store {
         &self,
         records: &[MemoryRecord],
     ) -> Result<usize, Box<dyn std::error::Error>> {
+        self.add_batch_if_admitted(records, |_| true).await
+    }
+
+    /// Recheck original capture policy after waiting for admitted Store writers.
+    /// The callback is synchronous and must not acquire this Store's gate.
+    pub(crate) async fn add_batch_if_admitted(
+        &self,
+        records: &[MemoryRecord],
+        may_publish: impl Fn(&MemoryRecord) -> bool,
+    ) -> Result<usize, Box<dyn std::error::Error>> {
         if records.is_empty() {
             return Ok(0);
         }
@@ -1184,7 +1194,9 @@ impl Store {
             .map(normalize_record_for_index)
             .filter(is_indexable_memory_record)
             .collect::<Vec<_>>();
-        let compacted = dedup_records_for_insert(&normalized);
+        let mut compacted = dedup_records_for_insert(&normalized);
+        let _write = self.write_admission.lock().await;
+        compacted.retain(|record| may_publish(record));
         let skipped_count = incoming_count.saturating_sub(normalized.len());
         let deduped_count = normalized.len().saturating_sub(compacted.len());
         let inserted_count = compacted.len();
@@ -1198,7 +1210,7 @@ impl Store {
         if compacted.is_empty() {
             return Ok(0);
         }
-        self.insert_memory_batch(&compacted).await?;
+        self.insert_memory_batch_locked(&compacted).await?;
         Ok(inserted_count)
     }
 
@@ -1270,6 +1282,7 @@ impl Store {
             .map(|record| record.id.clone())
             .collect();
         if !forgotten.is_empty() {
+            self.remove_observations_for_parents(&forgotten).await?;
             self.delete_verbatim_for_memories_locked(&forgotten).await?;
         }
         let normalized = records
@@ -2123,6 +2136,7 @@ impl Store {
             escaped, escaped
         );
         let ids = self.memory_ids_for_filter(&filter).await?;
+        self.remove_observations_for_parents(&ids).await?;
         self.table.delete(&filter).await?;
         for id in &ids {
             self.delete_chunks_for_memories_locked(&[id.clone()])
@@ -2204,6 +2218,7 @@ impl Store {
         if ids.is_empty() {
             return Ok((ids, 0));
         }
+        self.remove_observations_for_parents(&ids).await?;
         self.table.delete(filter).await?;
         let chunks = self.delete_chunks_for_memories_locked(&ids).await?;
         self.delete_verbatim_for_memories_locked(&ids).await?;
@@ -2845,6 +2860,7 @@ impl Store {
     }
 
     async fn delete_all_locked(&self) -> Result<(), Box<dyn std::error::Error>> {
+        self.clear_observation_index().await?;
         self.table.delete("id IS NOT NULL").await?;
         self.memories_v5_table.delete("id IS NOT NULL").await?;
         self.memory_chunks_table
@@ -2898,6 +2914,7 @@ impl Store {
         );
         let ids = self.memory_ids_for_filter(&filter).await?;
 
+        self.remove_observations_for_parents(&ids).await?;
         // Count before deletion.
         let before = self.table.count_rows(None).await?;
         self.delete_chunks_for_memories_locked(&ids).await?;
@@ -2928,6 +2945,7 @@ impl Store {
     ) -> Result<usize, Box<dyn std::error::Error>> {
         let before = self.table.count_rows(None).await?;
         let id = sql_escape(memory_id);
+        self.remove_observations_for_parents(&[memory_id.to_string()]).await?;
         self.table.delete(&format!("id = '{id}'")).await?;
         self.memories_v5_table
             .delete(&format!("id = '{id}'"))
@@ -3283,3 +3301,6 @@ fn validate_memory_chunk_vectors(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod observation_erasure_tests;
