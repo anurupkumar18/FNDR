@@ -333,7 +333,7 @@ async fn review_one_memory_inner(
         return Ok(skipped(job, "source_text_unavailable"));
     }
     #[cfg(not(test))]
-    let _budget = if control.is_some() && mode == ReviewWriteMode::ReviewedLocal {
+    let mut budget = if control.is_some() && mode == ReviewWriteMode::ReviewedLocal {
         let Some(permit) = crate::system_resources::reserve_review_budget() else {
             return Ok(skipped(job, "review_time_budget"));
         };
@@ -373,7 +373,15 @@ async fn review_one_memory_inner(
     let input = ReviewInput::from_record(&record, Vec::new());
     let mut timed_out = false;
     let result = tokio::select! {
-        value = provider.review_controlled(&input, native.cancelled.clone(), native.deadline) => value,
+        value = provider.review_controlled(&input, native.cancelled.clone(), native.deadline) => {
+            #[cfg(not(test))]
+            if value.is_ok() {
+                if let Some(permit) = budget.as_mut() {
+                    permit.provider_completed();
+                }
+            }
+            value
+        },
         _ = async {
             loop {
                 if native.check().is_err() || !allowed(&before, control, mode) { break; }
