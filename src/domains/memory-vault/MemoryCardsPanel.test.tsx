@@ -88,18 +88,18 @@ describe("MemoryCardsPanel", () => {
         vi.mocked(listMemoryCards).mockResolvedValue([card(1), card(2)]);
         render(<MemoryCardsPanel isVisible onClose={() => {}} appNames={["VS Code"]} feature="vault" focusMemoryId="memory-2" />);
 
-        const details = await screen.findByRole("dialog", { name: "Expanded memory: Memory 2" });
+        const details = await screen.findByRole("dialog", { name: "Expanded memory: Window: Memory 2" });
         expect(details).toBeInTheDocument();
         fireEvent.click(within(details).getByRole("button", { name: "Close memory details" }));
-        expect(screen.queryByRole("dialog", { name: "Expanded memory: Memory 2" })).not.toBeInTheDocument();
+        expect(screen.queryByRole("dialog", { name: "Expanded memory: Window: Memory 2" })).not.toBeInTheDocument();
     });
 
     it("does not open a requested memory absent from the current permitted index", async () => {
         vi.mocked(listMemoryCards).mockResolvedValue([card(1)]);
         render(<MemoryCardsPanel isVisible onClose={() => {}} appNames={["VS Code"]} feature="vault" focusMemoryId="memory-2" />);
 
-        await screen.findByText("Memory 1");
-        expect(screen.queryByRole("dialog", { name: "Expanded memory: Memory 2" })).not.toBeInTheDocument();
+        await screen.findByRole("button", { name: "Open memory: Window: Memory 1" });
+        expect(screen.queryByRole("dialog", { name: /Expanded memory:/ })).not.toBeInTheDocument();
     });
 
     it("shows an evidence-backed trace when the vault index finishes loading", async () => {
@@ -130,21 +130,21 @@ describe("MemoryCardsPanel", () => {
         expect(alert).toHaveTextContent("store busy");
         fireEvent.click(within(alert).getByRole("button", { name: "Try again" }));
 
-        expect(await screen.findByText("Memory 1")).toBeInTheDocument();
+        expect(await screen.findByRole("button", { name: "Open memory: Window: Memory 1" })).toBeInTheDocument();
         expect(listMemoryCards).toHaveBeenCalledTimes(2);
     });
 
     it("tells an empty vault from a filter with no matches, and clears filters in one click", async () => {
         vi.mocked(listMemoryCards).mockResolvedValue([card(1)]);
         renderVault();
-        await screen.findByText("Memory 1");
+        await screen.findByRole("button", { name: "Open memory: Window: Memory 1" });
 
         fireEvent.change(screen.getByRole("searchbox", { name: "Filter memories by text" }), {
             target: { value: "nothing like this" },
         });
         expect(screen.getByRole("heading", { name: "No memories match these filters" })).toBeInTheDocument();
         fireEvent.click(screen.getByRole("button", { name: "Clear filters" }));
-        expect(screen.getByText("Memory 1")).toBeInTheDocument();
+        expect(screen.getByRole("button", { name: "Open memory: Window: Memory 1" })).toBeInTheDocument();
 
         cleanup();
         vi.mocked(listMemoryCards).mockResolvedValue([]);
@@ -203,11 +203,11 @@ describe("MemoryCardsPanel", () => {
         expect(screen.getByRole("combobox", { name: "When" })).toBeInTheDocument();
         expect(screen.getByRole("combobox", { name: "Activity" })).toBeInTheDocument();
         expect(screen.getByText("Showing 300 of 1,500")).toBeInTheDocument();
-        expect(screen.queryByText("Memory 300")).toBeNull();
+        expect(document.querySelector('[data-card-id="memory-300"]')).toBeNull();
 
         fireEvent.click(screen.getByRole("button", { name: "Show 300 more memories" }));
 
-        expect(await screen.findByText("Memory 300")).toBeInTheDocument();
+        await waitFor(() => expect(document.querySelector('[data-card-id="memory-300"]')).toBeInTheDocument());
     });
 
     it("keeps low-signal captures out of the normal list and reveals only their safe review metadata", async () => {
@@ -229,7 +229,7 @@ describe("MemoryCardsPanel", () => {
             />,
         );
 
-        expect(await screen.findByText("Memory 1")).toBeInTheDocument();
+        expect(await screen.findByRole("button", { name: "Open memory: Window: Memory 1" })).toBeInTheDocument();
         expect(screen.queryByText("ChatGPT_178970.png")).toBeNull();
 
         fireEvent.click(await screen.findByRole("button", { name: "Vault options" }));
@@ -254,10 +254,10 @@ describe("MemoryCardsPanel", () => {
             />,
         );
 
-        fireEvent.click(await screen.findByRole("button", { name: "Open memory: Memory 1" }));
+        fireEvent.click(await screen.findByRole("button", { name: "Open memory: Window: Memory 1" }));
 
         expect(
-            await screen.findByRole("dialog", { name: "Expanded memory: Memory 1" }),
+            await screen.findByRole("dialog", { name: "Expanded memory: Window: Memory 1" }),
         ).toBeInTheDocument();
         expect(getMemoryDebugInspector).not.toHaveBeenCalled();
         expect(screen.queryByText(/"memory_id"/)).not.toBeInTheDocument();
@@ -281,7 +281,7 @@ describe("MemoryCardsPanel", () => {
             />,
         );
 
-        fireEvent.click(await screen.findByRole("button", { name: "Open memory: Memory 1" }));
+        fireEvent.click(await screen.findByRole("button", { name: "Open memory: Window: Memory 1" }));
         fireEvent.click(screen.getByRole("button", { name: "Find similar screens" }));
 
         expect(screen.getByRole("button", { name: "Finding similar screens" })).toBeDisabled();
@@ -311,7 +311,7 @@ describe("MemoryCardsPanel", () => {
         expect(trace).toHaveTextContent("1 match returned");
         fireEvent.click(result);
         expect(
-            await screen.findByRole("dialog", { name: "Expanded memory: Memory 2" }),
+            await screen.findByRole("dialog", { name: "Expanded memory: Window: Memory 2" }),
         ).toBeInTheDocument();
     });
 
@@ -340,7 +340,7 @@ describe("MemoryCardsPanel", () => {
         expect(within(today).getByRole("img", { name: "Document" })).toBeInTheDocument();
         const yesterday = screen.getByRole("region", { name: "Yesterday" });
         expect(within(yesterday).getByRole("heading", { name: /Terminal/ })).toBeInTheDocument();
-        expect(within(yesterday).getByRole("button", { name: "Open memory: Ran the test suite" })).toBeInTheDocument();
+        expect(within(yesterday).getByRole("button", { name: "Open memory: Window: Memory 3" })).toBeInTheDocument();
         expect(within(yesterday).getByRole("img", { name: "Screen capture" })).toBeInTheDocument();
     });
 
@@ -359,13 +359,13 @@ describe("MemoryCardsPanel", () => {
         renderVault();
 
         const toggle = await screen.findByRole("button", { name: /^2 more moments/ });
-        expect(screen.getAllByRole("button", { name: "Open memory: Drafted the demo script" })).toHaveLength(1);
+        expect(screen.getAllByRole("button", { name: /Open memory: Window: Memory [123]/ })).toHaveLength(1);
         expect(toggle).toHaveAttribute("aria-expanded", "false");
 
         fireEvent.click(toggle);
 
         expect(toggle).toHaveAttribute("aria-expanded", "true");
-        expect(screen.getAllByRole("button", { name: "Open memory: Drafted the demo script" })).toHaveLength(3);
+        expect(screen.getAllByRole("button", { name: /Open memory: Window: Memory [123]/ })).toHaveLength(3);
     });
 
     it("prints the folded session time range on its row", async () => {
@@ -401,8 +401,8 @@ describe("MemoryCardsPanel", () => {
             "3 moments over 42 min",
         );
         expect(screen.getByText("In this session").parentElement).toHaveTextContent("2 decisions");
-        expect(screen.getByText(earlier)).toBeInTheDocument();
-        expect(screen.getByText("Earlier in this session")).toBeInTheDocument();
+        expect(screen.queryByText(earlier)).toBeNull();
+        expect(screen.queryByText("Earlier in this session")).toBeNull();
     });
 
     it("links a session to one in another app that touched the same file", async () => {
@@ -429,7 +429,7 @@ describe("MemoryCardsPanel", () => {
         const [first] = await screen.findAllByText("Same stretch of work");
         const link = within(first.parentElement!).getByRole("button", { name: "Terminal" });
         fireEvent.click(link);
-        expect(document.activeElement).toHaveAccessibleName("Open memory: Ran the tests");
+        expect(document.activeElement).toHaveAccessibleName("Open memory: Window: Memory 2");
     });
 
     it("reopens a row's source in one click and a folded duplicate's source in two", async () => {
@@ -503,7 +503,7 @@ describe("MemoryCardsPanel", () => {
         expect(screen.queryByText("Old selected label")).toBeNull();
         expect(screen.queryByLabelText("Review backlog counts")).toBeNull();
         rerender(<MemoryCardsPanel isVisible onClose={() => {}} appNames={["VS Code"]} feature="vault" />);
-        expect(await screen.findByRole("button", { name: "Open memory: Memory 1" })).toBeInTheDocument();
+        expect(await screen.findByRole("button", { name: "Open memory: Window: Memory 1" })).toBeInTheDocument();
         rerender(<MemoryCardsPanel isVisible onClose={() => {}} appNames={["VS Code"]} feature="graph" />);
         expect(await screen.findByRole("button", { name: "Select Next selected label" })).toBeInTheDocument();
         expect(screen.queryByRole("complementary", { name: "Graph node detail" })).toBeNull();
@@ -528,7 +528,7 @@ describe("MemoryCardsPanel", () => {
         await waitFor(() => expect(screen.queryByRole("complementary", { name: "Graph node detail" })).toBeNull());
         expect(screen.queryByLabelText("Review backlog counts")).toBeNull();
         rerender(<MemoryCardsPanel isVisible onClose={() => {}} appNames={["VS Code"]} feature="vault" />);
-        expect(await screen.findByRole("button", { name: "Open memory: Memory 1" })).toBeInTheDocument();
+        expect(await screen.findByRole("button", { name: "Open memory: Window: Memory 1" })).toBeInTheDocument();
         rerender(<MemoryCardsPanel isVisible onClose={() => {}} appNames={["VS Code"]} feature="graph" />);
         expect(await screen.findByRole("button", { name: "Select Old graph detail" })).toBeInTheDocument();
         expect(screen.queryByRole("complementary", { name: "Graph node detail" })).toBeNull();

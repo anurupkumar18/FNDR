@@ -84,8 +84,10 @@ export function MemoryCard({
     const [deleteState, setDeleteState] = useState<
         "idle" | "confirming" | "deleting" | "error"
     >("idle");
-    const previewText = withoutTitleEcho(pickPreviewText(card), card.title);
     const isAgentNote = card.source_type === "agent";
+    const unreviewed = isUnverifiedCapture(card);
+    const displayTitle = memoryDisplayTitle(card);
+    const previewText = withoutTitleEcho(pickPreviewText(card), displayTitle);
     const sourceLabel = isAgentNote
         ? `Agent note${card.added_by ? ` · Added by ${card.added_by}` : ""}`
         : card.app_name;
@@ -115,7 +117,7 @@ export function MemoryCard({
                 className={cls}
                 onClick={onOpen ? () => onOpen(card) : undefined}
                 role={onOpen ? "button" : undefined}
-                aria-label={onOpen ? `Open memory: ${card.title}` : undefined}
+                aria-label={onOpen ? `Open memory: ${displayTitle}` : undefined}
                 tabIndex={onOpen ? 0 : undefined}
                 onKeyDown={(e) => {
                     if (!onOpen) return;
@@ -127,7 +129,7 @@ export function MemoryCard({
             >
                 <span className="fndr-mc-bar" aria-hidden="true" />
                 <div className="fndr-mc-c-main">
-                    <span className="fndr-mc-c-title">{card.title}</span>
+                    <span className="fndr-mc-c-title">{displayTitle}</span>
                     {previewText ? (
                         <span className="fndr-mc-c-preview" title={previewText}>
                             {card.low_confidence && (
@@ -146,12 +148,12 @@ export function MemoryCard({
                         {sourceLabel}
                         {card.reopen_page ? ` · page ${card.reopen_page}` : null}
                     </em>
-                    {card.activity_type && card.activity_type !== "other" && (
+                    {!unreviewed && card.activity_type && card.activity_type !== "other" && (
                         <span className="fndr-mc-c-chip fndr-mc-c-chip--activity" aria-label={`activity: ${activityLabel(card.activity_type)}`}>
                             {activityLabel(card.activity_type)}
                         </span>
                     )}
-                    {Array.isArray(card.files_touched) && card.files_touched.length > 0 && (
+                    {!unreviewed && Array.isArray(card.files_touched) && card.files_touched.length > 0 && (
                         <span
                             className="fndr-mc-c-chip fndr-mc-c-chip--files"
                             title={card.files_touched.join("\n")}
@@ -215,7 +217,7 @@ export function MemoryCard({
 
             {headerSlot}
 
-            <h3 className="fndr-mc-title">{card.title}</h3>
+            <h3 className="fndr-mc-title">{displayTitle}</h3>
 
             {previewText && !(variant === "expanded" && previewText.trim() === card.insight_what_happened?.trim()) && (
                 <p className="fndr-mc-preview">
@@ -454,6 +456,14 @@ function safeText(value: string | undefined | null): string {
     return isMetaOcrNarration(t) ? "" : t;
 }
 
+export function isUnverifiedCapture(card: MemoryCardData): boolean {
+    return card.source_type !== "agent" && (!isReviewed(card) || card.text_source === "ocr" || card.source_type === "screen_visual");
+}
+
+export function memoryDisplayTitle(card: MemoryCardData): string {
+    return !isUnverifiedCapture(card) ? card.title : card.window_title?.trim() ? `Window: ${card.window_title.trim()}` : `${card.app_name || "App"} capture`;
+}
+
 function isReviewed(card: MemoryCardData): boolean {
     return (
         card.enrichment_status === "reviewed_local" ||
@@ -466,7 +476,8 @@ export function pickPreviewText(card: MemoryCardData): string {
     if (card.source_type === "agent") {
         return card.display_summary || card.internal_context || card.summary;
     }
-    // 1. insight_what_happened wins; it's the synthesized, reviewer-grade summary.
+    if (isUnverifiedCapture(card)) return "";
+    // Reviewed insight is preferred over the other reviewed fields.
     const insight = safeText(card.insight_what_happened);
     if (insight) return insight;
 
@@ -482,12 +493,6 @@ export function pickPreviewText(card: MemoryCardData): string {
     const context = safeText(card.internal_context);
     if (context) {
         return context.length > 220 ? context.slice(0, 220) : context;
-    }
-
-    // 4. Unreviewed display_summary / summary, only when not meta narration.
-    if (!isReviewed(card)) {
-        const fallbackSummary = safeText(card.display_summary) || safeText(card.summary);
-        if (fallbackSummary) return fallbackSummary;
     }
 
     // 5. context array (e.g. ["Site: foo.com", "File: bar.rs"]) joined.

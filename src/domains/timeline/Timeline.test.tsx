@@ -20,6 +20,16 @@ const sample: MemoryCard = {
 afterEach(cleanup);
 
 describe("Timeline", () => {
+    it("keeps a pending generated claim in a collapsed disclosure", () => {
+        const claim = "Viewed VIVA_PREP.md";
+        render(<Timeline results={[{ ...sample, app_name: "Messages", title: claim, summary: claim, insight_what_happened: claim, enrichment_status: "pending" }]} isLoading={false} query="messages" selectedResultId={null} onSelectResult={vi.fn()} />);
+        expect(screen.getByRole("heading", { name: "Window: Test window" })).toBeInTheDocument();
+        const details = screen.getByText("Saved description (unverified)").closest("details");
+        expect(details).not.toHaveAttribute("open");
+        expect(details).toHaveTextContent(claim);
+        expect(screen.queryByText("What happened")).toBeNull();
+    });
+
     it("shows loading state", () => {
         render(
             <Timeline
@@ -114,7 +124,7 @@ describe("Timeline", () => {
     it("renders result meta including score in eval UI", () => {
         render(
             <Timeline
-                results={[sample]}
+                results={[{ ...sample, enrichment_status: "reviewed_local" }]}
                 isLoading={false}
                 query="q"
                 selectedResultId={sample.id}
@@ -137,6 +147,7 @@ describe("Timeline", () => {
     it("does not repeat a summary that says the same thing as its title", () => {
         const duplicate = {
             ...sample,
+            enrichment_status: "reviewed_local",
             title: "Alpha demo script \u2013 Google Docs",
             summary: "Alpha demo script \u2013 Google Docs",
         };
@@ -178,7 +189,7 @@ describe("Timeline", () => {
         const onSelectResult = vi.fn();
         render(
             <Timeline
-                results={[sample]}
+                results={[{ ...sample, enrichment_status: "reviewed_local" }]}
                 isLoading={false}
                 query="test"
                 selectedResultId={null}
@@ -218,7 +229,7 @@ describe("Timeline", () => {
 
         expect(screen.getByText("Unknown app")).toBeInTheDocument();
         expect(screen.getByText("Time unavailable")).toBeInTheDocument();
-        expect(screen.getByRole("button", { name: "Select memory: Captured memory" })).toBeInTheDocument();
+        expect(screen.getByRole("button", { name: "Select memory: App capture" })).toBeInTheDocument();
     });
 
     it("reveals the next result page from the Load More control", () => {

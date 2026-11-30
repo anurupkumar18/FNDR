@@ -305,6 +305,31 @@ describe("MemoryCard — compact preview priority", () => {
     });
 });
 
+describe("Unreviewed capture presentation", () => {
+    it("withholds reviewed OCR descriptions while preserving reviewed AX", () => {
+        const claim = "Viewed a file";
+        const card = makeCard({ enrichment_status: "reviewed_local", text_source: "ocr", insight_what_happened: claim });
+        const { rerender } = render(<MemoryCard variant="compact" card={card} />);
+        expect(screen.queryByTitle(claim)).toBeNull();
+        rerender(<MemoryCard variant="compact" card={{ ...card, text_source: "ax" }} />);
+        expect(screen.getByTitle(claim)).toBeTruthy();
+    });
+
+    it("keeps a generated claim out of the card and behind an unverified disclosure", () => {
+        const claim = "Viewed VIVA_PREP.md";
+        const card = makeCard({ app_name: "Messages", title: claim, enrichment_status: "pending", insight_what_happened: claim, summary: claim });
+        const { unmount } = render(<MemoryCard variant="compact" card={card} />);
+        expect(screen.getByText("Window: src/retrieval/hybrid.rs")).toBeTruthy();
+        expect(screen.queryByText(claim)).toBeNull();
+        unmount();
+        render(<InsightLayers card={card} />);
+        const disclosure = screen.getByText("Saved description (unverified)").closest("details");
+        expect(disclosure).not.toHaveAttribute("open");
+        expect(disclosure).toHaveTextContent(claim);
+        expect(screen.queryByText("What happened")).toBeNull();
+    });
+});
+
 describe("InsightLayers", () => {
     it("hides empty insight rows and internal synthesis identifiers", () => {
         render(
@@ -313,6 +338,7 @@ describe("InsightLayers", () => {
                     insight_what_happened: "Resolved the retrieval router borrow error.",
                     insight_why_mattered: "The capture pipeline can continue safely.",
                     synthesis_branch: "llm_ocr_grounded_visual_fallback",
+                    enrichment_status: "reviewed_local",
                 })}
             />,
         );
