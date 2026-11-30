@@ -10,6 +10,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   verify:
     name: Typecheck and test
@@ -83,6 +87,31 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Refuse to modify a public release
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          status=$(gh api -i "repos/${GITHUB_REPOSITORY}/releases/tags/${GITHUB_REF_NAME}" 2>&1) || {
+            echo "$status" | head -1 | grep -q ' 404 ' && exit 0
+            echo "Could not inspect existing release" >&2
+            exit 1
+          }
+          echo "$status" | sed -n '/^{/,$p' | jq -e '.draft == true' >/dev/null || {
+            echo "Existing release is not a draft" >&2
+            exit 1
+          }
+
+      - name: Install updater signature verifier
+        run: brew install minisign
+
+      - name: Verify updater credentials before the native build
+        id: signing
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: node scripts/release/signing-preflight.mjs src-tauri/tauri.conf.json node_modules/.bin/tauri
+
       # Files search's model helper links its own pinned llama.cpp (ADR 039);
       # tauri.files.conf.json adds it to the bundle's external binaries.
       - name: Build the Files search helper
@@ -94,7 +123,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ steps.signing.outputs.mode == 'configured' && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
@@ -107,7 +136,7 @@ jobs:
           tagName: ${{ github.event_name == 'push' && github.ref_name || '' }}
           releaseName: "FNDR ${{ github.ref_name }}"
           releaseBody: |
-            FNDR for macOS 13+ on Apple Silicon.
+            FNDR beta for macOS 13+ on Apple Silicon. Capture and recall can be incomplete; verify important results against their sources.
 
             1. Download the `.dmg` below and drag FNDR to Applications.
             2. Open FNDR and follow onboarding: it asks for Screen Recording
@@ -115,7 +144,7 @@ jobs:
 
             Signed with Developer ID and notarized by Apple. Later versions
             install from inside the app.
-          releaseDraft: false
+          releaseDraft: true
           prerelease: false
           includeUpdaterJson: true
           args: --config src-tauri/tauri.files.conf.json
@@ -126,13 +155,13 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ steps.signing.outputs.mode == 'configured' && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
         with:
           # Empty on a run by hand: with no tag, tauri-action builds and uploads nothing.
           tagName: ${{ github.event_name == 'push' && github.ref_name || '' }}
           releaseName: "FNDR ${{ github.ref_name }}"
           releaseBody: |
-            FNDR for macOS 13+ on Apple Silicon.
+            FNDR beta for macOS 13+ on Apple Silicon. Capture and recall can be incomplete; verify important results against their sources.
 
             1. Download the `.dmg` below and drag FNDR to Applications.
             2. Open FNDR. macOS will say it can't verify the developer, because
@@ -140,7 +169,7 @@ jobs:
                Security, scroll down, and click "Open Anyway" next to FNDR.
             3. Follow onboarding: it asks for Screen Recording and downloads
                its on-device search model (~90 MB).
-          releaseDraft: false
+          releaseDraft: true
           args: --config src-tauri/tauri.files.conf.json
           # Stays a full release: the updater reads releases/latest, which
           # GitHub never points at a pre-release.
@@ -156,25 +185,41 @@ jobs:
             xcrun stapler validate "$app"
           fi
 
-      # GitHub's /releases/latest/download/<name> URL only stays stable when
-      # every full release carries the same asset name. Keep tauri-action's
-      # versioned DMG and updater artifacts; this is an additional public alias.
-      - name: Publish stable DMG download URL
+      - name: Verify local updater archive
+        run: node scripts/release/verify-updater.mjs src-tauri/target/release/bundle/macos src-tauri/tauri.conf.json
+
+      - name: Verify draft assets and publish
         if: github.event_name == 'push'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set -euo pipefail
+          gh release view "$GITHUB_REF_NAME" --json isDraft --jq '.isDraft' | grep -Fx true
           dmg_path=$(find src-tauri/target/release/bundle/dmg -maxdepth 1 -type f -name '*.dmg' -print -quit)
           test -n "$dmg_path"
           cp "$dmg_path" "$RUNNER_TEMP/FNDR-latest.dmg"
           gh release upload "$GITHUB_REF_NAME" "$RUNNER_TEMP/FNDR-latest.dmg" --clobber
-          gh release view "$GITHUB_REF_NAME" --json assets --jq '.assets[].name' | grep -Fx 'FNDR-latest.dmg'
+          mkdir "$RUNNER_TEMP/release-check"
+          gh release download "$GITHUB_REF_NAME" --dir "$RUNNER_TEMP/release-check"
+          cmp "$dmg_path" "$RUNNER_TEMP/release-check/FNDR-latest.dmg"
+          cmp "$dmg_path" "$RUNNER_TEMP/release-check/$(basename "$dmg_path")"
+          node scripts/release/verify-updater.mjs "$RUNNER_TEMP/release-check" src-tauri/tauri.conf.json "$RUNNER_TEMP/release-check/latest.json" "$GITHUB_REF_NAME"
+          local_archive=$(find src-tauri/target/release/bundle/macos -maxdepth 1 -type f -name '*.app.tar.gz' -print -quit)
+          remote_archive=$(find "$RUNNER_TEMP/release-check" -maxdepth 1 -type f -name '*.app.tar.gz' -print -quit)
+          test -n "$local_archive" && test -n "$remote_archive"
+          cmp "$local_archive" "$remote_archive"
+          cmp "$local_archive.sig" "$remote_archive.sig"
+          gh release view "$GITHUB_REF_NAME" --json isDraft --jq '.isDraft' | grep -Fx true
+          gh release edit "$GITHUB_REF_NAME" --draft=false --verify-tag --latest
 
-      - name: Keep the DMG from a run by hand
+      - name: Keep verified preflight artifacts
         if: github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@v4
         with:
-          name: FNDR-dmg-unpublished
-          path: src-tauri/target/release/bundle/dmg/*.dmg
+          name: FNDR-unpublished
+          path: |
+            src-tauri/target/release/bundle/dmg/*.dmg
+            src-tauri/target/release/bundle/macos/*.app.tar.gz
+            src-tauri/target/release/bundle/macos/*.app.tar.gz.sig
           if-no-files-found: error
           retention-days: 3

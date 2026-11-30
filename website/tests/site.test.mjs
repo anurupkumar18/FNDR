@@ -87,6 +87,17 @@ test("workflows preserve one release path and deploy Pages with least privileges
   assert.match(release, /includeUpdaterJson:\s*true/g);
   assert.match(release, /FNDR-latest\.dmg/);
   assert.match(release, /gh release upload/);
+  assert.equal((release.match(/releaseDraft:\s*true/g) || []).length, 2);
+  assert.doesNotMatch(release, /releaseDraft:\s*false/);
+  assert.ok(release.indexOf('Verify updater credentials before the native build') < release.indexOf('Build, sign, notarize and publish'));
+  assert.ok(release.indexOf('Verify updater credentials before the native build') < release.indexOf('Build the Files search helper'));
+  assert.ok(release.indexOf('Verify local updater archive') < release.indexOf('gh release edit'));
+  assert.match(release, /cancel-in-progress:\s*false/);
+  assert.match(release, /--draft=false --verify-tag --latest/);
+  assert.match(release, /cmp "\$local_archive" "\$remote_archive"/);
+  assert.match(release, /cmp "\$local_archive\.sig" "\$remote_archive\.sig"/);
+  assert.match(release, /gh release edit[^\n]*--draft=false/);
+  assert.match(await read('.github/workflows/test.yml'), /workflow_dispatch:/);
   assert.match(pages, /actions\/configure-pages@v5/);
   assert.match(pages, /actions\/upload-pages-artifact@v4/);
   assert.match(pages, /actions\/deploy-pages@v4/);
