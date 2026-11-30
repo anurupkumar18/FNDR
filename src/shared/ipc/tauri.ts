@@ -417,6 +417,8 @@ export interface MeetingBriefMemory {
     appName: string;
     timestamp: number;
     snippet: string;
+    sourceCategory?: "recorded" | "pending" | "complete" | "captured_text";
+    sourceLine?: number;
 }
 
 /** The next calendar meeting and what FNDR remembers that bears on it. */

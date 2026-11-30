@@ -8,7 +8,7 @@ use crate::proactive_signals::calendar::{
     BRIEF_AHEAD_MS, BRIEF_HISTORY_MS,
 };
 use crate::proactive_signals::eventkit::EventKitCalendar;
-use crate::proactive_signals::meeting_prep::related_thread;
+use crate::proactive_signals::meeting_delta::{observations, SourceCategory};
 use crate::AppState;
 use serde::Serialize;
 use std::sync::atomic::Ordering;
@@ -88,6 +88,8 @@ pub struct BriefMemory {
     pub app_name: String,
     pub timestamp: i64,
     pub snippet: String,
+    pub source_category: SourceCategory,
+    pub source_line: u32,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -196,59 +198,63 @@ pub async fn next_meeting_brief(state: State<'_, Arc<AppState>>) -> Result<Meeti
         query: title.clone(),
         time: Some(format!("range:{}:{}", window.from_ms, window.through_ms)),
         app: None,
-        limit: BRIEF_MEMORIES,
+        limit: 32,
     };
-    let (retrieved, results) = retrieve_search_results(app, &request)
+    let (_, results) = retrieve_search_results(app, &request)
         .await
         .unwrap_or_default();
-    let thread = related_thread(app, &title).await.map(|thread| BriefThread {
-        key: thread.key,
-        title: thread.title,
-    });
+    // The gate serializes rehydration and publication with admitted source
+    // mutations. The callback itself performs no reads or asynchronous work.
+    let _source_guard = app.store.source_projection_guard().await;
     let mut memories = Vec::new();
-    if retrieved.strong_match {
-        for hit in results.into_iter().take(BRIEF_MEMORIES) {
-            let Some(record) = app
-                .store
-                .get_memory_by_id(&hit.id)
-                .await
-                .map_err(|error| error.to_string())?
-            else {
-                continue;
-            };
-            let permitted = {
-                let config = app.config.read();
-                crate::context_runtime::context_memory_is_visible(&record, &config.blocklist)
-            };
-            if !permitted
-                || record.timestamp < window.from_ms
-                || record.timestamp >= window.through_ms
-            {
-                continue;
-            }
-            // Generated summaries are orientation, never proof of completion,
-            // ownership or a decision. Show retained source text as an observation.
-            let snippet: String = record.clean_text.trim().chars().take(280).collect();
+    for hit in results {
+        let Some(record) = app
+            .store
+            .get_memory_by_id(&hit.id)
+            .await
+            .map_err(|error| error.to_string())?
+        else {
+            continue;
+        };
+        if record.id != hit.id {
+            continue;
+        }
+        let permitted = {
+            let config = app.config.read();
+            !app.is_incognito.load(Ordering::SeqCst)
+                && crate::context_runtime::context_memory_is_visible(&record, &config.blocklist)
+        };
+        if !permitted {
+            continue;
+        }
+        for observation in observations(&record, &title, window.from_ms, window.through_ms) {
             memories.push(BriefMemory {
                 title: if record.window_title.trim().is_empty() {
                     record.app_name.clone()
                 } else {
                     record.window_title.clone()
                 },
-                id: record.id,
-                app_name: record.app_name,
+                id: record.id.clone(),
+                app_name: record.app_name.clone(),
                 timestamp: record.timestamp,
-                snippet,
+                snippet: observation.quote,
+                source_category: observation.category,
+                source_line: observation.line,
             });
+            if memories.len() >= BRIEF_MEMORIES {
+                break;
+            }
+        }
+        if memories.len() >= BRIEF_MEMORIES {
+            break;
         }
     }
-
     let brief = MeetingBrief {
         state: BriefState::Ready,
         title: Some(title),
         starts_at: Some(event.starts_at),
-        strong_match: retrieved.strong_match,
-        thread,
+        strong_match: !memories.is_empty(),
+        thread: None,
         memories,
         window: Some(window),
         observations_are_heuristic: true,

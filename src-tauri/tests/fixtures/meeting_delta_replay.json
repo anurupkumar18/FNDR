@@ -1,0 +1,10 @@
+[
+  {"id":"auth-pending","title":"Authentication migration review","source":"Authentication migration plan","quote":"Status: pending","at":150,"expected":"pending","legacy":false},
+  {"id":"auth-complete","title":"Authentication migration review","source":"Authentication migration checklist","quote":"Status: complete","at":180,"expected":"complete","legacy":false},
+  {"id":"auth-proposal","title":"Authentication migration review","source":"Authentication migration notes","quote":"Proposal: mark this complete","at":160,"expected":"recorded","legacy":false},
+  {"id":"auth-request","title":"Authentication migration review","source":"Authentication migration notes","quote":"Please mark this done","at":160,"expected":"recorded","legacy":false},
+  {"id":"auth-legacy","title":"Authentication migration review","source":"Authentication migration notes","quote":"Status: complete","at":170,"expected":"captured_text","legacy":true},
+  {"id":"billing-unrelated","title":"Authentication migration review","source":"Billing migration","quote":"Status: complete","at":160,"expected":"none","legacy":false},
+  {"id":"auth-old","title":"Authentication migration review","source":"Authentication migration notes","quote":"Status: complete","at":99,"expected":"none","legacy":false},
+  {"id":"generic-overlap","title":"Weekly review meeting","source":"Weekly review notes","quote":"Status: complete","at":150,"expected":"none","legacy":false}
+]

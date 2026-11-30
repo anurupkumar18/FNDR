@@ -165,6 +165,7 @@ export function MeetingBriefCard({ onOpenMemory }: MeetingBriefCardProps) {
     const startsAt = brief.startsAt ?? now;
     const soon = startsAt - now <= 15 * 60_000;
     const memoryIds = brief.memories.map((memory) => memory.id);
+    const mixedStatuses = brief.memories.some((memory) => memory.sourceCategory === "pending") && brief.memories.some((memory) => memory.sourceCategory === "complete");
     const openAll: WorkSetLoad = async () => {
         const resolution = await resolveWorkSet(title);
         const set = pickSet(resolution, memoryIds);
@@ -195,12 +196,13 @@ export function MeetingBriefCard({ onOpenMemory }: MeetingBriefCardProps) {
                         {brief.observationsAreHeuristic ? "Potentially related observations" : "Related work"}
                         {brief.thread && <> · <strong>{brief.thread.title}</strong></>}
                     </p>
+                    {mixedStatuses && <p className="meeting-brief-note">Current status is unclear; these sources may refer to different items or times.</p>}
                     <ul className="meeting-brief-list">
                         {brief.memories.map((memory) => (
-                            <li key={memory.id}>
+                            <li key={`${memory.id}-${memory.sourceLine ?? 0}-${memory.snippet}`}>
                                 <button type="button" onClick={() => onOpenMemory(memory.id)} aria-label={`Open memory: ${memory.title}`}>
                                     <span className="meeting-brief-row-top">
-                                        <span className="meeting-brief-app">{memory.appName}</span>
+                                        <span className="meeting-brief-app">{memory.appName}{memory.sourceCategory && <> · {memory.sourceCategory === "pending" ? "Source says pending" : memory.sourceCategory === "complete" ? "Source says complete" : memory.sourceCategory === "captured_text" ? "Captured text; may contain errors" : "Source recorded"}</>}</span>
                                         <span className="meeting-brief-age">{age(memory.timestamp, now)}</span>
                                     </span>
                                     <span className="meeting-brief-row-title">{memory.title}</span>
@@ -215,7 +217,7 @@ export function MeetingBriefCard({ onOpenMemory }: MeetingBriefCardProps) {
                 </>
             ) : (
                 <p className="meeting-brief-note">
-                    No related work found for this meeting yet. FNDR matches on the event’s title, so a more specific title helps.
+                    No related work found in the selected dated sources. A more specific meeting title may help; some source timing or text may be unavailable.
                 </p>
             )}
             {error && <p role="alert" className="meeting-brief-error">{error}</p>}

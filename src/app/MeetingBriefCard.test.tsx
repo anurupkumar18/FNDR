@@ -77,6 +77,21 @@ describe("MeetingBriefCard", () => {
         expect(screen.getByText(/Potentially related observations/)).toBeTruthy();
     });
 
+    it("shows attributed source status and opens its original memory", async () => {
+        ipc.nextMeetingBrief.mockResolvedValue(ready({ memories: [
+            { id: "m1", title: "Authentication migration", appName: "Editor", timestamp: Date.now() - 1000, snippet: "Status: pending", sourceCategory: "pending", sourceLine: 2 },
+            { id: "m2", title: "Authentication migration", appName: "Editor", timestamp: Date.now() - 500, snippet: "Status: complete", sourceCategory: "complete", sourceLine: 4 },
+        ] }));
+        const open = vi.fn();
+        render(<MeetingBriefCard onOpenMemory={open} />);
+        expect(await screen.findByText(/Source says pending/)).toBeTruthy();
+        expect(screen.getByText(/Source says complete/)).toBeTruthy();
+        expect(screen.getByText(/Current status is unclear/)).toBeTruthy();
+        expect(screen.getByText("Status: pending")).toBeTruthy();
+        fireEvent.click(screen.getAllByRole("button", { name: "Open memory: Authentication migration" })[1]);
+        expect(open).toHaveBeenCalledWith("m2");
+    });
+
     it("clears a displayed brief on privacy change and rejects an older in-flight result", async () => {
         let notify: (stamp: { session: string; generation: number }) => void = () => {};
         ipc.listenPrivacyPolicyChanges.mockImplementation(async (handler) => { notify = handler; return () => {}; });
