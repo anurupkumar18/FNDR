@@ -20,7 +20,7 @@ const SRC = "src-tauri/src";
 
 /** Store methods that return many memories at once. */
 const BULK_READS =
-    /\.(list_all_memories|list_recent_results|get_memories_in_range|get_search_results_in_range|get_recent_memories|list_recent_by_session_or_project|vector_search|snippet_vector_search|image_vector_search|chunk_vector_search|chunk_keyword_search|keyword_search|verbatim_text_unchecked)\(/;
+    /\.(stream_review_rows|scan_review_rows|list_all_memories|list_recent_results|get_memories_in_range|get_search_results_in_range|get_recent_memories|list_recent_by_session_or_project|vector_search|snippet_vector_search|image_vector_search|chunk_vector_search|chunk_keyword_search|keyword_search|verbatim_text_unchecked)\(/;
 
 /** Why each reader is safe. "shown" readers name the check they apply. */
 const READERS: Record<string, string> = {
@@ -55,7 +55,8 @@ const READERS: Record<string, string> = {
     "privacy/export.rs": "export: applies memory_is_visible before sealing any memory content",
     "memory_review/backfill.rs": "internal: review queue",
     "memory/reopen_backfill.rs": "internal: upgrades reopen metadata; returns progress counts, never captured content",
-    "memory_review/daily.rs": "internal: review queue",
+    "memory_review/daily.rs": "internal: bounded review scan; per-row source admission before provider and commit",
+    "memory_review/settings.rs": "internal: bounded maintenance status scan; source policy filters before returning counts",
     "memory_review/repair_truncated.rs": "internal: summary repair",
 };
 
