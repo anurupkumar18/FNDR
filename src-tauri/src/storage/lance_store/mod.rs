@@ -346,6 +346,13 @@ impl Store {
         self.observation_rebuild_offset.store(0, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Projection callers must reload/authorize their parent after admission.
+    /// While held, call only child-table methods that do not acquire this gate;
+    /// never run model/embedding work or a guarded parent mutation.
+    pub(crate) async fn source_projection_guard(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.write_admission.lock().await
+    }
+
     /// Update the rebuildable observation index after an authoritative parent
     /// commit. A failure must not undo that parent; coverage stays incomplete.
     pub(crate) async fn index_observations_after_commit(
@@ -1185,8 +1192,16 @@ impl Store {
         records: &[MemoryRecord],
         may_publish: impl Fn(&MemoryRecord) -> bool,
     ) -> Result<usize, Box<dyn std::error::Error>> {
+        self.add_batch_ids_if_admitted(records, may_publish).await.map(|ids| ids.len())
+    }
+
+    pub(crate) async fn add_batch_ids_if_admitted(
+        &self,
+        records: &[MemoryRecord],
+        may_publish: impl Fn(&MemoryRecord) -> bool,
+    ) -> Result<Vec<String>, Box<dyn std::error::Error>> {
         if records.is_empty() {
-            return Ok(0);
+            return Ok(Vec::new());
         }
         let incoming_count = records.len();
         let normalized = records
@@ -1208,10 +1223,10 @@ impl Store {
             "lancedb:add_batch"
         );
         if compacted.is_empty() {
-            return Ok(0);
+            return Ok(Vec::new());
         }
         self.insert_memory_batch_locked(&compacted).await?;
-        Ok(inserted_count)
+        Ok(compacted.into_iter().map(|record| record.id).collect())
     }
 
     /// Product-named wrapper for writing one memory chunk to the stable index.
@@ -1634,6 +1649,7 @@ impl Store {
             })
             .await?;
         self.prune_verbatim_versions(older_than_days).await?;
+        self.compact_observation_index_admitted(older_than_days).await?;
         Ok(stats)
     }
 
