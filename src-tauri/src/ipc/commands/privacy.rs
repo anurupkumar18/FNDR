@@ -663,19 +663,16 @@ mod erasure_tests {
             .unwrap()
             .is_empty());
         let nodes = store.get_all_nodes().await.unwrap();
-        assert!(!nodes.iter().any(|node| node.id == "memory:inside"));
-        assert!(nodes.iter().any(|node| node.id == "memory:outside"));
+        assert!(nodes.is_empty(), "unattributed legacy graph cache is reset");
         let insight_nodes = insight.all_nodes().await.unwrap();
         assert!(!insight_nodes.iter().any(|node| node.id == only_inside.id));
-        assert_eq!(
-            insight_nodes
-                .iter()
-                .find(|node| node.id == shared.id)
-                .unwrap()
-                .source_memory_ids,
-            vec!["outside"]
-        );
+        assert!(!insight_nodes.iter().any(|node| node.id == shared.id));
         assert!(insight.all_edges().await.unwrap().is_empty());
+        let retained = store.get_memory_by_id("outside").await.unwrap().unwrap();
+        graph.ingest_memory(&retained).await.unwrap();
+        let rebuilt = store.get_all_nodes().await.unwrap();
+        assert!(rebuilt.iter().any(|node| node.id == "memory:outside"));
+        assert!(!rebuilt.iter().any(|node| node.id == "memory:inside"));
         let tasks = store.list_tasks().await.unwrap();
         assert!(
             tasks
