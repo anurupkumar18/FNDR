@@ -597,7 +597,7 @@ fn main() {
                 tauri::async_runtime::spawn(async move {
                     tokio::time::sleep(PROACTIVE_NOTIFICATION_STARTUP_DELAY).await;
 
-                    let mut briefing_sent_today = false;
+                    let mut briefing_clock = fndr_lib::proactive_signals::BriefingClock::default();
                     let mut last_stale_check =
                         std::time::Instant::now() - STALE_TASK_CHECK_INTERVAL;
                     let mut last_context_switch_check = std::time::Instant::now();
@@ -625,9 +625,7 @@ fn main() {
                         // ── Morning/evening briefing ──────────────────────────
                         // Send a briefing notification once per day.
                         // Morning (8-10am) or evening (6-8pm).
-                        if !briefing_sent_today
-                            && ((8..=10).contains(&hour) || (18..=20).contains(&hour))
-                        {
+                        if briefing_clock.due(now.date_naive(), hour) {
                             let mode = if hour < 12 { "morning" } else { "evening" };
                             // Written without a model, from the same code as
                             // the To-dos briefing. Empty when the window holds
@@ -648,13 +646,8 @@ fn main() {
                                     &briefing,
                                 );
                                 tracing::info!("Sent {} briefing notification", mode);
-                                briefing_sent_today = true;
+                                briefing_clock.mark_sent(now.date_naive());
                             }
-                        }
-
-                        // Reset flag at midnight
-                        if hour == 0 {
-                            briefing_sent_today = false;
                         }
 
                         // ── Stale task nudge ──────────────────────────────────
