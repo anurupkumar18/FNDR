@@ -36,6 +36,8 @@ interface FileResultProps {
 /** One found file: its name, kind and place, the words that matched, where it lives. */
 export function FileResult({ hit, id, selected, weaker, thumbnail, onSelect, onOpen, className }: FileResultProps) {
     const place = hitPlace(hit);
+    const [failedThumbnail, setFailedThumbnail] = useState<string | null>(null);
+    const usableThumbnail = thumbnail && thumbnail !== failedThumbnail ? thumbnail : undefined;
     return (
         <button
             id={id}
@@ -45,13 +47,13 @@ export function FileResult({ hit, id, selected, weaker, thumbnail, onSelect, onO
             data-selected={selected}
             data-weaker={weaker || undefined}
             className={`file-result ${className ?? ""}`}
-            data-thumbnail={thumbnail !== undefined || undefined}
+            data-thumbnail={usableThumbnail !== undefined || undefined}
             onMouseEnter={onSelect}
             onClick={onOpen}
-            {...dragOutHandlers(hit.path, thumbnail)}
+            {...dragOutHandlers(hit.path, usableThumbnail)}
         >
-            {thumbnail !== undefined && (
-                <img className="file-result-thumbnail" src={thumbnail} alt="" aria-hidden draggable={false} />
+            {usableThumbnail !== undefined && (
+                <img className="file-result-thumbnail" src={usableThumbnail} alt="" aria-hidden draggable={false} onError={() => setFailedThumbnail(usableThumbnail)} />
             )}
             <span className="file-result-title">
                 <span className="file-result-kind" data-kind={hit.kind}>

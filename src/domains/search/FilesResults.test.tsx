@@ -137,6 +137,18 @@ describe("FilesResults", () => {
         await waitFor(() => expect(fileMocks.filesReveal).toHaveBeenCalled());
     });
 
+    it("keeps the file row usable when a thumbnail fails", async () => {
+        fileMocks.filesThumbnails.mockResolvedValue({ value: { "/d/lease.pdf": "data:image/png;base64,broken" }, policy_stamp: { session: "test", generation: 0 } });
+        render(<FilesResults query="lease" />);
+        const row = await screen.findByRole("option", { name: /lease\.pdf/ });
+        await waitFor(() => expect(row.querySelector("img")).not.toBeNull());
+        expect(row).toHaveAttribute("data-thumbnail");
+        fireEvent.error(row.querySelector("img")!);
+        expect(row).not.toHaveAttribute("data-thumbnail");
+        expect(row).toHaveTextContent("lease.pdf");
+        expect(row).toHaveTextContent("p. 3");
+    });
+
     it("filters by kind", async () => {
         render(<FilesResults query="lease" />);
         await screen.findByRole("option", { name: /lease\.pdf/ });
