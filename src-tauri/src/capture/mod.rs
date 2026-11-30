@@ -1461,6 +1461,30 @@ fn validate_structured_memory_extraction(
     (grounding_confidence, issues)
 }
 
+fn text_capture_source_evidence(
+    extraction: Option<&mut StructuredMemoryExtraction>,
+    input: &str,
+    app_name: &str,
+) -> Option<crate::inference::extraction_evidence::ExtractionEvidence> {
+    let observations = crate::inference::extraction_evidence::source_observations_from_ocr(input, app_name);
+    let Some(extraction) = extraction else { return observations; };
+    if let Some(current) = extraction.source_evidence.as_mut() {
+        if let Some(ref observed) = observations {
+            if current.version == observed.version
+                && current.source_sha256 == observed.source_sha256
+                && current.statements.is_empty()
+                && !current.issues.iter().any(|issue| issue == "source_evidence_hash_mismatch")
+            {
+                current.statements = observed.statements.clone();
+            }
+        }
+    } else if let Some(observed) = observations {
+        extraction.source_evidence = Some(observed);
+    }
+    validate_source_evidence(extraction, input);
+    extraction.source_evidence.clone()
+}
+
 /// True when the LLM narrative already mentions the bulk of the topic's
 /// content tokens, so re-emitting a "Topic:" preamble would be redundant
 /// noise. Token overlap on lowercased ascii-alnum words, ≥60% threshold.
@@ -3806,6 +3830,9 @@ pub async fn run_capture_loop(state: Arc<AppState>) -> Result<(), Box<dyn std::e
                 extraction_issues = validated.1;
             }
         }
+        let capture_source_evidence = text_capture_source_evidence(
+            structured_memory.as_mut(), &qwen_cleaned_text, &app_name,
+        );
         // Count "this memory's structured fields are likely hallucinated"
         // signals. Two or more of these stacked with grounding < 0.5 means
         // the row would land as a Willow/Shottr-style polluted card —
@@ -4558,7 +4585,7 @@ pub async fn run_capture_loop(state: Arc<AppState>) -> Result<(), Box<dyn std::e
                 },
                 "raw_pixels_persisted": false,
             },
-            "source_evidence": structured_memory.as_ref().and_then(|m| m.source_evidence.as_ref()),
+            "source_evidence": capture_source_evidence.as_ref(),
             "extraction_grounding_confidence": extraction_grounding_confidence,
             "extraction_issues": extraction_issues.clone(),
             "primary_embed_input": primary_embed_input.chars().take(900).collect::<String>(),
@@ -8320,6 +8347,59 @@ Activity patterns and insights dashboard
         assert!(issues
             .iter()
             .any(|issue| issue == "commands_not_command_like"));
+    }
+
+    #[test]
+    fn text_capture_preserves_observations_when_model_references_fail() {
+        use crate::inference::extraction_evidence::finalize_extraction;
+        let input = "Mira: Do not ship this release.\nBlock: dependency review remains pending.\nLatency: 12 ms / 240 ms.";
+        let mut extraction = StructuredMemoryExtraction {
+            user_intent: "ship immediately".into(),
+            todos: vec!["ship immediately".into()],
+            memory_context: "A fabricated model summary".into(),
+            ..Default::default()
+        };
+        extraction.source_refs.intent = vec![json!(999)];
+        extraction.source_refs.actions = vec![json!(999)];
+        finalize_extraction(&mut extraction, input);
+        extraction.user_intent = "ship immediately".into();
+        extraction.todos = vec!["ship immediately".into()];
+        let evidence = text_capture_source_evidence(Some(&mut extraction), input, "Editor").unwrap();
+        assert!(!evidence.statements.is_empty());
+        assert!(evidence.statements.iter().all(|s| s.kind == "observation" && input.contains(&s.quote)));
+        assert!(evidence.statements.iter().any(|s| s.quote.contains("Do not ship")));
+        assert!(evidence.statements.iter().any(|s| s.quote.contains("12 ms / 240 ms")));
+        assert!(evidence.statements.len() <= 6);
+        assert!(evidence.statements.iter().all(|s| s.quote.chars().count() <= 1024));
+        assert!(evidence.issues.iter().any(|i| i.starts_with("invalid_intent_source_refs")));
+        assert!(evidence.issues.iter().any(|i| i.starts_with("invalid_action_source_refs")));
+        assert!(extraction.user_intent.is_empty() && extraction.todos.is_empty());
+        assert!(!serde_json::to_string(&evidence).unwrap().contains("fabricated"));
+        let independent = text_capture_source_evidence(None, input, "Editor").unwrap();
+        assert_eq!(independent.source_sha256, evidence.source_sha256);
+        assert!(text_capture_source_evidence(None, "", "Editor").is_none());
+    }
+
+    #[test]
+    fn text_capture_preserves_selected_refs_and_rejects_mismatched_source() {
+        use crate::inference::extraction_evidence::finalize_extraction;
+        let input = "Mira: Do not ship this release.\nBlock: dependency review remains pending.";
+        let mut extraction = StructuredMemoryExtraction::default();
+        extraction.source_refs.intent = vec![json!(1)];
+        finalize_extraction(&mut extraction, input);
+        let before = extraction.source_evidence.as_ref().unwrap().statements.clone();
+        let evidence = text_capture_source_evidence(Some(&mut extraction), input, "Editor").unwrap();
+        assert_eq!(evidence.statements, before);
+        let mut rejected = extraction.clone();
+        let rejected_evidence = rejected.source_evidence.as_mut().unwrap();
+        rejected_evidence.statements.clear();
+        rejected_evidence.issues.push("source_evidence_hash_mismatch".into());
+        assert!(text_capture_source_evidence(Some(&mut rejected), input, "Editor").unwrap().statements.is_empty());
+        let mismatched = text_capture_source_evidence(Some(&mut extraction), "Different captured text.", "Editor").unwrap();
+        assert!(mismatched.statements.is_empty());
+        assert!(mismatched.issues.iter().any(|i| i == "source_evidence_hash_mismatch"));
+        let long = format!("{}truncated tail", "a".repeat(4000));
+        assert!(text_capture_source_evidence(None, &long, "Editor").is_none());
     }
 
     #[test]
