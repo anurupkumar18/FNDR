@@ -23,14 +23,29 @@ fn reports_content_retention_noise_and_order_by_split() {
             .collect::<Vec<_>>();
         assert!(!selected.is_empty());
         let (mut kept, mut keep_total, mut dropped, mut drop_total, mut ordered) = (0, 0, 0, 0, 0);
+        let (mut input_bytes, mut output_bytes) = (0, 0);
+        let (mut critical_kept, mut critical_total) = (0, 0);
         for case in &selected {
             let output = build_high_signal_text_for_app(&case.app, &case.input).text;
+            input_bytes += case.input.len();
+            output_bytes += output.len();
             let lines = output.lines().collect::<Vec<_>>();
             let positions = case
                 .keep
                 .iter()
                 .filter_map(|line| lines.iter().position(|out| *out == line))
                 .collect::<Vec<_>>();
+            for line in &case.keep {
+                let lower = line.to_ascii_lowercase();
+                if line.chars().any(|ch| ch.is_ascii_digit())
+                    || [" not ", " no ", " blocked ", " pending ", " | "]
+                        .iter()
+                        .any(|cue| format!(" {lower} ").contains(cue))
+                {
+                    critical_total += 1;
+                    critical_kept += usize::from(lines.contains(&line.as_str()));
+                }
+            }
             kept += positions.len();
             keep_total += case.keep.len();
             dropped += case
@@ -51,7 +66,7 @@ fn reports_content_retention_noise_and_order_by_split() {
                 );
             }
         }
-        println!("{split}: content retained {kept}/{keep_total}; chrome removed {dropped}/{drop_total}; complete ordered cases {ordered}/{}", selected.len());
+        println!("{split}: content retained {kept}/{keep_total}; chrome removed {dropped}/{drop_total}; complete ordered cases {ordered}/{}; critical lines {critical_kept}/{critical_total}; bytes {input_bytes} input / {output_bytes} output", selected.len());
     }
 }
 
