@@ -92,6 +92,13 @@ test("workflows preserve one release path and deploy Pages with least privileges
   assert.ok(release.indexOf('Verify updater credentials before the native build') < release.indexOf('Build, sign, notarize and publish'));
   assert.ok(release.indexOf('Verify updater credentials before the native build') < release.indexOf('Build the Files search helper'));
   assert.ok(release.indexOf('Verify local updater archive') < release.indexOf('gh release edit'));
+  assert.match(release, /signing_mode:\s*\$\{\{ steps\.signing\.outputs\.mode \}\}/);
+  assert.equal((release.match(/needs\.verify\.outputs\.signing_mode == 'configured'/g) || []).length, 2);
+  assert.match(release, /case "\$SIGNING_MODE" in configured\|empty\)/);
+  assert.equal((release.match(/id:\s*signing/g) || []).length, 1);
+  assert.ok(release.indexOf('node --test website/tests/*.test.mjs') < release.indexOf('Verify updater credentials before the native build'));
+  assert.match(release, /apt-get install -y minisign/);
+  assert.match(release, /brew install minisign/);
   assert.match(release, /cancel-in-progress:\s*false/);
   assert.match(release, /--draft=false --verify-tag --latest/);
   assert.match(release, /cmp "\$local_archive" "\$remote_archive"/);

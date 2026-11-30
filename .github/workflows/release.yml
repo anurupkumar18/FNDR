@@ -19,6 +19,8 @@ jobs:
     name: Typecheck and test
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    outputs:
+      signing_mode: ${{ steps.signing.outputs.mode }}
     steps:
       - uses: actions/checkout@v5
       # The updater compares the installed version with the one in the build,
@@ -38,6 +40,16 @@ jobs:
       - run: npm run typecheck
       - run: npm test
       - run: node --test website/tests/*.test.mjs
+      - name: Install updater signature verifier
+        run: sudo apt-get update && sudo apt-get install -y minisign
+
+      - name: Verify updater credentials before the native build
+        id: signing
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: node scripts/release/signing-preflight.mjs src-tauri/tauri.conf.json node_modules/.bin/tauri
+
 
   build-release:
     name: Build and publish macOS release
@@ -106,12 +118,11 @@ jobs:
       - name: Install updater signature verifier
         run: brew install minisign
 
-      - name: Verify updater credentials before the native build
-        id: signing
+      - name: Require verified signing mode
         env:
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: node scripts/release/signing-preflight.mjs src-tauri/tauri.conf.json node_modules/.bin/tauri
+          SIGNING_MODE: ${{ needs.verify.outputs.signing_mode }}
+        run: |
+          case "$SIGNING_MODE" in configured|empty) ;; *) echo "Invalid signing mode" >&2; exit 1 ;; esac
 
       # Files search's model helper links its own pinned llama.cpp (ADR 039);
       # tauri.files.conf.json adds it to the bundle's external binaries.
@@ -124,7 +135,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ steps.signing.outputs.mode == 'configured' && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ needs.verify.outputs.signing_mode == 'configured' && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
@@ -156,7 +167,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ steps.signing.outputs.mode == 'configured' && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ needs.verify.outputs.signing_mode == 'configured' && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
         with:
           # Empty on a run by hand: with no tag, tauri-action builds and uploads nothing.
           tagName: ${{ github.event_name == 'push' && github.ref_name || '' }}
