@@ -49,6 +49,8 @@ pub struct MemoryGraphSnapshot {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct MemoryDebugInspector {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_stamp: Option<crate::privacy::policy::PolicyStamp>,
     pub memory_id: String,
     pub memory_context: String,
     pub project: String,
@@ -671,7 +673,22 @@ pub async fn get_memory_debug_inspector(
     memory_id: String,
     query: Option<String>,
 ) -> Result<MemoryDebugInspector, String> {
-    memory_debug_inspector(state.inner().as_ref(), &memory_id, query.as_deref()).await
+    memory_debug_inspector_stamped(state.inner().as_ref(), &memory_id, query.as_deref()).await
+}
+
+async fn memory_debug_inspector_stamped(
+    state: &AppState,
+    memory_id: &str,
+    query: Option<&str>,
+) -> Result<MemoryDebugInspector, String> {
+    let stamp = state.privacy_policy.snapshot()?;
+    let mut inspector = memory_debug_inspector(state, memory_id, query).await?;
+    let record = state.store.get_memory_by_id(memory_id).await.map_err(|error| error.to_string())?
+        .ok_or_else(|| "Memory is no longer available.".to_string())?;
+    let blocklist = state.config.read().blocklist.clone();
+    if !memory_is_visible(&record, &blocklist) { return Err("Memory is no longer available.".into()); }
+    inspector.policy_stamp = Some(stamp.clone());
+    state.privacy_policy.publish_if_current(&stamp, || inspector)
 }
 
 async fn memory_debug_inspector(
@@ -783,6 +800,7 @@ async fn memory_debug_inspector(
     }
 
     Ok(MemoryDebugInspector {
+        policy_stamp: None,
         memory_id: memory.id.clone(),
         memory_context: memory.memory_context.clone(),
         project: memory.project.clone(),
@@ -1242,6 +1260,20 @@ mod tests {
             raw_evidence: serde_json::json!({"debug_marker":format!("RAW_{id}")}).to_string(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn stamped_inspector_refuses_during_erasure_and_returns_a_fresh_generation() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let state = inspector_state(dir.path());
+        runtime.block_on(state.store.add_batch_preserving_ids(&[inspector_memory("visible")])).unwrap();
+        let first = runtime.block_on(memory_debug_inspector_stamped(&state, "visible", None)).unwrap();
+        let mutation = state.privacy_policy.begin_destructive();
+        assert!(runtime.block_on(memory_debug_inspector_stamped(&state, "visible", None)).is_err());
+        mutation.finish();
+        let second = runtime.block_on(memory_debug_inspector_stamped(&state, "visible", None)).unwrap();
+        assert_ne!(first.policy_stamp, second.policy_stamp);
     }
 
     #[test]

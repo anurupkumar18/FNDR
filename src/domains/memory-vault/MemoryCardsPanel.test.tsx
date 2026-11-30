@@ -21,6 +21,7 @@ vi.mock("@/shared/ipc/tauri", () => ({
     fndrGetMemorySourceStatements: vi.fn().mockResolvedValue([]),
     fndrGetRelatedMemories: vi.fn().mockResolvedValue([]),
     getMemoryDebugInspector: vi.fn().mockResolvedValue({}),
+    listenPrivacyPolicyChanges: vi.fn().mockResolvedValue(() => {}),
     listMemoryCards: vi.fn(),
     listNeedsSignalMemoryCards: vi.fn().mockResolvedValue([]),
     reopenMemory: vi.fn().mockResolvedValue(true),

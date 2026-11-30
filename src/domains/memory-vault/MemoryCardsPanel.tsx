@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
     backfillGraphFromExistingMemories,
     MemoryCard,
@@ -9,6 +9,8 @@ import {
     getMemoryDebugInspector,
     listMemoryCards,
     listNeedsSignalMemoryCards,
+    listenPrivacyPolicyChanges,
+    type PrivacyPolicyStamp,
     reopenMemory,
     type GraphNode,
     type NeedsSignalCard,
@@ -17,6 +19,7 @@ import { reopenOutcomeMessage } from "@/shared/reopenOutcome";
 import { recordOnboardingFunnelEvent } from "@/shared/ipc/onboarding";
 import "./MemoryCardsPanel.css";
 import { InsightLayers } from "./InsightLayers";
+import { PreviousDescriptions } from "./PreviousDescriptions";
 import { KnowledgeGraph } from "./KnowledgeGraph";
 import { GRAPH_SIM_MAX_TICKS, useGraph } from "./useGraph";
 import { ExpandedMemoryCard } from "./ExpandedMemoryCard";
@@ -135,6 +138,9 @@ export function MemoryCardsPanel({
     const [graphDetailLoading, setGraphDetailLoading] = useState(false);
     const [memoryInspector, setMemoryInspector] = useState<MemoryDebugInspector | null>(null);
     const [memoryInspectorLoading, setMemoryInspectorLoading] = useState(false);
+    const inspectorSeq = useRef(0);
+    const policyStamp = useRef<PrivacyPolicyStamp | undefined>(undefined);
+    const policyReady = useRef<Promise<void>>(Promise.resolve());
     const [pathFromId, setPathFromId] = useState<string | null>(null);
     const [pathHighlightIds, setPathHighlightIds] = useState<string[] | null>(null);
     const [hubHighlightIds, setHubHighlightIds] = useState<string[] | null>(null);
@@ -176,6 +182,24 @@ export function MemoryCardsPanel({
     const [reopenPhaseById, setReopenPhaseById] = useState<Record<string, VaultReopenPhase>>({});
     const [reopenNoteById, setReopenNoteById] = useState<Record<string, string>>({});
     const reopenTimersRef = useRef<Map<string, number>>(new Map());
+
+    useLayoutEffect(() => {
+        let disposed = false;
+        let unlisten: (() => void) | undefined;
+        policyReady.current = listenPrivacyPolicyChanges((stamp) => {
+            const previous = policyStamp.current;
+            if (previous?.session === stamp.session && previous.generation >= stamp.generation) return;
+            policyStamp.current = stamp;
+            ++inspectorSeq.current;
+            setSelectedGraphNode(null);
+            setGraphNodeDetail(null);
+            setMemoryInspector(null);
+            setMemoryInspectorLoading(false);
+            setGraphDetailLoading(false);
+        }).then((dispose) => { if (disposed) dispose(); else unlisten = dispose; });
+        void policyReady.current.catch(() => {});
+        return () => { disposed = true; ++inspectorSeq.current; unlisten?.(); };
+    }, []);
 
     useEffect(() => {
         const timers = reopenTimersRef.current;
@@ -282,6 +306,7 @@ export function MemoryCardsPanel({
 
     useEffect(() => {
         if (!isVisible) {
+            ++inspectorSeq.current;
             setSelectedGraphNode(null);
             setGraphNodeDetail(null);
             setMemoryInspector(null);
@@ -582,35 +607,39 @@ export function MemoryCardsPanel({
     };
 
     const handleGraphNodeClick = async (node: GraphNode) => {
+        const request = ++inspectorSeq.current;
         setSelectedGraphNode(node);
         setGraphDetailLoading(true);
         setMemoryInspector(null);
-        let detail: GraphNode = node;
         try {
-            const fresh = await fetchNodeDetail(node.id);
-            if (fresh) {
-                detail = fresh;
-            }
+            await policyReady.current;
+            if (request !== inspectorSeq.current) return;
+            const detail = await fetchNodeDetail(node.id) ?? node;
+            if (request !== inspectorSeq.current) return;
             setGraphNodeDetail(detail);
-        } finally {
             setGraphDetailLoading(false);
-        }
-        const firstMem = detail.source_memory_ids?.[0];
-        if (!firstMem) {
-            return;
-        }
-        setMemoryInspectorLoading(true);
-        try {
-            const insp = await getMemoryDebugInspector(firstMem);
-            setMemoryInspector(insp);
+            const firstMem = detail.source_memory_ids?.[0];
+            if (!firstMem) return;
+            setMemoryInspectorLoading(true);
+            const inspector = await getMemoryDebugInspector(firstMem);
+            if (request !== inspectorSeq.current) return;
+            const seen = policyStamp.current;
+            const stamp = inspector.policy_stamp;
+            if (!stamp || (seen && (stamp.session !== seen.session || stamp.generation < seen.generation))) return;
+            if (!seen || stamp.session !== seen.session || stamp.generation > seen.generation) policyStamp.current = stamp;
+            setMemoryInspector(inspector);
         } catch {
-            setMemoryInspector(null);
+            if (request === inspectorSeq.current) setMemoryInspector(null);
         } finally {
-            setMemoryInspectorLoading(false);
+            if (request === inspectorSeq.current) {
+                setGraphDetailLoading(false);
+                setMemoryInspectorLoading(false);
+            }
         }
     };
 
     const handleCloseGraphDetail = () => {
+        ++inspectorSeq.current;
         setSelectedGraphNode(null);
         setGraphNodeDetail(null);
         setMemoryInspector(null);
@@ -1084,6 +1113,9 @@ export function MemoryCardsPanel({
                                                 <p className="memory-graph-memory-context">
                                                     {memoryInspector.memory_context}
                                                 </p>
+                                            )}
+                                            {!memoryInspectorLoading && memoryInspector && (
+                                                <PreviousDescriptions rawEvidence={memoryInspector.raw_ocr_evidence} />
                                             )}
                                             {!memoryInspectorLoading && !memoryInspector && (
                                                 <p className="memory-graph-detail-muted">

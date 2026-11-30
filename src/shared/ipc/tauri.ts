@@ -466,6 +466,7 @@ export interface MemoryScoreBreakdown {
 }
 
 export interface MemoryDebugInspector {
+    policy_stamp?: PrivacyPolicyStamp;
     memory_id: string;
     memory_context: string;
     project: string;
