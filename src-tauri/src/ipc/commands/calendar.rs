@@ -8,7 +8,9 @@ use crate::proactive_signals::calendar::{
     BRIEF_AHEAD_MS, BRIEF_HISTORY_MS,
 };
 use crate::proactive_signals::eventkit::EventKitCalendar;
-use crate::proactive_signals::meeting_delta::{observations, SourceCategory};
+use crate::proactive_signals::meeting_delta::{
+    observations, retained_text_candidate, SourceCategory,
+};
 use crate::AppState;
 use serde::Serialize;
 use std::sync::atomic::Ordering;
@@ -170,23 +172,19 @@ impl MeetingBrief {
     }
 }
 
-async fn current_observations(
+fn current_observations(
     app: &AppState,
     record: &crate::storage::MemoryRecord,
     meeting: &str,
     window: &BriefWindow,
-) -> Result<Vec<crate::proactive_signals::meeting_delta::DatedObservation>, String> {
+    entry: Option<&crate::storage::VerbatimEntry>,
+) -> Vec<crate::proactive_signals::meeting_delta::DatedObservation> {
     let direct = observations(record, meeting, window.from_ms, window.through_ms, None);
     if !direct.is_empty() {
-        return Ok(direct);
+        return direct;
     }
-    let entry = app
-        .store
-        .verbatim_entry_unchecked(&record.id)
-        .await
-        .map_err(|error| error.to_string())?;
     let Some(entry) = entry else {
-        return Ok(Vec::new());
+        return Vec::new();
     };
     let config = app.config.read();
     if entry.captured_at != record.timestamp
@@ -197,17 +195,17 @@ async fn current_observations(
             chrono::Utc::now().timestamp_millis(),
         )
     {
-        return Ok(Vec::new());
+        return Vec::new();
     }
     let text =
         crate::verbatim::cap_text(&entry.text, config.verbatim.max_bytes_per_memory.min(4000));
-    Ok(observations(
+    observations(
         record,
         meeting,
         window.from_ms,
         window.through_ms,
         Some(&text),
-    ))
+    )
 }
 
 #[tauri::command]
@@ -270,29 +268,43 @@ pub async fn next_meeting_brief(state: State<'_, Arc<AppState>>) -> Result<Meeti
     // The gate serializes rehydration and publication with admitted source
     // mutations. The callback itself performs no reads or asynchronous work.
     let _source_guard = app.store.source_projection_guard().await;
+    let ids = results.iter().map(|hit| hit.id.clone()).collect::<Vec<_>>();
+    let parents = app
+        .store
+        .get_memories_by_ids(&ids)
+        .await
+        .map_err(|error| error.to_string())?;
+    let blocklist = app.config.read().blocklist.clone();
+    let eligible_ids = ids
+        .iter()
+        .filter(|id| {
+            parents.get(*id).is_some_and(|record| {
+                !app.is_incognito.load(Ordering::SeqCst)
+                    && crate::context_runtime::context_memory_is_visible(record, &blocklist)
+                    && retained_text_candidate(record, window.from_ms, window.through_ms)
+            })
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    let retained = app
+        .store
+        .verbatim_entries_unchecked(&eligible_ids)
+        .await
+        .map_err(|error| error.to_string())?;
     let mut groups = Vec::new();
     for hit in results {
-        let Some(record) = app
-            .store
-            .get_memory_by_id(&hit.id)
-            .await
-            .map_err(|error| error.to_string())?
-        else {
+        let Some(record) = parents.get(&hit.id) else {
             continue;
         };
-        if record.id != hit.id {
-            continue;
-        }
-        let permitted = {
-            let config = app.config.read();
-            !app.is_incognito.load(Ordering::SeqCst)
-                && crate::context_runtime::context_memory_is_visible(&record, &config.blocklist)
-        };
-        if !permitted {
+        if app.is_incognito.load(Ordering::SeqCst)
+            || !crate::context_runtime::context_memory_is_visible(record, &blocklist)
+        {
             continue;
         }
         let mut group = Vec::new();
-        for observation in current_observations(app, &record, &title, &window).await? {
+        for observation in
+            current_observations(app, record, &title, &window, retained.get(&record.id))
+        {
             group.push(BriefMemory {
                 title: if record.window_title.trim().is_empty() {
                     record.app_name.clone()
@@ -403,10 +415,17 @@ mod tests {
                     through_ms: at + 1,
                 };
                 let guard = store.source_projection_guard().await;
-                let result =
-                    current_observations(&state, &parent, "Authentication migration", &window)
-                        .await
-                        .unwrap();
+                let entries = store
+                    .verbatim_entries_unchecked(&[parent.id.clone()])
+                    .await
+                    .unwrap();
+                let result = current_observations(
+                    &state,
+                    &parent,
+                    "Authentication migration",
+                    &window,
+                    entries.get(&parent.id),
+                );
                 drop(guard);
                 assert_eq!(result.len(), 1);
                 assert_eq!(result[0].category, SourceCategory::CapturedText);
@@ -423,10 +442,17 @@ mod tests {
                     .await
                     .unwrap();
                 let guard = store.source_projection_guard().await;
-                let stale =
-                    current_observations(&state, &parent, "Authentication migration", &window)
-                        .await
-                        .unwrap();
+                let entries = store
+                    .verbatim_entries_unchecked(&[parent.id.clone()])
+                    .await
+                    .unwrap();
+                let stale = current_observations(
+                    &state,
+                    &parent,
+                    "Authentication migration",
+                    &window,
+                    entries.get(&parent.id),
+                );
                 drop(guard);
                 assert!(stale.is_empty());
             });

@@ -192,6 +192,49 @@ impl Store {
         Ok(None)
     }
 
+    pub(crate) async fn verbatim_entries_unchecked(
+        &self,
+        memory_ids: &[String],
+    ) -> Result<HashMap<String, VerbatimEntry>, Box<dyn std::error::Error>> {
+        let mut entries = HashMap::new();
+        for ids in memory_ids.chunks(128) {
+            let Some(filter) = build_string_match_filter("memory_id", ids) else {
+                continue;
+            };
+            let batches: Vec<RecordBatch> = self
+                .verbatim_table
+                .query()
+                .only_if(filter)
+                .execute()
+                .await?
+                .try_collect()
+                .await?;
+            for batch in &batches {
+                let ids = str_col(batch, "memory_id");
+                let texts = str_col(batch, "text");
+                let times = i64_col(batch, "captured_at");
+                let Some(times) = times else {
+                    continue;
+                };
+                for row in 0..batch.num_rows() {
+                    let id = get_str(&ids, row);
+                    let text = get_str(&texts, row);
+                    if !id.is_empty() && !text.is_empty() {
+                        entries.insert(
+                            id.clone(),
+                            VerbatimEntry {
+                                memory_id: id,
+                                text,
+                                captured_at: times.value(row),
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        Ok(entries)
+    }
+
     /// Which of `ids` are rows of the memories table right now.
     pub async fn persisted_memory_ids(
         &self,

@@ -84,6 +84,33 @@ fn category(quote: &str) -> SourceCategory {
     }
 }
 
+pub fn retained_text_candidate(record: &MemoryRecord, from_ms: i64, through_ms: i64) -> bool {
+    if record.timestamp < from_ms
+        || record.timestamp >= through_ms
+        || record.timestamp <= 0
+        || record.timestamp_start != record.timestamp
+        || record.timestamp_end != record.timestamp
+        || record.is_consolidated
+        || !record.consolidated_from.is_empty()
+        || !matches!(record.source_type.as_str(), "screen" | "browser")
+    {
+        return false;
+    }
+    if record.raw_evidence.trim().is_empty() {
+        return true;
+    }
+    let Ok(raw) = serde_json::from_str::<serde_json::Value>(&record.raw_evidence) else {
+        return false;
+    };
+    raw.is_object()
+        && raw
+            .get("source_evidence")
+            .is_none_or(serde_json::Value::is_null)
+        && raw
+            .get("source_evidence_history")
+            .is_none_or(|history| history.as_array().is_some_and(Vec::is_empty))
+}
+
 /// Source history and merged parents have no statement-specific timestamps.
 /// Their quotes must not be dated using the survivor's timestamp.
 pub fn observations(
