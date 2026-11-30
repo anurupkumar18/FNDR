@@ -215,22 +215,16 @@ pub fn undated_observation(record: &MemoryRecord, meeting: &str) -> Option<Dated
         && record.timestamp_start == record.timestamp_end && !has_history {
         return None;
     }
-    let mut snapshots = Vec::new();
-    if let Some(current) = raw.get("source_evidence").filter(|value| !value.is_null()) {
-        snapshots.push(current);
-    }
     if let Some(history) = history {
-        let items = history.as_array()?;
-        if items.len() > 3 { return None; }
-        snapshots.extend(items);
+        if history.as_array()?.len() > 3 { return None; }
     }
-    for snapshot in snapshots {
-        let single = serde_json::json!({"source_evidence": snapshot}).to_string();
-        if source_evidence_sets_from_raw(&single).len() != 1 { return None; }
-    }
+    let current = raw.get("source_evidence").filter(|value| !value.is_null())?;
+    let current = serde_json::json!({"source_evidence": current}).to_string();
+    let sources = source_evidence_sets_from_raw(&current);
+    if sources.len() != 1 { return None; }
     let topic = words(meeting);
     if topic.is_empty() { return None; }
-    for evidence in source_evidence_sets_from_raw(&record.raw_evidence) {
+    for evidence in sources {
         for statement in evidence.statements {
             let found = words(&statement.quote);
             let shared = topic.intersection(&found).count();
@@ -415,6 +409,12 @@ mod tests {
         assert_eq!(item.quote, "Authentication migration\nStatus: complete\nDo not deploy yet");
         let mut raw: serde_json::Value = serde_json::from_str(&record.raw_evidence).unwrap();
         raw["source_evidence"]["statements"][0]["quote"] = json!("Billing payment completed");
+        record.raw_evidence = raw.to_string();
+        assert!(undated_observation(&record, "Authentication migration review").is_none());
+        let mut other_source = raw["source_evidence"].clone();
+        other_source["source_sha256"] = json!("b".repeat(64));
+        other_source["statements"] = json!([{"kind":"observation","line":1,"quote":"Authentication migration"}]);
+        raw["source_evidence_history"] = json!([other_source]);
         record.raw_evidence = raw.to_string();
         assert!(undated_observation(&record, "Authentication migration review").is_none());
         raw["source_evidence"]["statements"] = json!([]);
