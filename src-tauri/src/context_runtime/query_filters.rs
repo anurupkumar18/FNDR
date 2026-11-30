@@ -64,11 +64,16 @@ pub fn parse_query_filters(
     let masked = QUOTED.replace_all(query, |capture: &regex::Captures<'_>| {
         " ".repeat(capture[0].len())
     });
-    let time_found =
-        find_time(&masked, now).filter(|(span, _)| is_observation_time(&masked, *span));
-    // "notes on Monday" with the monday.com app stored: the same words read
-    // as a day and an app. Read them as the day, and never cut them twice.
-    let app = find_app(&masked, known_apps, time_found.map(|(span, _)| span)).map(|(span, app)| {
+    let time_candidate = find_time(&masked, now);
+    let time_found = time_candidate.filter(|(span, _)| is_observation_time(&masked, *span));
+    // A literal "on Monday" is still a date phrase, not the monday.com app.
+    let protected_time = time_found.map(|(span, _)| span).or_else(|| {
+        time_candidate.and_then(|(span, _)| {
+            let phrase = masked[span.0..span.1].trim_start().to_ascii_lowercase();
+            (phrase.starts_with("on ") || phrase.starts_with("from ")).then_some(span)
+        })
+    });
+    let app = find_app(&masked, known_apps, protected_time).map(|(span, app)| {
         spans.push(span);
         app
     });
@@ -816,17 +821,33 @@ mod tests {
     #[test]
     fn an_app_whose_name_is_a_time_word_does_not_break_parsing() {
         let parsed = parse_query_filters("notes on Monday", now(), &tricky_apps());
-        assert!(parsed.time.is_some() || parsed.app.is_some());
-        assert!(!parsed.text.is_empty());
+        assert!(parsed.time.is_none());
+        assert!(parsed.app.is_none());
+        assert_eq!(parsed.text, "notes on Monday");
+    }
+
+    #[test]
+    fn ambiguous_event_date_remains_content_even_with_an_app_filter() {
+        for query in ["notes on Monday from Slack", "notes from Slack on Monday"] {
+            let parsed = parse_query_filters(query, now(), &tricky_apps());
+            assert_eq!(parsed.time, None, "{query}");
+            assert_eq!(parsed.app.as_deref(), Some("Slack"), "{query}");
+            assert_eq!(parsed.text, "notes on Monday", "{query}");
+        }
+        let named_app = parse_query_filters("notes in Monday", now(), &tricky_apps());
+        assert_eq!(named_app.app.as_deref(), Some("monday.com"));
     }
 
     #[test]
     fn overlapping_weekday_alias_does_not_hide_a_separate_app_filter() {
-        for query in ["notes on Monday from Slack", "notes from Slack on Monday"] {
+        for query in [
+            "notes I saw on Monday from Slack",
+            "notes I saw from Slack on Monday",
+        ] {
             let parsed = parse_query_filters(query, now(), &tricky_apps());
             assert_eq!(parsed.time, Some(day_range(9, 28)), "{query}");
             assert_eq!(parsed.app.as_deref(), Some("Slack"), "{query}");
-            assert_eq!(parsed.text, "notes", "{query}");
+            assert_eq!(parsed.text, "notes I saw", "{query}");
         }
     }
 }
