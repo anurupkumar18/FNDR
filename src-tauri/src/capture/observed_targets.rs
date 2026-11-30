@@ -16,9 +16,23 @@ pub(crate) struct ObservedTarget {
     pub observation_id: String,
     pub observed_at_ms: i64,
     pub acquisition: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_id: Option<String>,
     pub target: Target,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_snapshot_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct UnavailableTarget {
+    pub version: u8,
+    pub observation_id: String,
+    pub observed_at_ms: i64,
+    pub acquisition: String,
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -93,6 +107,8 @@ pub(crate) fn native_target(
         observation_id: id.into(),
         observed_at_ms,
         acquisition: acquisition.into(),
+        app_name: None,
+        bundle_id: None,
         target: Target {
             kind: kind.into(),
             value: value.into(),
@@ -109,7 +125,12 @@ pub(crate) fn native_target(
 fn parse_raw(raw: &str) -> Result<Value, String> {
     match serde_json::from_str::<Value>(raw) {
         Ok(value) if value.is_object() => Ok(value),
-        _ if !raw.contains("observed_targets") && !raw.contains("review_history") => Ok(json!({})),
+        _ if !raw.contains("observed_targets")
+            && !raw.contains("review_history")
+            && !raw.contains("observed_target_unavailable") =>
+        {
+            Ok(json!({}))
+        }
         _ => Err("Malformed retained history.".into()),
     }
 }
@@ -140,6 +161,61 @@ pub(crate) fn read_observations(raw: &str) -> Result<Vec<ObservedTarget>, String
     Ok(targets)
 }
 
+pub(crate) fn unavailable_target(
+    id: &str,
+    observed_at_ms: i64,
+) -> Result<UnavailableTarget, String> {
+    let item = UnavailableTarget {
+        version: 1,
+        observation_id: id.into(),
+        observed_at_ms,
+        acquisition: "ax_document".into(),
+        reason: "policy_path_unavailable".into(),
+    };
+    if uuid::Uuid::parse_str(id).is_err() || observed_at_ms <= 0 {
+        return Err("Invalid unavailable target observation.".into());
+    }
+    Ok(item)
+}
+
+pub(crate) fn read_unavailable(raw: &str) -> Result<Vec<UnavailableTarget>, String> {
+    let value = parse_raw(raw)?;
+    let Some(entries) = value.get("observed_target_unavailable") else {
+        return Ok(Vec::new());
+    };
+    let entries: Vec<UnavailableTarget> = serde_json::from_value(entries.clone())
+        .map_err(|_| "Invalid unavailable target observations.")?;
+    let mut ids = std::collections::HashSet::new();
+    if entries.len() > MAX_TARGETS
+        || serde_json::to_vec(&entries)
+            .map_err(|e| e.to_string())?
+            .len()
+            > MAX_TARGET_BYTES
+        || entries.iter().any(|item| {
+            item.version != 1
+                || uuid::Uuid::parse_str(&item.observation_id).is_err()
+                || item.observed_at_ms <= 0
+                || item.acquisition != "ax_document"
+                || item.reason != "policy_path_unavailable"
+                || !ids.insert(&item.observation_id)
+        })
+    {
+        return Err("Invalid unavailable target observations.".into());
+    }
+    Ok(entries)
+}
+
+pub(crate) fn observation_permitted(observation: &ObservedTarget, blocklist: &[String]) -> bool {
+    observation.app_name.as_deref().is_some_and(|name| {
+        !name.trim().is_empty()
+            && name.len() <= 4096
+            && !name.chars().any(char::is_control)
+            && !crate::privacy::Blocklist::is_internal_app(name, observation.bundle_id.as_deref())
+            && !crate::privacy::Blocklist::is_blocked(name, blocklist)
+            && target_permitted(&observation.target, blocklist)
+    })
+}
+
 pub(crate) fn target_permitted(target: &Target, blocklist: &[String]) -> bool {
     if target.kind == "file_path" && target.policy_path.is_none() {
         return false;
@@ -151,11 +227,12 @@ pub(crate) fn target_permitted(target: &Target, blocklist: &[String]) -> bool {
 }
 
 pub(crate) fn targets_permitted(raw: &str, blocklist: &[String]) -> bool {
-    read_observations(raw).is_ok_and(|targets| {
-        targets
-            .iter()
-            .all(|observation| target_permitted(&observation.target, blocklist))
-    })
+    read_unavailable(raw).is_ok()
+        && read_observations(raw).is_ok_and(|targets| {
+            targets
+                .iter()
+                .all(|observation| observation_permitted(observation, blocklist))
+        })
 }
 
 pub(crate) fn merge_histories(existing: &str, incoming: &str) -> Result<Value, String> {
@@ -180,6 +257,32 @@ pub(crate) fn merge_histories(existing: &str, incoming: &str) -> Result<Value, S
     {
         return Err("Target history full.".into());
     }
+    let mut unavailable = read_unavailable(existing)?;
+    for item in read_unavailable(incoming)? {
+        if let Some(previous) = unavailable
+            .iter()
+            .find(|prior| prior.observation_id == item.observation_id)
+        {
+            if previous != &item {
+                return Err("Conflicting unavailable observation identity.".into());
+            }
+        } else {
+            unavailable.push(item);
+        }
+    }
+    if unavailable.len() > MAX_TARGETS
+        || serde_json::to_vec(&unavailable)
+            .map_err(|e| e.to_string())?
+            .len()
+            > MAX_TARGET_BYTES
+        || unavailable.iter().any(|item| {
+            targets
+                .iter()
+                .any(|target| target.observation_id == item.observation_id)
+        })
+    {
+        return Err("Unavailable target history full or conflicting.".into());
+    }
     let mut reviews = Vec::<Value>::new();
     for raw in [existing, incoming] {
         let value = parse_raw(raw)?;
@@ -200,7 +303,9 @@ pub(crate) fn merge_histories(existing: &str, incoming: &str) -> Result<Value, S
     {
         return Err("Review history full.".into());
     }
-    Ok(json!({"observed_targets": targets, "review_history": reviews}))
+    Ok(
+        json!({"observed_targets": targets, "observed_target_unavailable": unavailable, "review_history": reviews}),
+    )
 }
 
 #[cfg(test)]
@@ -241,12 +346,17 @@ mod tests {
             None,
         )
         .unwrap();
-        assert!(!targets_permitted(&json!({"observed_targets": observations}).to_string(), &[]));
+        assert!(!targets_permitted(
+            &json!({"observed_targets": observations}).to_string(),
+            &[]
+        ));
+        observations[0].app_name = Some("Editor".into());
         observations[0].target.policy_path = Some("/tmp/private-project/paper.pdf".into());
         let raw = json!({"observed_targets": observations}).to_string();
         assert!(targets_permitted(&raw, &[]));
         assert!(!targets_permitted(&raw, &["private-project".into()]));
         let mut alias = native_target(&id(2), 100, Some("/tmp/alias.pdf"), None, None).unwrap();
+        alias[0].app_name = Some("Editor".into());
         alias[0].target.policy_path = Some("/tmp/private-project/paper.pdf".into());
         assert!(!targets_permitted(
             &json!({"observed_targets": alias}).to_string(),
@@ -268,6 +378,43 @@ mod tests {
         assert_eq!(merged["observed_targets"][1]["observed_at_ms"], 200);
         assert_eq!(merged["review_history"].as_array().unwrap().len(), 2);
         assert!(merged.get("review_work").is_none());
+    }
+
+    #[test]
+    fn original_app_not_survivor_app_controls_visibility() {
+        let mut observation = native_target(&id(10), 100, None, Some("https://example.test"), None)
+            .unwrap()
+            .remove(0);
+        assert!(!observation_permitted(&observation, &[]));
+        observation.app_name = Some("Private Editor".into());
+        assert!(!observation_permitted(
+            &observation,
+            &["Private Editor".into()]
+        ));
+        assert!(observation_permitted(&observation, &[]));
+    }
+
+    #[test]
+    fn unavailable_observations_are_bounded_path_free_and_survive_merge() {
+        let unavailable = unavailable_target(&id(9), 300).unwrap();
+        let merged = merge_histories(
+            "{}",
+            &json!({"observed_target_unavailable": [unavailable]}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            merged["observed_target_unavailable"][0]["observation_id"],
+            id(9)
+        );
+        assert!(!merged.to_string().contains("/tmp/"));
+        let oversized = (1..=33)
+            .map(|n| unavailable_target(&id(n), n as i64).unwrap())
+            .collect::<Vec<_>>();
+        assert!(merge_histories(
+            "{}",
+            &json!({"observed_target_unavailable": oversized}).to_string()
+        )
+        .is_err());
     }
 
     #[test]
