@@ -97,23 +97,36 @@ pub fn parse_query_filters(
 
 /// A date in the subject may describe an event rather than capture time.
 fn is_observation_time(query: &str, (start, end): (usize, usize)) -> bool {
-    static FUTURE: Lazy<Regex> = Lazy::new(|| {
-        Regex::new(r"(?i)\b(?:will|shall|plan(?:ned|ning)?|scheduled|upcoming|tomorrow|next|future|(?:want|intend|hope|going)\s+to)\b")
-            .expect("future intent")
+    static FUTURE_ACTION: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(r"(?i)\b(?:will|shall|going to|want to|intend to|hope to|plan to|planning to|scheduled to)\s+(?:read|see|view|open|work|write|draft|send|say|capture|record)\b").expect("future action")
     });
     static OBSERVED: Lazy<Regex> = Lazy::new(|| {
-        Regex::new(r"(?i)\b(?:read|saw|seen|viewed|opened|worked|working|wrote|drafted|sent|said|captured|recorded)\b").expect("observation intent")
+        Regex::new(r"(?i)\b(?:saw|seen|viewed|opened|worked|working|wrote|drafted|sent|said|captured|recorded)\b").expect("observation intent")
     });
-    if FUTURE.is_match(query) {
+    static READ_ACTION: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(r"(?i)\b(?:i|we|you|they|he|she|did)\s+read\b").expect("read action")
+    });
+    static SCHEDULED: Lazy<Regex> =
+        Lazy::new(|| Regex::new(r"(?i)\b(?:scheduled|upcoming)\b").expect("scheduled event"));
+    if FUTURE_ACTION.is_match(query) {
         return false;
     }
     let outside = format!("{} {}", &query[..start], &query[end..]);
+    let explicit = OBSERVED.is_match(&outside)
+        || READ_ACTION.is_match(&outside)
+        || outside
+            .split_whitespace()
+            .last()
+            .is_some_and(|word| word.eq_ignore_ascii_case("read"));
+    if SCHEDULED.is_match(&outside) && !explicit {
+        return false;
+    }
     outside.trim().is_empty()
         || query[start..end]
             .trim_start()
             .to_ascii_lowercase()
             .starts_with("from ")
-        || OBSERVED.is_match(&outside)
+        || explicit
 }
 
 const NUMBER_WORDS: [&str; 14] = [
@@ -607,6 +620,7 @@ mod tests {
             "standup notes Saturday",
             "I will read Tuesday",
             "I want to read Tuesday",
+            "read receipt Friday",
             "scheduled discussion from yesterday",
         ] {
             let parsed = parse(query);
@@ -631,6 +645,21 @@ mod tests {
         let parsed = parse("I saw \"Tuesday report.pdf\" yesterday");
         assert_eq!(parsed.time, Some(day_range(10, 2)));
         assert_eq!(parsed.text, "I saw \"Tuesday report.pdf\"");
+    }
+
+    #[test]
+    fn observed_dates_survive_future_words_in_the_subject() {
+        for query in [
+            "I read the deployment plan yesterday",
+            "I saw the upcoming meeting agenda yesterday",
+            "I read Next.js docs yesterday",
+        ] {
+            assert_eq!(parse(query).time, Some(day_range(10, 2)), "{query}");
+        }
+        assert_eq!(
+            parse("PDF embeddings read Tuesday").time,
+            Some(day_range(9, 29))
+        );
     }
 
     #[test]
