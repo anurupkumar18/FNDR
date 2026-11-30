@@ -1840,6 +1840,13 @@ export async function getRuntimeMetrics(): Promise<RuntimeMetricsSnapshot> {
 }
 
 export interface MemoryReviewWorkerStatus {
+    configured_enabled: boolean;
+    last_scan_at_ms: number;
+    pending_in_last_scan: number;
+    retry_in_last_scan: number;
+    quarantined_in_last_scan: number;
+    completed_in_last_scan: number;
+    unchanged_in_last_scan: number;
     queue_depth: number;
     last_review_at_ms: number;
     last_error_kind: string | null;
@@ -1852,6 +1859,14 @@ export interface MemoryReviewWorkerStatus {
  *  progressing or blocked by inference unavailability / system pressure. */
 export async function getMemoryReviewStatus(): Promise<MemoryReviewWorkerStatus> {
     return invoke<MemoryReviewWorkerStatus>("get_memory_review_status");
+}
+
+export async function setMemoryReviewEnabled(enabled: boolean): Promise<MemoryReviewWorkerStatus> {
+    return invoke("set_memory_review_enabled", { enabled });
+}
+
+export async function retryMemoryReviews(): Promise<{ reset: number; processed: number; deferred: boolean }> {
+    return invoke("retry_memory_reviews");
 }
 
 export type DailyReviewOutcome =

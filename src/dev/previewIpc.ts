@@ -580,6 +580,9 @@ const previewRuntimeMetrics: RuntimeMetricsSnapshot = {
 };
 
 const previewReviewStatus: MemoryReviewWorkerStatus = {
+    configured_enabled: true, last_scan_at_ms: previewNow - 45_000,
+    pending_in_last_scan: 3, retry_in_last_scan: 0, quarantined_in_last_scan: 0,
+    completed_in_last_scan: 1, unchanged_in_last_scan: 2,
     queue_depth: 3,
     last_review_at_ms: previewNow - 45_000,
     last_error_kind: null,
@@ -871,6 +874,7 @@ function searchPreviewCards(
  */
 export function createPreviewIpcHandler(): PreviewIpcHandler {
     const files = createPreviewFilesHandler(emitPreviewEventIfAvailable);
+    const reviewStatus = { ...previewReviewStatus };
     let previewCaptureStatus: CaptureStatus = {
         ...captureStatus,
         pipeline: { ...captureStatus.pipeline },
@@ -1931,7 +1935,16 @@ export function createPreviewIpcHandler(): PreviewIpcHandler {
             case "get_runtime_metrics":
                 return clonePreview(previewRuntimeMetrics);
             case "get_memory_review_status":
-                return { ...previewReviewStatus };
+                return { ...reviewStatus };
+            case "set_memory_review_enabled": {
+                const enabled = payloadRecord(payload)?.enabled;
+                if (typeof enabled !== "boolean") throw new Error("Preview review setting requires enabled.");
+                reviewStatus.configured_enabled = enabled;
+                reviewStatus.worker_enabled = enabled;
+                return { ...reviewStatus };
+            }
+            case "retry_memory_reviews":
+                return { reset: 0, processed: 0, deferred: false };
             case "get_privacy_proof":
                 return clonePreview(previewPrivacyProof);
             case "get_meeting_status":

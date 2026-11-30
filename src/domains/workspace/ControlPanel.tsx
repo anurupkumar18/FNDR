@@ -61,6 +61,7 @@ import {
     type ActivityTraceStatus,
 } from "@/shared/activity/activityTrace";
 import { PrivacyPanel } from "./PrivacyPanel";
+import { MemoryReviewControls } from "./MemoryReviewControls";
 import { ActionApprovalPanel } from "@/domains/actions/ActionApprovalPanel";
 import "./ControlPanel.css";
 
@@ -963,6 +964,10 @@ export function ControlPanel({
                                 </section>
                             </SettingsTabPanel>
                             <SettingsTabPanel idPrefix={TABS_ID} id="ai" active={settingsTab === "ai"} direction={tabDirection}>
+                                {settingsTab === "ai" && <section className="panel-section" aria-labelledby="settings-review-title">
+                                    <h3 id="settings-review-title">Memory review</h3>
+                                    <MemoryReviewControls enabled={isOpen} />
+                                </section>}
                                 <section className="panel-section settings-section--agent-access" aria-labelledby="settings-trust-title">
                                     <h3 id="settings-trust-title">Agent access</h3>
                                     <p className="section-hint">Choose whether connected assistants can save notes on this Mac.</p>
