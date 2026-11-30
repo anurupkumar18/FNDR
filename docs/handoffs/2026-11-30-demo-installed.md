@@ -20,7 +20,7 @@ The owner-vault disposable-copy gate failed 3/12 checks: one unsupported activit
 
 ## Ordered continuation
 
-1. Complete the authorized 0.5.1 release and github.io distribution. The 0.5.1 build completed and installation is underway; it has not been published. Historical signing failed; a bounded existing-key signing test is pending.
+1. Complete the authorized 0.5.1 release and github.io distribution. The 0.5.1 build completed and installation completed; it has not been published. Historical signing failed; a bounded existing-key signing test is pending.
 2. Calendar Home recovery (`79881c55`, `0d01f2c5`) is tested in frontend; verify packaged behavior and meeting content separately.
 3. Continue bounded native validation without submitting messages or exposing private captures. Keep all C01-C28 open until their complete release gates pass.
 
@@ -30,4 +30,6 @@ A nonempty model output passed an early test while copying the source conversati
 
 Details: [regression report](../evidence/demo-ai-regressions-2026-11-30.md), [Files fixtures](../evidence/demo-files-2026-11-30/README.md), existing full task manifest and user-facing validation report in the workspace outputs.
 
-0.5.1 source `ec2d0b40` produced a 62,159,961-byte ZIP (SHA256 `0f49cdb3a8677e7577bdd43d5185cfa65fd43fc9712d0cf5306b29aaae89741d`); main SHA256 `9259ec2e4c34b5e02f778ede891eda39090f56937746dae0b337a744751c213d`. Source and ZIP round-trip signatures passed; all five helpers match the tested 1b28eafd installation byte for byte. Installation is still in progress.
+0.5.1 source `ec2d0b40` produced a 62,159,961-byte ZIP (SHA256 `0f49cdb3a8677e7577bdd43d5185cfa65fd43fc9712d0cf5306b29aaae89741d`); main SHA256 `9259ec2e4c34b5e02f778ede891eda39090f56937746dae0b337a744751c213d`. Source and ZIP round-trip signatures passed; all five helpers match the tested 1b28eafd installation byte for byte. Installation completed.
+
+The 0.5.1 app is installed at `/Applications/FNDR.app`; deep strict signature and hash checks passed, with verified backup `outputs/FNDR-previous-installed-20261130-132610.zip`. The installer did not change user data. The app is closed and not yet launched after this replacement; the user has been asked to reopen, unlock, and manually check typing and Calendar.
