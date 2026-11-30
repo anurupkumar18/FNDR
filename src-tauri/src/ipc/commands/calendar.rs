@@ -170,6 +170,46 @@ impl MeetingBrief {
     }
 }
 
+async fn current_observations(
+    app: &AppState,
+    record: &crate::storage::MemoryRecord,
+    meeting: &str,
+    window: &BriefWindow,
+) -> Result<Vec<crate::proactive_signals::meeting_delta::DatedObservation>, String> {
+    let direct = observations(record, meeting, window.from_ms, window.through_ms, None);
+    if !direct.is_empty() {
+        return Ok(direct);
+    }
+    let entry = app
+        .store
+        .verbatim_entry_unchecked(&record.id)
+        .await
+        .map_err(|error| error.to_string())?;
+    let Some(entry) = entry else {
+        return Ok(Vec::new());
+    };
+    let config = app.config.read();
+    if entry.captured_at != record.timestamp
+        || !crate::verbatim::readable(
+            record,
+            &config.verbatim,
+            &config.blocklist,
+            chrono::Utc::now().timestamp_millis(),
+        )
+    {
+        return Ok(Vec::new());
+    }
+    let text =
+        crate::verbatim::cap_text(&entry.text, config.verbatim.max_bytes_per_memory.min(4000));
+    Ok(observations(
+        record,
+        meeting,
+        window.from_ms,
+        window.through_ms,
+        Some(&text),
+    ))
+}
+
 #[tauri::command]
 pub async fn next_meeting_brief(state: State<'_, Arc<AppState>>) -> Result<MeetingBrief, String> {
     let app = state.inner();
@@ -252,7 +292,7 @@ pub async fn next_meeting_brief(state: State<'_, Arc<AppState>>) -> Result<Meeti
             continue;
         }
         let mut group = Vec::new();
-        for observation in observations(&record, &title, window.from_ms, window.through_ms) {
+        for observation in current_observations(app, &record, &title, &window).await? {
             group.push(BriefMemory {
                 title: if record.window_title.trim().is_empty() {
                     record.app_name.clone()
@@ -303,6 +343,94 @@ pub async fn open_calendar_privacy_settings() -> Result<(), String> {
 mod tests {
     use super::*;
     use crate::proactive_signals::calendar::tests::FakeCalendar;
+
+    #[test]
+    fn compacted_legacy_record_uses_only_dated_retained_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(crate::storage::Store::new(dir.path()).unwrap());
+        let state_store = Arc::new(crate::storage::StateStore::new(dir.path()).unwrap());
+        let graph = crate::graph::GraphStore::new(store.clone());
+        let state = AppState::new(
+            dir.path().to_path_buf(),
+            crate::config::Config::default(),
+            store.clone(),
+            state_store,
+            graph,
+            None,
+        );
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let at = chrono::Utc::now().timestamp_millis();
+                let record = crate::storage::MemoryRecord {
+                    id: "legacy-meeting".into(),
+                    timestamp: at,
+                    timestamp_start: at,
+                    timestamp_end: at,
+                    day_bucket: "2026-11-30".into(),
+                    app_name: "Editor".into(),
+                    window_title: "Authentication migration".into(),
+                    source_type: "screen".into(),
+                    summary_source: "llm".into(),
+                    snippet: "Generated description".into(),
+                    clean_text: "Authentication migration status text".into(),
+                    raw_evidence: String::new(),
+                    embedding: vec![0.1; 384],
+                    ..Default::default()
+                };
+                store
+                    .add_batch_preserving_ids(&[record.clone()])
+                    .await
+                    .unwrap();
+                store
+                    .put_verbatim(&[crate::storage::VerbatimEntry {
+                        memory_id: record.id.clone(),
+                        text: "Authentication migration: rollout is waiting for review".into(),
+                        captured_at: at,
+                    }])
+                    .await
+                    .unwrap();
+                let parent = store.get_memory_by_id(&record.id).await.unwrap().unwrap();
+                assert_ne!(
+                    parent.clean_text,
+                    "Authentication migration: rollout is waiting for review"
+                );
+                let window = BriefWindow {
+                    kind: crate::proactive_signals::calendar::BriefWindowKind::Recent,
+                    from_ms: at - 1,
+                    through_ms: at + 1,
+                };
+                let guard = store.source_projection_guard().await;
+                let result =
+                    current_observations(&state, &parent, "Authentication migration", &window)
+                        .await
+                        .unwrap();
+                drop(guard);
+                assert_eq!(result.len(), 1);
+                assert_eq!(result[0].category, SourceCategory::CapturedText);
+                assert_eq!(
+                    result[0].quote,
+                    "Authentication migration: rollout is waiting for review"
+                );
+                store
+                    .put_verbatim(&[crate::storage::VerbatimEntry {
+                        memory_id: record.id.clone(),
+                        text: "Authentication migration: stale passage".into(),
+                        captured_at: at - 1,
+                    }])
+                    .await
+                    .unwrap();
+                let guard = store.source_projection_guard().await;
+                let stale =
+                    current_observations(&state, &parent, "Authentication migration", &window)
+                        .await
+                        .unwrap();
+                drop(guard);
+                assert!(stale.is_empty());
+            });
+    }
 
     #[test]
     fn source_rows_are_interleaved_before_one_source_consumes_the_limit() {

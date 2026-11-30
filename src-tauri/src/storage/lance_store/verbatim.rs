@@ -161,7 +161,7 @@ impl Store {
             .map(|entry| entry.text))
     }
 
-    pub(super) async fn verbatim_entry_unchecked(
+    pub(crate) async fn verbatim_entry_unchecked(
         &self,
         memory_id: &str,
     ) -> Result<Option<VerbatimEntry>, Box<dyn std::error::Error>> {

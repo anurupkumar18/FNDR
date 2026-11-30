@@ -91,6 +91,7 @@ pub fn observations(
     meeting: &str,
     from_ms: i64,
     through_ms: i64,
+    retained_text: Option<&str>,
 ) -> Vec<DatedObservation> {
     if record.timestamp < from_ms
         || record.timestamp >= through_ms
@@ -143,8 +144,8 @@ pub fn observations(
         if !matches!(record.source_type.as_str(), "screen" | "browser") {
             return Vec::new();
         }
-        let Some(line) = record
-            .clean_text
+        let Some(line) = retained_text
+            .unwrap_or_default()
             .lines()
             .map(str::trim)
             .find(|line| !line.is_empty() && relevant(line))
@@ -220,7 +221,7 @@ mod tests {
             ("Authentication migration", "Status: complete", 99, None),
         ];
         for (window, quote, at, expected) in cases {
-            let actual = observations(&source(window, quote, at), title, 100, 200);
+            let actual = observations(&source(window, quote, at), title, 100, 200, None);
             assert_eq!(
                 actual.first().map(|value| value.category),
                 expected,
@@ -256,7 +257,13 @@ mod tests {
                 record.raw_evidence = "{}".into();
                 record.clean_text = quote.into();
             }
-            let result = observations(&record, title, 100, 200);
+            let result = observations(
+                &record,
+                title,
+                100,
+                200,
+                case["legacy"].as_bool().unwrap().then_some(quote),
+            );
             if expected == "none" {
                 irrelevant += 1;
                 unrelated_surfaced += usize::from(!result.is_empty());
@@ -293,6 +300,7 @@ mod tests {
             "Authentication migration",
             100,
             200,
+            None,
         );
         assert_eq!(item[0].category, SourceCategory::Pending);
         assert_eq!(item[0].quote, quote);
@@ -314,22 +322,28 @@ mod tests {
         record.source_type = "screen".into();
         record.raw_evidence.clear();
         record.clean_text = "Status: complete".into();
-        let result = observations(&record, "Authentication migration", 100, 200);
+        let result = observations(
+            &record,
+            "Authentication migration",
+            100,
+            200,
+            Some("Status: complete"),
+        );
         assert_eq!(result[0].category, SourceCategory::CapturedText);
         assert_eq!(result[0].quote, "Status: complete");
         record.raw_evidence = "{broken source_evidence".into();
-        assert!(observations(&record, "Authentication migration", 100, 200).is_empty());
+        assert!(observations(&record, "Authentication migration", 100, 200, None).is_empty());
     }
 
     #[test]
     fn merged_and_undated_history_cannot_be_assigned_to_window() {
         let mut record = source("Authentication migration", "Status: complete", 150);
         record.consolidated_from.push("earlier".into());
-        assert!(observations(&record, "Authentication migration", 100, 200).is_empty());
+        assert!(observations(&record, "Authentication migration", 100, 200, None).is_empty());
         record.consolidated_from.clear();
         let mut raw: serde_json::Value = serde_json::from_str(&record.raw_evidence).unwrap();
         raw["source_evidence_history"] = json!([raw["source_evidence"].clone()]);
         record.raw_evidence = raw.to_string();
-        assert!(observations(&record, "Authentication migration", 100, 200).is_empty());
+        assert!(observations(&record, "Authentication migration", 100, 200, None).is_empty());
     }
 }
