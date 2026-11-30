@@ -165,6 +165,8 @@ export function MeetingBriefCard({ onOpenMemory }: MeetingBriefCardProps) {
     const startsAt = brief.startsAt ?? now;
     const soon = startsAt - now <= 15 * 60_000;
     const memoryIds = brief.memories.map((memory) => memory.id);
+    const datedMemories = brief.memories.filter((memory) => memory.timestamp !== null);
+    const undatedMemories = brief.memories.filter((memory) => memory.timestamp === null);
     const mixedStatuses = brief.memories.some((memory) => memory.sourceCategory === "pending") && brief.memories.some((memory) => memory.sourceCategory === "complete");
     const openAll: WorkSetLoad = async () => {
         const resolution = await resolveWorkSet(title);
@@ -184,33 +186,35 @@ export function MeetingBriefCard({ onOpenMemory }: MeetingBriefCardProps) {
                 <span className="meeting-brief-when" role="status">{startsLabel(startsAt, now)}</span>
             </div>
 
-            {brief.window && <p className="meeting-brief-note">
-                {brief.window.kind === "previous_scheduled_occurrence"
-                    ? "Since the previous scheduled occurrence"
-                    : "Recent work"} · {new Date(brief.window.fromMs).toLocaleDateString(undefined, { month: "short", day: "numeric" })}
-                {brief.window.kind === "previous_scheduled_occurrence" && " · Attendance isn’t assumed"}
-            </p>}
             {brief.memories.length > 0 ? (
                 <>
-                    <p className="meeting-brief-label">
-                        {brief.observationsAreHeuristic ? "Potentially related observations" : "Related work"}
-                        {brief.thread && <> · <strong>{brief.thread.title}</strong></>}
-                    </p>
                     {mixedStatuses && <p className="meeting-brief-note">Current status is unclear; these sources may refer to different items or times.</p>}
-                    <ul className="meeting-brief-list">
-                        {brief.memories.map((memory) => (
-                            <li key={`${memory.id}-${memory.sourceSha256 ?? "capture"}-${memory.sourceLine ?? 0}-${memory.snippet}`}>
-                                <button type="button" onClick={() => onOpenMemory(memory.id)} aria-label={`Open memory: ${memory.title}`}>
-                                    <span className="meeting-brief-row-top">
-                                        <span className="meeting-brief-app">{memory.appName}{memory.sourceCategory && <> · {memory.sourceCategory === "pending" ? "Source says pending" : memory.sourceCategory === "complete" ? "Source says complete" : memory.sourceCategory === "captured_text" ? "Captured text; may contain errors" : "Source recorded"}</>}</span>
-                                        <span className="meeting-brief-age">{age(memory.timestamp, now)}</span>
-                                    </span>
-                                    <span className="meeting-brief-row-title">{memory.title}</span>
-                                    {memory.snippet && <span className="meeting-brief-snippet" style={{ display: "block", whiteSpace: "pre-wrap" }} title={memory.sourceSha256 && memory.sourceLine ? `Source snapshot ${memory.sourceSha256}, line ${memory.sourceLine}` : undefined}>{memory.snippet}</span>}
-                                </button>
-                            </li>
-                        ))}
-                    </ul>
+                    {[
+                        { label: brief.observationsAreHeuristic ? "Potentially related observations" : "Related work", items: datedMemories },
+                        { label: "Related context — capture time unverified", items: undatedMemories },
+                    ].filter((group) => group.items.length > 0).map((group) => (
+                        <div key={group.label}>
+                            {group.items === datedMemories && brief.window && <p className="meeting-brief-note">
+                                {brief.window.kind === "previous_scheduled_occurrence" ? "Since the previous scheduled occurrence" : "Recent work"} · {new Date(brief.window.fromMs).toLocaleDateString(undefined, { month: "short", day: "numeric" })}
+                                {brief.window.kind === "previous_scheduled_occurrence" && " · Attendance isn’t assumed"}
+                            </p>}
+                            <p className="meeting-brief-label">{group.label}{group.items === datedMemories && brief.thread && <> · <strong>{brief.thread.title}</strong></>}</p>
+                            <ul className="meeting-brief-list">
+                                {group.items.map((memory) => (
+                                    <li key={`${memory.id}-${memory.sourceSha256 ?? "capture"}-${memory.sourceLine ?? 0}-${memory.snippet}`}>
+                                        <button type="button" onClick={() => onOpenMemory(memory.id)} aria-label={`Open memory: ${memory.title}`}>
+                                            <span className="meeting-brief-row-top">
+                                                <span className="meeting-brief-app">{memory.appName}{memory.sourceCategory && <> · {memory.sourceCategory === "pending" ? "Source says pending" : memory.sourceCategory === "complete" ? "Source says complete" : memory.sourceCategory === "captured_text" ? "Captured text; may contain errors" : "Source recorded"}</>}</span>
+                                                {memory.timestamp !== null && <span className="meeting-brief-age">{age(memory.timestamp, now)}</span>}
+                                            </span>
+                                            <span className="meeting-brief-row-title">{memory.title}</span>
+                                            {memory.snippet && <span className="meeting-brief-snippet" style={{ display: "block", whiteSpace: "pre-wrap" }} title={memory.sourceSha256 && memory.sourceLine ? `Source snapshot ${memory.sourceSha256}, line ${memory.sourceLine}` : undefined}>{memory.snippet}</span>}
+                                        </button>
+                                    </li>
+                                ))}
+                            </ul>
+                        </div>
+                    ))}
                     <div className="meeting-brief-actions">
                         <WorkSetOpener name={title} load={openAll} label="Open all for this meeting" />
                     </div>

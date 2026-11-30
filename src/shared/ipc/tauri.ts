@@ -415,7 +415,7 @@ export interface MeetingBriefMemory {
     id: string;
     title: string;
     appName: string;
-    timestamp: number;
+    timestamp: number | null;
     snippet: string;
     sourceCategory?: "recorded" | "pending" | "complete" | "captured_text";
     sourceLine?: number;

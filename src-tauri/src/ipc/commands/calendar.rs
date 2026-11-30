@@ -9,7 +9,7 @@ use crate::proactive_signals::calendar::{
 };
 use crate::proactive_signals::eventkit::EventKitCalendar;
 use crate::proactive_signals::meeting_delta::{
-    observations, retained_text_candidate, SourceCategory,
+    observations, retained_text_candidate, undated_observation, SourceCategory,
 };
 use crate::AppState;
 use serde::Serialize;
@@ -88,31 +88,31 @@ pub struct BriefMemory {
     pub id: String,
     pub title: String,
     pub app_name: String,
-    pub timestamp: i64,
+    pub timestamp: Option<i64>,
     pub snippet: String,
     pub source_category: SourceCategory,
     pub source_line: u32,
     pub source_sha256: Option<String>,
 }
 
-fn interleave_sources(groups: Vec<Vec<BriefMemory>>) -> Vec<BriefMemory> {
-    let mut groups = groups
-        .into_iter()
-        .map(std::collections::VecDeque::from)
-        .collect::<Vec<_>>();
+fn select_sources(dated: Vec<Vec<BriefMemory>>, undated: Vec<Vec<BriefMemory>>) -> Vec<BriefMemory> {
     let mut selected = Vec::new();
-    while selected.len() < BRIEF_MEMORIES {
-        let before = selected.len();
-        for group in &mut groups {
-            if let Some(item) = group.pop_front() {
-                selected.push(item);
+    let mut seen = std::collections::HashSet::new();
+    for groups in [dated, undated] {
+        let mut groups = groups.into_iter().map(std::collections::VecDeque::from).collect::<Vec<_>>();
+        while selected.len() < BRIEF_MEMORIES {
+            let mut progressed = false;
+            for group in &mut groups {
+                if let Some(item) = group.pop_front() {
+                    progressed = true;
+                    let duplicate = item.source_sha256.as_ref().is_some_and(|hash| {
+                        !seen.insert((hash.clone(), item.source_line, item.snippet.clone()))
+                    });
+                    if !duplicate { selected.push(item); }
+                }
+                if selected.len() == BRIEF_MEMORIES { break; }
             }
-            if selected.len() == BRIEF_MEMORIES {
-                break;
-            }
-        }
-        if selected.len() == before {
-            break;
+            if !progressed { break; }
         }
     }
     selected
@@ -170,6 +170,16 @@ impl MeetingBrief {
             policy_stamp: None,
         }
     }
+}
+
+fn eligible_meeting_parent(
+    record: &crate::storage::MemoryRecord,
+    id: &str,
+    blocklist: &[String],
+    incognito: bool,
+) -> bool {
+    record.id == id && !incognito
+        && crate::context_runtime::context_memory_is_visible(record, blocklist)
 }
 
 fn current_observations(
@@ -279,8 +289,7 @@ pub async fn next_meeting_brief(state: State<'_, Arc<AppState>>) -> Result<Meeti
         .iter()
         .filter(|id| {
             parents.get(*id).is_some_and(|record| {
-                !app.is_incognito.load(Ordering::SeqCst)
-                    && crate::context_runtime::context_memory_is_visible(record, &blocklist)
+                eligible_meeting_parent(record, id, &blocklist, app.is_incognito.load(Ordering::SeqCst))
                     && retained_text_candidate(record, window.from_ms, window.through_ms)
             })
         })
@@ -292,13 +301,12 @@ pub async fn next_meeting_brief(state: State<'_, Arc<AppState>>) -> Result<Meeti
         .await
         .map_err(|error| error.to_string())?;
     let mut groups = Vec::new();
+    let mut undated_groups = Vec::new();
     for hit in results {
         let Some(record) = parents.get(&hit.id) else {
             continue;
         };
-        if app.is_incognito.load(Ordering::SeqCst)
-            || !crate::context_runtime::context_memory_is_visible(record, &blocklist)
-        {
+        if !eligible_meeting_parent(record, &hit.id, &blocklist, app.is_incognito.load(Ordering::SeqCst)) {
             continue;
         }
         let mut group = Vec::new();
@@ -313,7 +321,7 @@ pub async fn next_meeting_brief(state: State<'_, Arc<AppState>>) -> Result<Meeti
                 },
                 id: record.id.clone(),
                 app_name: record.app_name.clone(),
-                timestamp: record.timestamp,
+                timestamp: Some(record.timestamp),
                 snippet: observation.quote,
                 source_category: observation.category,
                 source_line: observation.line,
@@ -324,8 +332,16 @@ pub async fn next_meeting_brief(state: State<'_, Arc<AppState>>) -> Result<Meeti
         if !group.is_empty() {
             groups.push(group);
         }
+        if let Some(observation) = undated_observation(record, &title) {
+            undated_groups.push(vec![BriefMemory {
+                id: record.id.clone(), title: if record.window_title.trim().is_empty() { record.app_name.clone() } else { record.window_title.clone() },
+                app_name: record.app_name.clone(), timestamp: None, snippet: observation.quote,
+                source_category: SourceCategory::Recorded, source_line: observation.line,
+                source_sha256: Some(observation.source_sha256),
+            }]);
+        }
     }
-    let memories = interleave_sources(groups);
+    let memories = select_sources(groups, undated_groups);
     let brief = MeetingBrief {
         state: BriefState::Ready,
         title: Some(title),
@@ -464,18 +480,45 @@ mod tests {
             id: id.into(),
             title: id.into(),
             app_name: "Editor".into(),
-            timestamp: 1,
+            timestamp: Some(1),
             snippet: format!("line {line}"),
             source_category: SourceCategory::Recorded,
             source_line: line,
             source_sha256: None,
         };
-        let selected = interleave_sources(vec![
+        let selected = select_sources(vec![
             (1..=6).map(|line| row("first", line)).collect(),
             vec![row("second", 1)],
-        ]);
+        ], vec![]);
         assert_eq!(selected.len(), BRIEF_MEMORIES);
         assert_eq!(selected[1].id, "second");
+    }
+
+    #[test]
+    fn meeting_parent_authorization_rejects_blocked_deleted_and_aliases() {
+        let mut record = crate::storage::MemoryRecord { id: "current".into(), app_name: "Editor".into(), window_title: "Authentication migration".into(), clean_text: "Authentication migration planning and deployment verification.".into(), raw_evidence: "{}".into(), source_type: "screen".into(), ..Default::default() };
+        assert!(eligible_meeting_parent(&record, "current", &[], false));
+        assert!(!eligible_meeting_parent(&record, "old", &[], false));
+        assert!(!eligible_meeting_parent(&record, "current", &["editor".into()], false));
+        assert!(!eligible_meeting_parent(&record, "current", &[], true));
+        record.is_soft_deleted = true;
+        assert!(!eligible_meeting_parent(&record, "current", &[], false));
+    }
+
+    #[test]
+    fn dated_rows_take_priority_and_undated_rows_share_budget_and_deduplicate() {
+        let row = |id: &str, line: u32, timestamp: Option<i64>| BriefMemory {
+            id: id.into(), title: id.into(), app_name: "Editor".into(), timestamp,
+            snippet: format!("line {line}"), source_category: SourceCategory::Recorded,
+            source_line: line, source_sha256: Some("a".repeat(64)),
+        };
+        let dated = vec![vec![row("dated", 1, Some(10)), row("dated", 2, Some(10))]];
+        let undated = (1..=7).map(|line| vec![row("merged", line, None)]).collect();
+        let selected = select_sources(dated, undated);
+        assert_eq!(selected.len(), 6);
+        assert_eq!(selected.iter().filter(|item| item.timestamp.is_some()).count(), 2);
+        assert_eq!(selected.iter().filter(|item| item.source_line == 1).count(), 1);
+        assert_eq!(selected.last().unwrap().source_line, 6);
     }
 
     #[test]

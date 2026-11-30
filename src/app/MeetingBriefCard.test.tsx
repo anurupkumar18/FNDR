@@ -93,6 +93,30 @@ describe("MeetingBriefCard", () => {
         expect(open).toHaveBeenCalledWith("m2");
     });
 
+    it("separates undated related context and opens its source", async () => {
+        ipc.nextMeetingBrief.mockResolvedValue(ready({ memories: [
+            { id: "dated", title: "Dated source", appName: "Editor", timestamp: Date.now() - 1000, snippet: "A dated observation", sourceCategory: "recorded" },
+            { id: "merged", title: "Merged source", appName: "Editor", timestamp: null, snippet: "Authentication migration\nStatus: complete\nDo not deploy yet", sourceCategory: "recorded", sourceLine: 3, sourceSha256: "abc" },
+        ] }));
+        const open = vi.fn();
+        render(<MeetingBriefCard onOpenMemory={open} />);
+        expect(await screen.findByText("Related context — capture time unverified")).toBeTruthy();
+        expect(screen.getByText(/Do not deploy yet/)).toBeTruthy();
+        expect(screen.queryByText(/Source says complete/)).toBeNull();
+        fireEvent.click(screen.getByRole("button", { name: "Open memory: Merged source" }));
+        expect(open).toHaveBeenCalledWith("merged");
+    });
+
+    it("does not assign the dated window to undated-only context", async () => {
+        ipc.nextMeetingBrief.mockResolvedValue(ready({
+            window: { kind: "previous_scheduled_occurrence", fromMs: 1, throughMs: 2 },
+            memories: [{ id: "merged", title: "Merged source", appName: "Editor", timestamp: null, snippet: "Authentication migration", sourceCategory: "recorded" }],
+        }));
+        render(<MeetingBriefCard onOpenMemory={vi.fn()} />);
+        expect(await screen.findByText("Related context — capture time unverified")).toBeTruthy();
+        expect(screen.queryByText(/Since the previous scheduled occurrence/)).toBeNull();
+    });
+
     it("clears a displayed brief on privacy change and rejects an older in-flight result", async () => {
         let notify: (stamp: { session: string; generation: number }) => void = () => {};
         ipc.listenPrivacyPolicyChanges.mockImplementation(async (handler) => { notify = handler; return () => {}; });
