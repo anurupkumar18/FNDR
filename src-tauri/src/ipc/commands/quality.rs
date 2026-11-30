@@ -619,7 +619,9 @@ async fn memory_debug_inspector_stamped(
         .map_err(|error| error.to_string())?
         .ok_or_else(|| "Memory is no longer available.".to_string())?;
     let blocklist = state.config.read().blocklist.clone();
-    if !memory_is_visible(&record, &blocklist) {
+    if record.id != memory_id || !memory_is_visible(&record, &blocklist)
+        || crate::memory_review::source::record_has_merged_source(&record)
+    {
         return Err("Memory is no longer available.".into());
     }
     inspector.policy_stamp = Some(stamp.clone());
@@ -640,7 +642,9 @@ async fn memory_debug_inspector(
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("Memory not found: {memory_id}"))?;
     let blocklist = state.config.read().blocklist.clone();
-    if !memory_is_visible(&memory, &blocklist) {
+    if memory.id != memory_id || !memory_is_visible(&memory, &blocklist)
+        || crate::memory_review::source::record_has_merged_source(&memory)
+    {
         return Err(format!("Memory not found: {memory_id}"));
     }
     let graph = build_memory_graph_snapshot(state, &memory, &blocklist).await?;
@@ -1521,6 +1525,25 @@ mod tests {
         assert_eq!(inspector.review_backlog.pending, 2);
         assert_eq!(inspector.review_backlog.pending_visual_semantics, 1);
         assert_eq!(inspector.review_backlog.review_failed, 1);
+    }
+
+    #[test]
+    fn debug_inspector_refuses_merged_history_and_preserves_stored_record() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let state = inspector_state(dir.path());
+        let mut standalone = inspector_memory("standalone");
+        standalone.raw_evidence = serde_json::json!({"review_history":[{"previous":{"memory_context":"VISIBLE_HISTORY"}}]}).to_string();
+        let mut merged = inspector_memory("merged");
+        merged.consolidated_from = vec!["old-private".into()];
+        merged.raw_evidence = serde_json::json!({"review_history":[{"previous":{"memory_context":"PRIVATE_HISTORY"}}]}).to_string();
+        runtime.block_on(state.store.add_batch_preserving_ids(&[standalone, merged])).unwrap();
+        let visible = runtime.block_on(memory_debug_inspector_stamped(&state, "standalone", None)).unwrap();
+        assert!(serde_json::to_string(&visible).unwrap().contains("VISIBLE_HISTORY"));
+        assert!(runtime.block_on(memory_debug_inspector_stamped(&state, "merged", None)).is_err());
+        assert!(runtime.block_on(memory_debug_inspector_stamped(&state, "old-private", None)).is_err());
+        let stored = runtime.block_on(state.store.get_memory_by_id("merged")).unwrap().unwrap();
+        assert!(stored.raw_evidence.contains("PRIVATE_HISTORY"));
     }
 
     #[test]

@@ -83,6 +83,7 @@ pub fn observations(
     records: &HashMap<String, MemoryRecord>,
     topic: &str,
     question: &str,
+    blocklist: &[String],
 ) -> Vec<Observation> {
     let terms = topic
         .split(|c: char| !c.is_alphanumeric())
@@ -125,7 +126,7 @@ pub fn observations(
             .filter(|id| {
                 ids.contains(id)
                     && records.get(*id).is_some_and(|record| {
-                        crate::context_runtime::evidence_pack::source_statements_for_record(record)
+                        crate::context_runtime::evidence_pack::source_statements_for_record(record, blocklist)
                             .iter()
                             .any(|candidate| {
                                 candidate.source_sha256 == statement.source_sha256
@@ -255,6 +256,7 @@ mod tests {
     fn changed_source_omits_stale_observation() {
         let mut record = MemoryRecord {
             id: "auth".into(),
+            app_name: "Editor".into(),
             window_title: "authentication".into(),
             clean_text: "authentication notes".into(),
             ..Default::default()
@@ -269,7 +271,7 @@ mod tests {
         record.raw_evidence = raw("Reason: old rule.");
         let evidence = EvidencePack {
             source_statements: crate::context_runtime::evidence_pack::source_statements_for_record(
-                &record,
+                &record, &[],
             ),
             ..Default::default()
         };
@@ -283,13 +285,13 @@ mod tests {
                 &[card.clone()],
                 &records,
                 "authentication",
-                "Why?"
+                "Why?", &[]
             )
             .len(),
             1
         );
         record.raw_evidence = raw("Reason: changed rule.");
         records.insert(record.id.clone(), record);
-        assert!(observations(&evidence, &[card], &records, "authentication", "Why?").is_empty());
+        assert!(observations(&evidence, &[card], &records, "authentication", "Why?", &[]).is_empty());
     }
 }

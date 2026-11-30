@@ -57,7 +57,7 @@ pub(crate) async fn authorized_graph_admitted(
             } else {
                 crate::context_runtime::retrieve::memory_is_visible(&record, &blocklist)
             };
-            if allowed {
+            if allowed && !crate::memory_review::source::record_has_merged_source(&record) {
                 parents.insert(id, record);
             }
         }
@@ -471,9 +471,11 @@ mod tests {
             let private = make("private", "PrivateWorkspace", "ProjectX", Some("https://example.test/path"));
             let project = make("public-project", "Editor", "ProjectX", None);
             let url = make("public-url", "Editor", "", Some("https://example.test/path"));
-            store.add_batch_preserving_ids(&[private.clone(), project.clone(), url.clone()]).await.unwrap();
+            let mut merged = make("merged", "Editor", "", Some("https://example.test/private-history"));
+            merged.consolidated_from = vec!["old-private".into()];
+            store.add_batch_preserving_ids(&[private.clone(), project.clone(), url.clone(), merged.clone()]).await.unwrap();
             let gs = GraphStore::new(store.clone());
-            for row in [&private, &project, &url] {
+            for row in [&private, &project, &url, &merged] {
                 let extraction = crate::capture::entity_extractor::extract(row);
                 for node in extraction.nodes { gs.upsert_node(&node).await.unwrap(); }
                 for edge in extraction.edges { gs.upsert_edge(&edge).await.unwrap(); }
@@ -488,6 +490,7 @@ mod tests {
             assert!(!result.value.edges.iter().any(|edge| edge.edge_type == crate::graph::schema::GraphEdgeType::AppliesTo));
             let payload = serde_json::to_string(&result).unwrap();
             assert!(!payload.contains("private"));
+            assert!(!payload.contains("merged"));
             state.is_incognito.store(true, std::sync::atomic::Ordering::SeqCst);
             state.is_paused.store(true, std::sync::atomic::Ordering::SeqCst);
             assert!(read_graph(&state, |graph| graph).await.unwrap().value.nodes.iter().any(|node| node.source_memory_ids == ["public-url"]));

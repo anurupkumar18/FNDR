@@ -183,10 +183,10 @@ pub async fn memory_source_statements(
         return Ok(Vec::new());
     };
     let blocklist = state.config.read().blocklist.clone();
-    if !memory_is_visible(&record, &blocklist) {
+    if record.id != memory_id || !memory_is_visible(&record, &blocklist) {
         return Ok(Vec::new());
     }
-    Ok(crate::context_runtime::evidence_pack::source_statements_for_record(&record))
+    Ok(crate::context_runtime::evidence_pack::source_statements_for_record(&record, &blocklist))
 }
 
 /// Resolve persisted peer links before considering similar context. Links are
@@ -850,30 +850,22 @@ mod tests {
     }
 
     #[test]
-    fn selected_source_statements_resolve_aliases_and_preserve_snapshot_citations() {
+    fn selected_source_statements_reject_unbound_merged_aliases() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let state = source_statement_test_state(dir.path());
-        let mut record = source_statement_record("survivor");
-        record.consolidated_from = vec!["earlier-frame".into()];
-        runtime
-            .block_on(state.store.add_batch_preserving_ids(&[record]))
-            .unwrap();
-        let statements = runtime
-            .block_on(memory_source_statements(&state, "earlier-frame"))
-            .unwrap();
-        assert_eq!(statements.len(), 2);
-        assert!(statements.iter().all(|s| s.memory_ids == ["survivor"]));
-        assert!(statements
-            .iter()
-            .any(|s| s.quote == "Check the release evidence."
-                && s.line == 3
-                && s.source_sha256 == "a".repeat(64)));
-        assert!(statements
-            .iter()
-            .any(|s| s.quote == "We discussed a possible rollback."
-                && s.line == 1
-                && s.source_sha256 == "b".repeat(64)));
+        let mut merged = source_statement_record("survivor");
+        merged.consolidated_from = vec!["earlier-frame".into()];
+        let mut standalone = source_statement_record("standalone");
+        let mut raw: serde_json::Value = serde_json::from_str(&standalone.raw_evidence).unwrap();
+        raw.as_object_mut().unwrap().remove("source_evidence_history");
+        standalone.raw_evidence = raw.to_string();
+        runtime.block_on(state.store.add_batch_preserving_ids(&[merged, standalone])).unwrap();
+        assert!(runtime.block_on(memory_source_statements(&state, "earlier-frame")).unwrap().is_empty());
+        let statements = runtime.block_on(memory_source_statements(&state, "standalone")).unwrap();
+        assert_eq!(statements.len(), 1);
+        assert_eq!(statements[0].quote, "Check the release evidence.");
+        assert_eq!(statements[0].source_sha256, "a".repeat(64));
     }
 
     #[test]

@@ -3512,7 +3512,9 @@ async fn run_memory_graph_query(
             .await
             .map_err(internal_tool_error)?
         {
-            if context_runtime::context_memory_is_visible(&row, &blocklist) {
+            if context_runtime::context_memory_is_visible(&row, &blocklist)
+                && !crate::memory_review::source::record_has_merged_source(&row)
+            {
                 visible.insert(id, row);
             }
         }

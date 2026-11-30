@@ -3692,7 +3692,7 @@ mod tests {
                 contextual_top1 += usize::from(result.cards.first().is_some_and(|card| card.id == id));
                 let ids = result.cards.iter().map(|card| card.id.clone()).collect::<Vec<_>>();
                 let records = state.store.get_memories_by_ids(&ids).await.unwrap();
-                let observations = claim_support::observations(&result.evidence, &result.cards, &records, topic, "Why?");
+                let observations = claim_support::observations(&result.evidence, &result.cards, &records, topic, "Why?", &[]);
                 answered += usize::from(!observations.is_empty());
                 emitted_observations += observations.len();
                 correct_observations += observations.iter().filter(|observation| observation.memory_ids.iter().any(|source| source == id) && observation.quote.contains(reason)).count();

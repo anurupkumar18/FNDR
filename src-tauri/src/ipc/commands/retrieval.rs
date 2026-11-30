@@ -142,6 +142,7 @@ pub async fn fndr_answer_run(
             &records,
             &next_scope.user_intent,
             &query,
+            &blocklist,
         )
     } else {
         Vec::new()
