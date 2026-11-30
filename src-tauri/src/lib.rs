@@ -36,6 +36,7 @@ pub mod memory_insight;
 pub mod memory_journey;
 pub mod memory_quality;
 pub mod memory_review;
+pub(crate) mod model_admission;
 pub mod models;
 pub mod notify;
 pub mod ocr;

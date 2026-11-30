@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { filesSearch, type FileHit } from "@/shared/ipc/files";
+import { filesSearch, type FileHit, type FileKind } from "@/shared/ipc/files";
 
 /** The meaning search waits for typing to pause; word matches show at once. */
 const PAUSE_MS = 250;
@@ -13,10 +13,10 @@ export type FileSearchPhase = "words" | "meaning" | "words_only";
 /**
  * Files search beside a memory search, the way DigUp answers: word matches
  * on every keystroke, then the full search once typing pauses. Its own
- * sequence, and quiet failure: Files search is optional, so an error or a
- * service that is off leaves no files and never an error in the surface.
+ * sequence, and quiet failure: a failed refinement keeps same-query word
+ * matches. Without either result, an optional or disabled service stays empty.
  */
-export function useFileSearch(query: string, enabled: boolean, limit: number) {
+export function useFileSearch(query: string, enabled: boolean, limit: number, kinds?: FileKind[]) {
     const [hits, setHits] = useState<FileHit[]>([]);
     const [strong, setStrong] = useState(0);
     const [searching, setSearching] = useState(false);
@@ -27,6 +27,8 @@ export function useFileSearch(query: string, enabled: boolean, limit: number) {
         const trimmed = query.trim();
         const current = ++seq.current;
         let final = false;
+        let wordsReady = false;
+        let semanticFailed = false;
         if (!enabled || !trimmed) {
             setHits([]);
             setStrong(0);
@@ -35,16 +37,17 @@ export function useFileSearch(query: string, enabled: boolean, limit: number) {
             return;
         }
         setSearching(true);
-        filesSearch(trimmed, undefined, limit, true)
+        filesSearch(trimmed, kinds, limit, true)
             .then((result) => {
                 if (seq.current !== current || final) return;
+                wordsReady = true;
                 setHits(result.hits);
                 setStrong(result.strong);
-                setPhase("words");
+                setPhase(semanticFailed ? "words_only" : "words");
             })
             .catch(() => undefined);
         const timer = window.setTimeout(() => {
-            filesSearch(trimmed, undefined, limit)
+            filesSearch(trimmed, kinds, limit)
                 .then((result) => {
                     if (seq.current !== current) return;
                     final = true;
@@ -55,15 +58,22 @@ export function useFileSearch(query: string, enabled: boolean, limit: number) {
                 })
                 .catch(() => {
                     if (seq.current !== current) return;
-                    final = true;
-                    setHits([]);
-                    setStrong(0);
-                    setPhase(null);
+                    semanticFailed = true;
+                    if (wordsReady) {
+                        setPhase("words_only");
+                    } else {
+                        setHits([]);
+                        setStrong(0);
+                        setPhase(null);
+                    }
                     setSearching(false);
                 });
         }, PAUSE_MS);
-        return () => window.clearTimeout(timer);
-    }, [query, enabled, limit]);
+        return () => {
+            window.clearTimeout(timer);
+            ++seq.current;
+        };
+    }, [query, enabled, limit, kinds]);
 
     return { hits, strong, searching, phase };
 }

@@ -25,6 +25,7 @@ Full documentation index (architecture, decisions, product notes, agent defaults
 - **Memory Vault**: full-screen browse surface for all memories, the global insight graph (Louvain-clustered layout), and per-project graph scopes (`src/domains/memory-vault/MemoryCardsPanel` + sidebar entry).
 - **Capture pipeline**: screen → OCR / text extraction → chunking → embedding → storage.
 - **Hybrid search**: vector + keyword retrieval with reranking as implemented in Rust.
+- **Model admission**: one shared scheduling policy for local embeddings and text inference, with independent queues per resident backend. Foreground requests pass queued background work, FIFO is preserved within each class, and a waiting background request runs after four foreground admissions. Existing cancellation/deadlines remove queued work; an active native decode is not preemptible. See ADR 042.
 - **Files search**: optional local file finding in explicitly chosen folders. Its SQLite/FTS5 stores, 768-dimensional EmbeddingGemma 2 vectors, settings, indexing worker, and model helper are independent of screen memory. Available from onboarding, Settings, Quick Find, the notch, and Search. Debug builds enable it with empty roots; release builds require opt-in. See ADR 039.
 - **Parent-child RAG**: retrieval pattern where child chunks are searched first for precision, then matched chunks' parent records are fetched for full-context card synthesis. Governed by ADR 008.
 - **Sidecar**: Python helpers under `src-tauri/sidecars/` for transcription, agent, graph, TTS, etc.

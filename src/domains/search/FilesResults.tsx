@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from "react";
-import { filesQuickLook, filesSearch, type FileHit, type FileKind, type FilesOpenSearch } from "@/shared/ipc/files";
+import { filesQuickLook, type FileHit, type FileKind, type FilesOpenSearch } from "@/shared/ipc/files";
 import { FilePreview, FileResult } from "@/shared/files/FileResult";
 import { copyFileHit, openFileHit, revealFileHit } from "@/shared/files/fileActions";
 import { fileName, hitPlace } from "@/shared/files/fileHit";
 import { useThumbnails } from "@/shared/files/useThumbnails";
+import { useFileSearch } from "@/shared/files/useFileSearch";
 import { dragOutHandlers } from "@/shared/files/dragOut";
 import "./FilesResults.css";
 
@@ -56,16 +57,21 @@ function filterFor(open: FilesOpenSearch): number {
  */
 export function FilesResults({ query, opened }: { query: string; opened?: FilesOpenSearch | null }) {
     const [filter, setFilter] = useState(0);
-    const [all, setAll] = useState<FileHit[]>([]);
-    const [code, setCode] = useState<FileHit[]>([]);
-    const [hits, setHits] = useState<FileHit[]>([]);
-    const [strong, setStrong] = useState(0);
     const [selected, setSelected] = useState(0);
     const [preview, setPreview] = useState<FileHit | null>(null);
     const [quickLook, setQuickLook] = useState(false);
     const [note, setNote] = useState<string | null>(null);
     const section = useRef<HTMLElement>(null);
     const text = plain(query);
+    const chosen = FILTERS[filter];
+    // Reuse All and Code for their rows and filter counts. A specific kind
+    // still gets its own full search rather than filtering All's first 40.
+    const allSearch = useFileSearch(text, true, LIMIT);
+    const codeSearch = useFileSearch(text ? `code: ${text}` : "", true, LIMIT);
+    const kindSearch = useFileSearch(text, chosen.kinds !== null, LIMIT, chosen.kinds ?? undefined);
+    const all = allSearch.hits;
+    const code = codeSearch.hits;
+    const { hits, strong } = chosen.code ? codeSearch : chosen.kinds ? kindSearch : allSearch;
 
     // Quick Find's ⌘O and "Show all" land here with the filter they meant.
     const quickLookOpen = useRef(false);
@@ -95,45 +101,9 @@ export function FilesResults({ query, opened }: { query: string; opened?: FilesO
         }
     }, [hits]);
 
-    // Every kind, and code, for the counts on the filters.
     useEffect(() => {
-        let live = true;
-        if (!text) {
-            setAll([]);
-            setCode([]);
-            return;
-        }
-        filesSearch(text, undefined, LIMIT)
-            .then((result) => live && setAll(result.hits))
-            .catch(() => live && setAll([]));
-        filesSearch(`code: ${text}`, undefined, LIMIT)
-            .then((result) => live && setCode(result.hits))
-            .catch(() => live && setCode([]));
-        return () => {
-            live = false;
-        };
-    }, [text]);
-
-    // The chosen filter, searched on its own so a kind gets its full list.
-    useEffect(() => {
-        let live = true;
         setPreview(null);
         setSelected(0);
-        if (!text) {
-            setHits([]);
-            return;
-        }
-        const chosen = FILTERS[filter];
-        filesSearch(chosen.code ? `code: ${text}` : text, chosen.kinds ?? undefined, LIMIT)
-            .then((result) => {
-                if (!live) return;
-                setHits(result.hits);
-                setStrong(result.strong);
-            })
-            .catch(() => live && setHits([]));
-        return () => {
-            live = false;
-        };
     }, [text, filter]);
 
     const pictures = hits.filter(isPicture);
