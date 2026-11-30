@@ -101,10 +101,18 @@ impl FilesStore {
     }
 
     fn init(db: Connection) -> rusqlite::Result<Self> {
+        let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if version > SCHEMA_VERSION {
+            return Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
+                Some(format!(
+                    "Files index schema version {version} is newer than supported version {SCHEMA_VERSION}"
+                )),
+            ));
+        }
         db.execute_batch(
             "PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL;",
         )?;
-        let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         if version == 0 {
             db.execute_batch(&format!(
                 "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -512,6 +520,34 @@ mod tests {
         let mut vector = vec![0.0; DIMENSION];
         vector[index] = 1.0;
         vector
+    }
+
+    #[test]
+    fn future_schema_is_rejected_without_changing_the_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("future.sqlite");
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(&format!(
+            "PRAGMA user_version = {}; CREATE TABLE future_data(value TEXT); INSERT INTO future_data VALUES ('kept');",
+            SCHEMA_VERSION + 1
+        ))
+        .unwrap();
+        drop(db);
+
+        let error = match FilesStore::open(&path) {
+            Ok(_) => panic!("future schema should be rejected"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("newer than supported"));
+        let db = Connection::open(&path).unwrap();
+        let version: i64 = db
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        let value: String = db
+            .query_row("SELECT value FROM future_data", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION + 1);
+        assert_eq!(value, "kept");
     }
 
     #[test]
