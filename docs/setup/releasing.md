@@ -22,7 +22,7 @@ A run by hand checks the configured updater key and password against the committ
 
 The build job uses the macOS image the Rust tests use in `test.yml`. The speech helper needs the macOS 26 SDK to compile, although the app still runs on macOS 13. On 2026-10-13 the `v0.3.5` tag failed to build on the older image, and until a tag builds, the updater manifest and the site's plain download link return 404 (the site's script can still find a hand-uploaded DMG through the GitHub API). Do not repair a failed release by uploading files by hand: the site needs `FNDR-latest.dmg` and the updater needs `latest.json` with its signature, and only the workflow makes both.
 
-Installed copies pick the release up from Settings → Updates.
+After the key migration, existing installations, including locally installed 0.5.1 builds, require one manual installation of the new release before they can receive future updates from Settings → Updates.
 
 The public download site is deployed from `website/` to <https://anurupkumar18.github.io/FNDR/>. Its CTA resolves through:
 
@@ -36,7 +36,7 @@ GitHub's `latest` redirect follows the newest full release, so neither the site 
 
 The 0.5.1 release has not been published. [Diagnostic run 46508890012](https://github.com/anurupkumar18/FNDR/actions/runs/46508890012) reported `signer_password_rejected` for the configured credential; the configured password was empty, so the identical empty-password attempt was skipped. Frontend and website checks passed, and the macOS release build was skipped. This result does not establish that the stored private key matches the committed public key, because signing did not complete.
 
-Recovery has two choices: recover the original key and its correct password, then verify them against the committed public key; or, only with explicit user approval, migrate to a new signing key under separate V2 secret names. A key migration requires each installed copy trusting the old public key to be manually reinstalled once before it can receive new-key updates. Preserve the original secrets; do not overwrite or rotate them as a shortcut. Migration has not been authorized.
+The user authorized migration to a new signing key under separate V2 secret names. Existing copies trusting the old public key require one manual installation before they can receive new-key updates, including locally installed 0.5.1 builds. Preserve the original secrets; the release workflow uses `TAURI_SIGNING_PRIVATE_KEY_V2` and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD_V2`. The new workflow still requires successful preflight and artifact verification before publication.
 
 ## Blocked on 2026-10-13: the updater key password secret
 
@@ -46,7 +46,7 @@ The first run by hand ([run 38473340644](https://github.com/anurupkumar18/FNDR/a
 failed to decode secret key: incorrect updater private key password: Wrong password for that key
 ```
 
-At that time the repository password secret did not open the configured key. The preflight now also tries the previously documented empty password once; both attempts must verify against the committed public key. If neither succeeds, recover the original matching key and password from backup and use the verified workflow preflight. Preserve the original secrets while the recovery or explicitly approved migration is decided.
+At that time the repository password secret did not open the configured key. The preflight now also tries the previously documented empty password once; both attempts must verify against the committed public key. If neither succeeds, recover the original matching key and password from backup and use the verified workflow preflight. Preserve the original secrets after the approved migration.
 
 The key must be the one whose public half is `plugins.updater.pubkey` in `src-tauri/tauri.conf.json`; a new key strands installed copies. The signature check and the artifact upload after this step have not run yet.
 
@@ -88,7 +88,7 @@ gh secret set APPLE_TEAM_ID
 gh secret set KEYCHAIN_PASSWORD --body "$(openssl rand -hex 24)"
 ```
 
-The updater's minisign keys (`TAURI_SIGNING_PRIVATE_KEY`, `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`) are separate and already set; see decision 013. Back up `~/.tauri/fndr-updater.key`: losing it strands every installed copy on its current version.
+The updater uses separate minisign signing credentials; the approved migration uses the V2 secret names above while preserving the original secrets. Maintain a verified backup of the new key and password: losing them blocks updates for installations that trust the new public key.
 
 ## Local build
 

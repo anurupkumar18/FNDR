@@ -63,6 +63,8 @@ test("static page keeps essential copy and usable release fallbacks in HTML", as
   assert.match(html, /pause capture/i);
   assert.match(html, /blocklist/i);
   assert.match(html, /delete/i);
+  assert.match(html, /When the next beta is available[\s\S]*one manual download and installation/);
+  assert.match(html, /including local 0\.5\.1 builds/);
   assert.match(html, new RegExp(FALLBACK_DOWNLOAD_URL.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
   assert.match(html, /github\.com\/anurupkumar18\/FNDR\/releases/);
   assert.doesNotMatch(html, /\bv\d+\.\d+\.\d+\b/);
@@ -85,6 +87,11 @@ test("workflows preserve one release path and deploy Pages with least privileges
 
   assert.match(release, /tags:\s*\[\s*"v\*"\s*\]/);
   assert.match(release, /includeUpdaterJson:\s*true/g);
+  assert.equal((release.match(/secrets\.TAURI_SIGNING_PRIVATE_KEY_V2/g) || []).length, 3);
+  assert.equal((release.match(/secrets\.TAURI_SIGNING_PRIVATE_KEY_PASSWORD_V2/g) || []).length, 3);
+  assert.doesNotMatch(release, /secrets\.TAURI_SIGNING_PRIVATE_KEY(?:_PASSWORD)?\s*\}/);
+  assert.equal((release.match(/One manual installation required/g) || []).length, 2);
+  assert.equal((release.match(/locally installed 0\.5\.1 builds/g) || []).length, 2);
   assert.match(release, /FNDR-latest\.dmg/);
   assert.match(release, /gh release upload/);
   assert.equal((release.match(/releaseDraft:\s*true/g) || []).length, 2);

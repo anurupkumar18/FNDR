@@ -46,8 +46,8 @@ jobs:
       - name: Verify updater credentials before the native build
         id: signing
         env:
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_V2 }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD_V2 }}
         run: node scripts/release/signing-preflight.mjs src-tauri/tauri.conf.json node_modules/.bin/tauri
 
 
@@ -134,8 +134,8 @@ jobs:
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ needs.verify.outputs.signing_mode == 'configured' && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_V2 }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ needs.verify.outputs.signing_mode == 'configured' && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD_V2 || '' }}
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
@@ -146,9 +146,23 @@ jobs:
         with:
           # Empty on a run by hand: with no tag, tauri-action builds and uploads nothing.
           tagName: ${{ github.event_name == 'push' && github.ref_name || '' }}
-          releaseName: "FNDR ${{ github.ref_name }}"
+          releaseName: "FNDR ${{ github.ref_name }} public beta"
           releaseBody: |
-            FNDR beta for macOS 13+ on Apple Silicon. Capture and recall can be incomplete; verify important results against their sources.
+            FNDR public beta for macOS 13+ on Apple Silicon.
+
+            **One manual installation required:** Existing installations, including
+            locally installed 0.5.1 builds, must download and install this release
+            once to receive future updates signed with the new key.
+
+            This beta improves Files indexing under normal memory pressure, limits
+            unsupported whole-screen activity claims, makes the Smart AutoFill glow
+            visible in recordings, and adds Calendar permission recovery. Local
+            AutoFill fallback supports short replies and basic saved fields; general
+            local drafting remains disabled.
+
+            Capture and recall can be incomplete. Historical attribution,
+            background-content privacy, overnight behavior, and broader meeting
+            quality remain unqualified. Verify important results against sources.
 
             1. Download the `.dmg` below and drag FNDR to Applications.
             2. Open FNDR and follow onboarding: it asks for Screen Recording
@@ -166,14 +180,28 @@ jobs:
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ needs.verify.outputs.signing_mode == 'configured' && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_V2 }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ needs.verify.outputs.signing_mode == 'configured' && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD_V2 || '' }}
         with:
           # Empty on a run by hand: with no tag, tauri-action builds and uploads nothing.
           tagName: ${{ github.event_name == 'push' && github.ref_name || '' }}
-          releaseName: "FNDR ${{ github.ref_name }}"
+          releaseName: "FNDR ${{ github.ref_name }} public beta"
           releaseBody: |
-            FNDR beta for macOS 13+ on Apple Silicon. Capture and recall can be incomplete; verify important results against their sources.
+            FNDR public beta for macOS 13+ on Apple Silicon.
+
+            **One manual installation required:** Existing installations, including
+            locally installed 0.5.1 builds, must download and install this release
+            once to receive future updates signed with the new key.
+
+            This beta improves Files indexing under normal memory pressure, limits
+            unsupported whole-screen activity claims, makes the Smart AutoFill glow
+            visible in recordings, and adds Calendar permission recovery. Local
+            AutoFill fallback supports short replies and basic saved fields; general
+            local drafting remains disabled.
+
+            Capture and recall can be incomplete. Historical attribution,
+            background-content privacy, overnight behavior, and broader meeting
+            quality remain unqualified. Verify important results against sources.
 
             1. Download the `.dmg` below and drag FNDR to Applications.
             2. Open FNDR. macOS will say it can't verify the developer, because
