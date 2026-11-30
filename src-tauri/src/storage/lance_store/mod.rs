@@ -336,15 +336,6 @@ impl Store {
         })
     }
 
-    pub(crate) fn next_observation_rebuild_offset(&self) -> usize {
-        self.observation_rebuild_offset
-            .fetch_add(64, std::sync::atomic::Ordering::Relaxed)
-    }
-
-    pub(crate) fn restart_observation_rebuild(&self) {
-        self.observation_rebuild_offset.store(0, std::sync::atomic::Ordering::Relaxed);
-    }
-
     /// Projection callers must reload/authorize their parent after admission.
     /// While held, call only child-table methods that do not acquire this gate;
     /// never run model/embedding work or a guarded parent mutation.
