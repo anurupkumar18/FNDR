@@ -205,7 +205,7 @@ export function MemoryCardsPanel({
         return () => { disposed = true; ++inspectorSeq.current; unlisten?.(); };
     }, []);
 
-    useEffect(() => {
+    useLayoutEffect(() => {
         if (graphPrivacyRevision === 0) return;
         ++inspectorSeq.current;
         setSelectedGraphNode(null);
