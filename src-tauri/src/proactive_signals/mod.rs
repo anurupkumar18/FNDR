@@ -287,32 +287,35 @@ mod tests {
         assert!(claim_meeting_if_ready(&store, "event:2", Some("thread:2"), "2026-11-30").unwrap());
     }
 
-    #[tokio::test]
-    async fn claimed_meeting_skips_lookup_and_missing_context_remains_retryable() {
+    #[test]
+    fn claimed_meeting_skips_lookup_and_missing_context_remains_retryable() {
         let dir = tempfile::tempdir().unwrap();
         let store = StateStore::new(dir.path()).unwrap();
-        let calls = std::cell::Cell::new(0);
-        let day = "2026-11-30";
-        assert!(resolve_unclaimed_meeting(&store, "event:1", day, || async {
-            calls.set(calls.get() + 1);
-            None::<String>
-        })
-        .await
-        .is_none());
-        let thread = resolve_unclaimed_meeting(&store, "event:1", day, || async {
-            calls.set(calls.get() + 1);
-            Some("thread:1".to_string())
-        })
-        .await
-        .unwrap();
-        assert!(claim_meeting_if_ready(&store, "event:1", Some(&thread), day).unwrap());
-        assert!(resolve_unclaimed_meeting(&store, "event:1", day, || async {
-            calls.set(calls.get() + 1);
-            Some("thread:1".to_string())
-        })
-        .await
-        .is_none());
-        assert_eq!(calls.get(), 2);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let calls = std::cell::Cell::new(0);
+            let day = "2026-11-30";
+            assert!(resolve_unclaimed_meeting(&store, "event:1", day, || async {
+                calls.set(calls.get() + 1);
+                None::<String>
+            })
+            .await
+            .is_none());
+            let thread = resolve_unclaimed_meeting(&store, "event:1", day, || async {
+                calls.set(calls.get() + 1);
+                Some("thread:1".to_string())
+            })
+            .await
+            .unwrap();
+            assert!(claim_meeting_if_ready(&store, "event:1", Some(&thread), day).unwrap());
+            assert!(resolve_unclaimed_meeting(&store, "event:1", day, || async {
+                calls.set(calls.get() + 1);
+                Some("thread:1".to_string())
+            })
+            .await
+            .is_none());
+            assert_eq!(calls.get(), 2);
+        });
     }
 
     #[test]
