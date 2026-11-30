@@ -186,57 +186,6 @@ pub(crate) async fn keep_flushed_batch_at_policy(
         .map_err(|e| e.to_string())
 }
 
-/// The text a persisted memory holds now, read before a merge replaces its
-/// row (`delete_memory_by_id` removes the text with it).
-pub async fn text_before_merge(state: &AppState, existing_id: &str) -> Option<String> {
-    if !state.config.read().verbatim.enabled {
-        return None;
-    }
-    state
-        .store
-        .verbatim_text_unchecked(existing_id)
-        .await
-        .ok()
-        .flatten()
-}
-
-/// After a new capture merged into a persisted memory: keep the older text
-/// (if any) followed by the new capture's, under the same cap and checks.
-pub async fn keep_after_persisted_merge(
-    state: &AppState,
-    carried: Option<String>,
-    merged: &MemoryRecord,
-    incoming: &MemoryRecord,
-) {
-    let config = state.config.read().clone();
-    if !config.verbatim.enabled {
-        return;
-    }
-    let private = state.is_incognito.load(std::sync::atomic::Ordering::SeqCst);
-    let combined = join_texts(carried.as_deref(), source_text(incoming));
-    let Ok(text) = admit(merged, &combined, &config, private) else {
-        return;
-    };
-    let entry = VerbatimEntry {
-        memory_id: merged.id.clone(),
-        text,
-        captured_at: merged.timestamp,
-    };
-    if let Err(err) = state.store.put_verbatim(&[entry]).await {
-        tracing::warn!("Verbatim text not kept after a merge: {err}");
-    }
-}
-
-fn join_texts(older: Option<&str>, newer: &str) -> String {
-    let newer = newer.trim();
-    match older.map(str::trim).filter(|text| !text.is_empty()) {
-        None => newer.to_string(),
-        Some(older) if older.contains(newer) => older.to_string(),
-        Some(older) if newer.is_empty() => older.to_string(),
-        Some(older) => format!("{older}\n\n{newer}"),
-    }
-}
-
 /// What a sweep removed.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SweepReport {

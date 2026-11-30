@@ -402,14 +402,6 @@ async fn the_api_serves_text_only_for_visible_memories() {
     assert_eq!(text_for_memory(&state, "shown", 4_000).await.unwrap(), None);
 }
 
-#[test]
-fn a_merge_keeps_older_text_then_the_new_capture() {
-    assert_eq!(join_texts(None, " new "), "new");
-    assert_eq!(join_texts(Some("old"), "new"), "old\n\nnew");
-    assert_eq!(join_texts(Some("old and new"), "new"), "old and new");
-    assert_eq!(join_texts(Some("old"), "  "), "old");
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn an_existing_profile_opens_and_memories_are_unchanged() {
     let dir = tempdir().unwrap();
