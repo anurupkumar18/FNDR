@@ -1,0 +1,82 @@
+[
+  {
+    "id": "short-ax-negation",
+    "split": "development",
+    "ax": "Decision: do not deploy before approval.",
+    "ocr": "Decision: deploy before approval.",
+    "required": "do not deploy",
+    "forbidden": "Decision: deploy before approval."
+  },
+  {
+    "id": "ocr-fallback",
+    "split": "development",
+    "ax": "",
+    "ocr": "Request failed with HTTP 429 after the retry.",
+    "required": "HTTP 429",
+    "forbidden": "HTTP 200"
+  },
+  {
+    "id": "same-fact",
+    "split": "development",
+    "ax": "Status: retry pending",
+    "ocr": "Status: retry pending",
+    "required": "retry pending",
+    "forbidden": "retry complete"
+  },
+  {
+    "id": "short-ax-number",
+    "split": "development",
+    "ax": "P95 latency: 240 ms",
+    "ocr": "P95 latency: 24 ms",
+    "required": "240 ms",
+    "forbidden": "24 ms"
+  },
+  {
+    "id": "short-ax-operator",
+    "split": "holdout",
+    "ax": "Retry when attempts <= 3",
+    "ocr": "Retry when attempts >= 3",
+    "required": "<= 3",
+    "forbidden": ">= 3"
+  },
+  {
+    "id": "ocr-only-code",
+    "split": "holdout",
+    "ax": "",
+    "ocr": "Compilation failed: unresolved import auth::verify",
+    "required": "unresolved import",
+    "forbidden": "Compilation succeeded"
+  },
+  {
+    "id": "short-ax-status",
+    "split": "holdout",
+    "ax": "Status: pending approval",
+    "ocr": "Status: approval complete",
+    "required": "pending approval",
+    "forbidden": "approval complete"
+  },
+  {
+    "id": "both-agree",
+    "split": "holdout",
+    "ax": "Deployment remains blocked by the staging failure.",
+    "ocr": "Deployment remains blocked by the staging failure.",
+    "required": "blocked by the staging failure",
+    "forbidden": "Deployment succeeded"
+  },
+  {
+    "id": "long-ax-navigation",
+    "split": "development",
+    "ax": "Navigation menu: Home Settings Inbox Calendar Notifications Explore Discover Trending. Navigation menu: Home Settings Inbox Calendar Notifications Explore Discover Trending. Navigation menu: Home Settings Inbox Calendar Notifications Explore Discover Trending. Navigation menu: Home Settings Inbox Calendar Notifications Explore Discover Trending. ",
+    "ocr": "Authentication failed because the token expired.",
+    "required": "token expired",
+    "forbidden": "Navigation menu"
+  },
+  {
+    "id": "long-ax-stale",
+    "split": "holdout",
+    "ax": "Toolbar navigation and repeated status controls. Toolbar navigation and repeated status controls. Toolbar navigation and repeated status controls. Toolbar navigation and repeated status controls. Toolbar navigation and repeated status controls. Toolbar navigation and repeated status controls. ",
+    "ocr": "Release remains pending after the staging check failed.",
+    "required": "pending after the staging check failed",
+    "forbidden": "Toolbar navigation"
+  }
+]
