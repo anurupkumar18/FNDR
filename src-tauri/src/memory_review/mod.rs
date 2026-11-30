@@ -31,8 +31,8 @@ mod inference_provider;
 mod jobs;
 mod pipeline;
 mod queue;
-pub(crate) mod settings;
 mod repair_truncated;
+pub(crate) mod settings;
 mod worker;
 
 pub use backfill::{backfill_memory_review_in_range, BackfillReviewSummary};
@@ -41,16 +41,17 @@ pub use daily::{
     DailyReviewSummary, DAILY_REVIEW_TICK_INTERVAL,
 };
 pub use inference_provider::InferenceReviewProvider;
+pub(crate) use pipeline::{append_review_history, refresh_review_vectors};
 pub use pipeline::{
     review_one_memory, review_one_memory_with_mode, MemoryReviewOutcome, ReviewError, ReviewInput,
     ReviewProvider, ReviewWriteMode, ReviewedMemory, SameDayCandidate,
 };
-pub use settings::RetryReviewSummary;
 pub use queue::{MemoryReviewJob, MemoryReviewQueue};
 pub use repair_truncated::{
     relabel_activity, repair_record, repair_truncated_summaries, reword_narration, RepairExample,
     RepairSummary,
 };
+pub use settings::RetryReviewSummary;
 pub use worker::{
     spawn as spawn_worker, status as worker_status, tick_once, DeferReason,
     MemoryReviewWorkerStatus, TickOutcome,
