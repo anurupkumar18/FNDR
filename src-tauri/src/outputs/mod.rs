@@ -1,21 +1,11 @@
-//! Daily outputs: the standup, weekly status and timesheet a person would
-//! otherwise write by hand, composed in code from memories and activity
-//! events.
-//!
-//! Every line cites the memory or activity event it came from, and a line
-//! with no citation is dropped (`OutputDoc::enforce_citations`). The on-device
-//! 2B model does not write these (AGENTS.md: it extracts, it does not
-//! synthesize); at most it rewords one finished line at a time, and a
-//! rewording that adds a fact is discarded (`polish`). With no model loaded
-//! the templated text is the output.
-//!
-//! Imported rows (`source_type` starting `import:`) and assistant notes are
-//! untrusted text, not the person's own work: `gather` keeps them out.
-//!
-//! Nothing here sends anything on its own. Sending is `send` behind `tools`,
-//! one approval at a time.
+//! Daily output generation uses bounded current-source observations and explicit
+//! capture coverage. Cached documents require current policy and dependency checks.
+//! Legacy gather/build helpers remain for tests and the paired baseline replay.
+//! Sending remains behind explicit approval or an authorized exact destination.
 
 pub mod build;
+pub(crate) mod checked;
+pub use checked::OutputResponse;
 pub mod gather;
 pub mod polish;
 pub mod render;

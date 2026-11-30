@@ -1000,25 +1000,28 @@ export function createPreviewIpcHandler(): PreviewIpcHandler {
         created_at_ms: Date.now(),
         expires_at_ms: Date.now() + 60_000,
     };
-    const previewOutputDoc = () => ({
+    const previewOutputDoc = (payload: unknown) => {
+        const args = payloadRecord(payload);
+        const start = Number(args?.startMs) || Date.now();
+        const end = Number(args?.endMs) || start;
+        const day = (value: number) => new Date(value).toLocaleDateString("en-US", { month: "short", day: "numeric" });
+        const range = day(start) === day(end) ? day(start) : `${day(start)} to ${day(end)}`;
+        return {
         id: "preview-output",
         kind: "standup" as const,
-        title: "Standup, Thursday",
-        start_ms: Date.now() - 86_400_000,
-        end_ms: Date.now(),
+        title: `Standup · ${range}`,
+        start_ms: start,
+        end_ms: end,
         generated_at_ms: Date.now(),
         model_polished: false,
-        sections: [
-            { heading: "Yesterday", lines: [
-                { text: "Reviewed the Home hierarchy and the accessibility checklist in Figma.", project: "FNDR", citations: [{ kind: "memory" as const, id: "1", memory_id: "preview-1" }] },
-                { text: "Merged the retrieval gate change and checked Recall at 5 stayed at 1.00.", project: "FNDR", citations: [{ kind: "memory" as const, id: "2", memory_id: "preview-2" }, { kind: "memory" as const, id: "3", memory_id: "preview-3" }] },
-            ] },
-            { heading: "Today", lines: [
-                { text: "Run the keyboard-only pass on the new panels.", project: "FNDR", citations: [{ kind: "memory" as const, id: "4", memory_id: "preview-4" }] },
-            ] },
-            { heading: "Blockers", lines: [] },
-        ],
-    });
+        policy_stamp: { session: "preview", generation: 0 },
+        coverage: "text_unavailable" as const,
+        sections: [{ heading: "Recorded observations", lines: [
+            { text: "Source recorded in Editor at 2026-11-30 09:00: Review the Atlas export plan.", project: null, citations: [{ kind: "memory" as const, id: "1", memory_id: "preview-1" }] },
+            { text: "Saved capture in Browser at 2026-11-30 10:30", project: null, citations: [{ kind: "memory" as const, id: "2", memory_id: "preview-2" }] },
+        ] }],
+    };
+    };
     const previewMcpStatus = () => ({
         running: true,
         endpoint: "http://127.0.0.1:49152/mcp",
@@ -1268,8 +1271,10 @@ export function createPreviewIpcHandler(): PreviewIpcHandler {
                         "Text you copy out of FNDR is as private as the place you paste it.",
                     ],
                 };
+            case "privacy_policy_stamp":
+                return { session: "preview", generation: 0 };
             case "generate_daily_output":
-                return previewOutputDoc();
+                return previewOutputDoc(payload);
             case "render_daily_output":
                 return "Standup, Thursday\n\nYesterday\n- Reviewed the Home hierarchy [1]\n";
             case "output_destination_status":

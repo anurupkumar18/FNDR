@@ -1304,6 +1304,8 @@ export interface DailyOutputDoc {
     end_ms: number;
     generated_at_ms: number;
     model_polished: boolean;
+    policy_stamp: PrivacyPolicyStamp;
+    coverage?: "available" | "partial" | "text_unavailable" | "no_eligible_records";
     sections: { heading: string; lines: { text: string; project: string | null; citations: DailyOutputCitation[] }[] }[];
 }
 
