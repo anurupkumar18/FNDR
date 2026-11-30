@@ -139,12 +139,19 @@ async fn main() -> Result<(), Error> {
         assert_eq!(after.embedding.len(), 384);
         assert!(after.embedding.iter().any(|v| *v != 0.0));
     }
+    let frozen_empty = include_str!("../tests/fixtures/gold/v0/extraction.jsonl")
+        .lines()
+        .map(serde_json::from_str::<serde_json::Value>)
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .find(|row| row["id"] == "g-047")
+        .ok_or("missing frozen refusal")?;
     let empty = MemoryRecord {
-        id: "no-source".into(),
+        id: frozen_empty["id"].as_str().unwrap().into(),
         timestamp: now,
-        app_name: "Terminal".into(),
-        window_title: "lock screen".into(),
-        clean_text: String::new(),
+        app_name: frozen_empty["app"].as_str().unwrap().into(),
+        window_title: frozen_empty["window_title"].as_str().unwrap().into(),
+        clean_text: frozen_empty["evidence"].as_str().unwrap().into(),
         display_summary: "Screen capture".into(),
         ..Default::default()
     };
@@ -164,7 +171,7 @@ async fn main() -> Result<(), Error> {
         now,
     )
     .await?;
-    println!("case=no-source outcome={refusal:?}");
+    println!("case={} outcome={refusal:?}", empty.id);
     assert!(matches!(refusal, MemoryReviewOutcome::Skipped { .. }));
     let retained = store
         .get_memories_by_ids(&[empty.id.clone()])
