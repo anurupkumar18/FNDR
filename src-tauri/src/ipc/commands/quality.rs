@@ -11,6 +11,7 @@ use crate::memory_quality::{
 use crate::search::QueryContext;
 use crate::storage::{MemoryRecord, SearchResult};
 use crate::AppState;
+use futures::TryStreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashSet;
@@ -931,11 +932,6 @@ async fn repair_quality_range(
         return Err("start must be <= end".into());
     }
     let stamp = state.privacy_policy.snapshot()?;
-    let rows = state
-        .store
-        .get_memories_in_range(start, end)
-        .await
-        .map_err(|error| error.to_string())?;
     let quality_cfg = state.config.read().memory_quality.clone();
     let embedder = if dry_run {
         None
@@ -943,89 +939,102 @@ async fn repair_quality_range(
         Some(super::common::shared_embedder()?)
     };
     let mut previews = Vec::new();
-    let mut committed = Vec::new();
     let mut changed = 0usize;
     let mut scanned = 0usize;
-    for before in rows {
+    let mut rows = state
+        .store
+        .stream_review_rows(start, end)
+        .await
+        .map_err(|error| error.to_string())?;
+    while let Some(batch) = rows.try_next().await.map_err(|error| error.to_string())? {
         if !state.privacy_policy.is_current(&stamp) {
             break;
         }
-        if !repair_allowed(state, &before, &stamp) {
-            continue;
-        }
-        scanned += 1;
-        let mut rebuilt = before.clone();
-        if rebuild_context {
-            rebuilt.memory_context = derive_rebuild_memory_context(None, &before, None);
-        }
-        rebuilt.insight_what_happened.clear();
-        rebuilt.insight_why_mattered.clear();
-        rebuilt.insight_what_changed.clear();
-        rebuilt.insight_context_thread.clear();
-        rebuilt.insight_spans_json.clear();
-        rebuilt.insight_card_confidence = 0.0;
-        crate::memory_insight::derive_insight_for_record(&mut rebuilt);
-        rebuilt.embedding_text = compose_memory_embedding_document(&rebuilt, None).primary_text;
-        rebuilt.search_aliases = regenerate_search_aliases_basic(&rebuilt);
-        if rebuild_context {
-            rebuilt.storage_outcome = classify_storage_outcome_with_config(&rebuilt, &quality_cfg);
-        }
-        let different = rebuilt.memory_context != before.memory_context
-            || rebuilt.embedding_text != before.embedding_text
-            || rebuilt.search_aliases != before.search_aliases
-            || rebuilt.storage_outcome != before.storage_outcome
-            || rebuilt.insight_what_happened != before.insight_what_happened
-            || rebuilt.insight_why_mattered != before.insight_why_mattered
-            || rebuilt.insight_what_changed != before.insight_what_changed
-            || rebuilt.insight_context_thread != before.insight_context_thread
-            || rebuilt.insight_card_confidence != before.insight_card_confidence
-            || rebuilt.insight_spans_json != before.insight_spans_json;
-        if !different {
-            continue;
-        }
-        if !dry_run {
-            // A failed refresh discards this candidate, including its new text;
-            // old vectors never silently acquire a different source contract.
-            if !crate::memory_review::refresh_review_vectors(&mut rebuilt, embedder) {
+        let mut committed = Vec::with_capacity(batch.len());
+        for before in batch {
+            if !state.privacy_policy.is_current(&stamp) {
+                break;
+            }
+            if !repair_allowed(state, &before, &stamp) {
                 continue;
             }
-            if !persist_quality_repair(
-                state,
-                &before,
-                rebuilt.clone(),
-                &stamp,
-                if rebuild_context {
-                    "manual_context_repair_v1"
-                } else {
-                    "manual_insight_repair_v1"
-                },
-            )
-            .await?
-            {
+            scanned += 1;
+            let mut rebuilt = before.clone();
+            if rebuild_context {
+                rebuilt.memory_context = derive_rebuild_memory_context(None, &before, None);
+            }
+            rebuilt.insight_what_happened.clear();
+            rebuilt.insight_why_mattered.clear();
+            rebuilt.insight_what_changed.clear();
+            rebuilt.insight_context_thread.clear();
+            rebuilt.insight_spans_json.clear();
+            rebuilt.insight_card_confidence = 0.0;
+            crate::memory_insight::derive_insight_for_record(&mut rebuilt);
+            rebuilt.embedding_text = compose_memory_embedding_document(&rebuilt, None).primary_text;
+            rebuilt.search_aliases = regenerate_search_aliases_basic(&rebuilt);
+            if rebuild_context {
+                rebuilt.storage_outcome =
+                    classify_storage_outcome_with_config(&rebuilt, &quality_cfg);
+            }
+            let different = rebuilt.memory_context != before.memory_context
+                || rebuilt.embedding_text != before.embedding_text
+                || rebuilt.search_aliases != before.search_aliases
+                || rebuilt.storage_outcome != before.storage_outcome
+                || rebuilt.insight_what_happened != before.insight_what_happened
+                || rebuilt.insight_why_mattered != before.insight_why_mattered
+                || rebuilt.insight_what_changed != before.insight_what_changed
+                || rebuilt.insight_context_thread != before.insight_context_thread
+                || rebuilt.insight_card_confidence != before.insight_card_confidence
+                || rebuilt.insight_spans_json != before.insight_spans_json;
+            if !different {
                 continue;
             }
-            committed.push(rebuilt.clone());
+            if !dry_run {
+                // A failed refresh discards this candidate, including its new text;
+                // old vectors never silently acquire a different source contract.
+                if !crate::memory_review::refresh_review_vectors(&mut rebuilt, embedder) {
+                    continue;
+                }
+                if !persist_quality_repair(
+                    state,
+                    &before,
+                    rebuilt.clone(),
+                    &stamp,
+                    if rebuild_context {
+                        "manual_context_repair_v1"
+                    } else {
+                        "manual_insight_repair_v1"
+                    },
+                )
+                .await?
+                {
+                    continue;
+                }
+                committed.push(rebuilt.clone());
+            }
+            changed += 1;
+            if previews.len() < 80 {
+                previews.push(RebuildMemoryPreview {
+                    memory_id: rebuilt.id.clone(),
+                    before_memory_context: before.memory_context,
+                    after_memory_context: rebuilt.memory_context,
+                    before_embedding_text: truncate_chars(&before.embedding_text, 240),
+                    after_embedding_text: truncate_chars(&rebuilt.embedding_text, 240),
+                    before_aliases: before.search_aliases,
+                    after_aliases: rebuilt.search_aliases,
+                    before_storage_outcome: before.storage_outcome,
+                    after_storage_outcome: rebuilt.storage_outcome,
+                });
+            }
         }
-        changed += 1;
-        if previews.len() < 80 {
-            previews.push(RebuildMemoryPreview {
-                memory_id: rebuilt.id.clone(),
-                before_memory_context: before.memory_context,
-                after_memory_context: rebuilt.memory_context,
-                before_embedding_text: truncate_chars(&before.embedding_text, 240),
-                after_embedding_text: truncate_chars(&rebuilt.embedding_text, 240),
-                before_aliases: before.search_aliases,
-                after_aliases: rebuilt.search_aliases,
-                before_storage_outcome: before.storage_outcome,
-                after_storage_outcome: rebuilt.storage_outcome,
-            });
+        if !committed.is_empty() {
+            if rebuild_context && state.privacy_policy.is_current(&stamp) {
+                let _ =
+                    context_runtime::sync_memory_records(state, &committed, Some("backfill")).await;
+            }
+            state.invalidate_memory_derived_caches();
         }
-    }
-    if !committed.is_empty() {
-        if rebuild_context && state.privacy_policy.is_current(&stamp) {
-            let _ = context_runtime::sync_memory_records(state, &committed, Some("backfill")).await;
-        }
-        state.invalidate_memory_derived_caches();
+        tokio::task::yield_now().await;
     }
     let report = RebuildMemoryContextReport {
         dry_run,
@@ -1224,6 +1233,46 @@ mod tests {
             raw_evidence: serde_json::json!({"debug_marker":format!("RAW_{id}")}).to_string(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn dry_run_repairs_cover_multiple_pages_without_writing_or_unbounded_previews() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let state = inspector_state(dir.path());
+        let rows = (0..130)
+            .map(|index| {
+                let mut row = inspector_memory(&format!("page-{index:03}"));
+                row.timestamp = index + 1;
+                row.memory_context = "Some activity".into();
+                row
+            })
+            .collect::<Vec<_>>();
+        runtime
+            .block_on(state.store.add_batch_preserving_ids(&rows))
+            .unwrap();
+        let report = runtime
+            .block_on(repair_quality_range(&state, 1, 130, true, true))
+            .unwrap();
+        assert_eq!(report.scanned, 130);
+        assert_eq!(report.changed, 130);
+        assert_eq!(report.previews.len(), 80);
+        let final_row = runtime
+            .block_on(state.store.get_memory_by_id("page-129"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            final_row.memory_context, "Some activity",
+            "preview leaves source intact"
+        );
+        let narrower = runtime
+            .block_on(repair_quality_range(&state, 65, 66, true, true))
+            .unwrap();
+        assert_eq!(narrower.scanned, 2);
+        assert!(narrower
+            .previews
+            .iter()
+            .all(|row| matches!(row.memory_id.as_str(), "page-064" | "page-065")));
     }
 
     #[test]

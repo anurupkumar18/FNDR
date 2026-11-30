@@ -36,6 +36,37 @@ impl Store {
         Ok(batches.iter().flat_map(batch_to_memory_records).collect())
     }
 
+    /// One scanner retains its original dataset view while maintenance updates
+    /// rows. Reopening offset pages after each UPDATE could skip relocated rows.
+    /// Hydrate at most 64 records per yielded batch; callers retain row CAS.
+    pub(crate) async fn stream_review_rows(
+        &self,
+        start_ms: i64,
+        end_ms: i64,
+    ) -> Result<
+        futures::stream::BoxStream<'static, Result<Vec<MemoryRecord>, lancedb::Error>>,
+        Box<dyn std::error::Error>,
+    > {
+        let mut filters = vec!["is_soft_deleted = false".to_string()];
+        if start_ms != i64::MIN {
+            filters.push(format!("timestamp >= {start_ms}"));
+        }
+        if end_ms != i64::MAX {
+            filters.push(format!("timestamp <= {end_ms}"));
+        }
+        let mut options = lancedb::query::QueryExecutionOptions::default();
+        options.max_batch_length = 64;
+        let rows = self
+            .table
+            .query()
+            .only_if(filters.join(" AND "))
+            .execute_with_options(options)
+            .await?;
+        Ok(futures::StreamExt::boxed(
+            rows.map_ok(|batch| batch_to_memory_records(&batch)),
+        ))
+    }
+
     /// Capture computes outside the writer gate. A competing source edit,
     /// review or erasure rejects the merge before any child data is touched.
     /// This serializes this Store's writers, not cross-table readers/crashes.
@@ -330,6 +361,44 @@ mod tests {
             .unwrap()
             .unwrap();
         (dir, store, before)
+    }
+
+    #[tokio::test]
+    async fn repair_stream_keeps_all_original_rows_while_updates_relocate_them() {
+        let (_dir, store, before) = fixture().await;
+        let records = (0..70)
+            .map(|index| {
+                let mut row = before.clone();
+                row.id = format!("stream-{index:03}");
+                row.timestamp = index + 1;
+                row
+            })
+            .collect::<Vec<_>>();
+        store.add_batch_preserving_ids(&records).await.unwrap();
+        let mut rows = store.stream_review_rows(1, 70).await.unwrap();
+        let mut seen = std::collections::HashSet::new();
+        while let Some(batch) = rows.try_next().await.unwrap() {
+            assert!(batch.len() <= 64);
+            for row in batch {
+                assert!(seen.insert(row.id.clone()), "original row yielded twice");
+                let mut changed = row.clone();
+                changed.memory_context = "Updated after scanner creation".into();
+                assert!(store
+                    .replace_review_if_unchanged(&row, &changed)
+                    .await
+                    .unwrap());
+            }
+        }
+        assert_eq!(seen.len(), 70);
+        let mut current = store.stream_review_rows(1, 70).await.unwrap();
+        let mut count = 0;
+        while let Some(batch) = current.try_next().await.unwrap() {
+            count += batch.len();
+            assert!(batch
+                .iter()
+                .all(|row| row.memory_context == "Updated after scanner creation"));
+        }
+        assert_eq!(count, 70);
     }
 
     #[tokio::test]
