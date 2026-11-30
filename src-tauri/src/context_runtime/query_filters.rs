@@ -64,7 +64,8 @@ pub fn parse_query_filters(
     let masked = QUOTED.replace_all(query, |capture: &regex::Captures<'_>| {
         " ".repeat(capture[0].len())
     });
-    let time_found = find_time(&masked, now);
+    let time_found =
+        find_time(&masked, now).filter(|(span, _)| is_observation_time(&masked, *span));
     // "notes on Monday" with the monday.com app stored: the same words read
     // as a day and an app. Read them as the day, and never cut them twice.
     let app = find_app(&masked, known_apps, time_found.map(|(span, _)| span)).map(|(span, app)| {
@@ -92,6 +93,27 @@ pub fn parse_query_filters(
         time,
         app,
     }
+}
+
+/// A date in the subject may describe an event rather than capture time.
+fn is_observation_time(query: &str, (start, end): (usize, usize)) -> bool {
+    static FUTURE: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(r"(?i)\b(?:will|shall|plan(?:ned|ning)?|scheduled|upcoming|tomorrow|next|future|(?:want|intend|hope|going)\s+to)\b")
+            .expect("future intent")
+    });
+    static OBSERVED: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(r"(?i)\b(?:read|saw|seen|viewed|opened|worked|working|wrote|drafted|sent|said|captured|recorded)\b").expect("observation intent")
+    });
+    if FUTURE.is_match(query) {
+        return false;
+    }
+    let outside = format!("{} {}", &query[..start], &query[end..]);
+    outside.trim().is_empty()
+        || query[start..end]
+            .trim_start()
+            .to_ascii_lowercase()
+            .starts_with("from ")
+        || OBSERVED.is_match(&outside)
 }
 
 const NUMBER_WORDS: [&str; 14] = [
@@ -459,15 +481,19 @@ mod tests {
                 "the pandas error",
                 day_range(9, 28),
             ),
-            ("notes on Sep 30", "notes", day_range(9, 30)),
+            ("notes I read on Sep 30", "notes I read", day_range(9, 30)),
             ("notes from September 29", "notes", day_range(9, 29)),
             ("what I read on Thursday", "what I read", day_range(10, 1)),
             (
-                "standup notes last Saturday",
-                "standup notes",
+                "standup notes I saw last Saturday",
+                "standup notes I saw",
                 day_range(9, 26),
             ),
-            ("standup notes Saturday", "standup notes", day_range(10, 3)),
+            (
+                "standup notes I saw Saturday",
+                "standup notes I saw",
+                day_range(10, 3),
+            ),
         ];
         for (query, text, range) in cases {
             let parsed = parse(query);
@@ -486,7 +512,12 @@ mod tests {
                 at(3, 5),
                 at(3, 12),
             ),
-            ("the call this afternoon", "the call", at(3, 12), at(3, 17)),
+            (
+                "the call I saw this afternoon",
+                "the call I saw",
+                at(3, 12),
+                at(3, 17),
+            ),
             (
                 "the article I read last night",
                 "the article I read",
@@ -570,6 +601,13 @@ mod tests {
             "send the readout by Friday",
             "the grant report due October 9",
             "the invoice due today",
+            "team lunch on Friday",
+            "the call this afternoon",
+            "notes on Sep 30",
+            "standup notes Saturday",
+            "I will read Tuesday",
+            "I want to read Tuesday",
+            "scheduled discussion from yesterday",
         ] {
             let parsed = parse(query);
             assert_eq!(parsed.time, None, "{query}");

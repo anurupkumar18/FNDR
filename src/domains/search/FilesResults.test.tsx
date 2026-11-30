@@ -79,7 +79,7 @@ describe("FilesResults", () => {
     it("does not present current files as past observations", async () => {
         vi.useFakeTimers();
         fileMocks.filesSearch.mockResolvedValue({ hits: [], strong: 0, meaning: false, semantic_status: "observation_filter_unsupported", policy_stamp: { session: "test", generation: 0 } });
-        render(<FilesResults query="embeddings PDF last Tuesday" />);
+        render(<FilesResults query="embeddings PDF I read last Tuesday" />);
         await act(async () => undefined);
         await act(async () => vi.advanceTimersByTime(250));
         expect(screen.getByText("Files results are unavailable for this time or app. Saved observations may still match.")).toBeInTheDocument();

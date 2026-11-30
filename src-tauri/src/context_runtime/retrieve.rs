@@ -687,7 +687,7 @@ mod tests {
             .block_on(retrieve(
                 &state,
                 &RetrieveRequest {
-                    query: "deployment checklist yesterday".into(),
+                    query: "deployment checklist I saw yesterday".into(),
                     limit: 10,
                     ..Default::default()
                 },

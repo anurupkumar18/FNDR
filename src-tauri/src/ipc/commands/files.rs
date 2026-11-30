@@ -1197,7 +1197,7 @@ mod tests {
             now
         ));
         assert!(requires_observation_filter(
-            "embeddings PDF last Tuesday",
+            "embeddings PDF I read last Tuesday",
             &apps,
             now
         ));
