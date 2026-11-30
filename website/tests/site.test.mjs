@@ -63,7 +63,7 @@ test("static page keeps essential copy and usable release fallbacks in HTML", as
   assert.match(html, /pause capture/i);
   assert.match(html, /blocklist/i);
   assert.match(html, /delete/i);
-  assert.match(html, /When the next beta is available[\s\S]*one manual download and installation/);
+  assert.match(html, /Installing the new signing-key beta requires one manual download and installation/);
   assert.match(html, /including local 0\.5\.1 builds/);
   assert.match(html, new RegExp(FALLBACK_DOWNLOAD_URL.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
   assert.match(html, /github\.com\/anurupkumar18\/FNDR\/releases/);
