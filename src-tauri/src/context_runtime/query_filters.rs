@@ -114,7 +114,7 @@ fn is_observation_time(query: &str, (start, end): (usize, usize)) -> bool {
     let outside = format!("{} {}", &query[..start], &query[end..]);
     let explicit = OBSERVED.is_match(&outside)
         || READ_ACTION.is_match(&outside)
-        || outside
+        || query[..start]
             .split_whitespace()
             .last()
             .is_some_and(|word| word.eq_ignore_ascii_case("read"));
@@ -658,6 +658,10 @@ mod tests {
         }
         assert_eq!(
             parse("PDF embeddings read Tuesday").time,
+            Some(day_range(9, 29))
+        );
+        assert_eq!(
+            parse("PDF embeddings read Tuesday in Preview").time,
             Some(day_range(9, 29))
         );
     }
