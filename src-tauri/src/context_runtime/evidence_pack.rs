@@ -96,10 +96,16 @@ pub async fn collect_evidence(
 
 /// Current, origin-authorized observations, bounded without cutting quotes.
 /// Historical snapshots require their own origin authorization.
-pub fn source_statements_for_record(record: &MemoryRecord, blocklist: &[String]) -> Vec<SourceStatementRef> {
+pub fn source_statements_for_record(
+    record: &MemoryRecord,
+    blocklist: &[String],
+) -> Vec<SourceStatementRef> {
     let mut statements = Vec::new();
     let mut quote_chars = 0;
-    for evidence in crate::memory_review::source::authorized_current_evidence(record, blocklist).ok().flatten() {
+    for evidence in crate::memory_review::source::authorized_current_evidence(record, blocklist)
+        .ok()
+        .flatten()
+    {
         for statement in evidence.statements {
             push_source_statement(
                 &mut statements,
@@ -257,14 +263,19 @@ mod tests {
                 ).collect::<Vec<_>>()
             })
         };
-        let make =
-            |id: &str, current: serde_json::Value, history: Vec<serde_json::Value>| MemoryRecord {
+        let make = |id: &str, current: serde_json::Value, history: Vec<serde_json::Value>| {
+            MemoryRecord {
                 id: id.into(),
                 app_name: "Chat".into(),
                 clean_text: "A discussion of conditional draft review.".into(),
-                raw_evidence: if history.is_empty() { serde_json::json!({"source_evidence": current}).to_string() } else { serde_json::json!({"source_evidence": current, "source_evidence_history": history}).to_string() },
+                raw_evidence: if history.is_empty() {
+                    serde_json::json!({"source_evidence": current}).to_string()
+                } else {
+                    serde_json::json!({"source_evidence": current, "source_evidence_history": history}).to_string()
+                },
                 ..Default::default()
-            };
+            }
+        };
         let short = |prefix: &str| {
             (0..6)
                 .map(|i| format!("{prefix} statement {i}: do not proceed."))
@@ -278,17 +289,9 @@ mod tests {
             .collect();
         store
             .add_batch_preserving_ids(&[
-                make(
-                    "rank-first",
-                    snapshot("f", short("Current")),
-                    vec![],
-                ),
+                make("rank-first", snapshot("f", short("Current")), vec![]),
                 make("rank-later", snapshot("a", short("Later")), vec![]),
-                make(
-                    "large-first",
-                    snapshot("e", long_quotes.clone()),
-                    vec![],
-                ),
+                make("large-first", snapshot("e", long_quotes.clone()), vec![]),
                 make("large-copy", snapshot("e", long_quotes.clone()), vec![]),
             ])
             .await
@@ -378,19 +381,40 @@ mod tests {
     async fn source_quotes_do_not_authorize_unbound_merged_history() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().to_path_buf();
-        let store = tokio::task::spawn_blocking(move || Store::new(&path).unwrap()).await.unwrap();
+        let store = tokio::task::spawn_blocking(move || Store::new(&path).unwrap())
+            .await
+            .unwrap();
         let current = serde_json::json!({"version":1,"source_sha256":"a".repeat(64),"issues":[],"statements":[{"kind":"observation","line":1,"quote":"Current permitted statement."}]});
         let history = serde_json::json!({"version":1,"source_sha256":"b".repeat(64),"issues":[],"statements":[{"kind":"observation","line":1,"quote":"PRIVATE older source."}]});
-        let standalone = MemoryRecord { id:"visible".into(), app_name:"Editor".into(), window_title:"Current document".into(), clean_text:"Current permitted document content with enough context.".into(), raw_evidence:serde_json::json!({"source_evidence":current}).to_string(), ..Default::default() };
+        let standalone = MemoryRecord {
+            id: "visible".into(),
+            app_name: "Editor".into(),
+            window_title: "Current document".into(),
+            clean_text: "Current permitted document content with enough context.".into(),
+            raw_evidence: serde_json::json!({"source_evidence":current}).to_string(),
+            ..Default::default()
+        };
         let mut merged = standalone.clone();
         merged.id = "merged".into();
         merged.consolidated_from = vec!["blocked-old".into()];
-        merged.raw_evidence = serde_json::json!({"source_evidence":current,"source_evidence_history":[history]}).to_string();
-        store.add_batch_preserving_ids(&[standalone, merged]).await.unwrap();
-        let pack = collect_evidence(&[fused("visible"), fused("merged")], &store, &["private".into()]).await;
+        merged.raw_evidence =
+            serde_json::json!({"source_evidence":current,"source_evidence_history":[history]})
+                .to_string();
+        store
+            .add_batch_preserving_ids(&[standalone, merged])
+            .await
+            .unwrap();
+        let pack = collect_evidence(
+            &[fused("visible"), fused("merged")],
+            &store,
+            &["private".into()],
+        )
+        .await;
         assert_eq!(pack.source_statements.len(), 1);
         assert_eq!(pack.source_statements[0].memory_ids, ["visible"]);
-        assert!(!serde_json::to_string(&pack).unwrap().contains("PRIVATE older source"));
+        assert!(!serde_json::to_string(&pack)
+            .unwrap()
+            .contains("PRIVATE older source"));
     }
 
     #[tokio::test]

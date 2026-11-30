@@ -30,10 +30,10 @@ mod daily;
 mod inference_provider;
 mod jobs;
 mod pipeline;
-pub(crate) mod source;
 mod queue;
 mod repair_truncated;
 pub(crate) mod settings;
+pub(crate) mod source;
 mod worker;
 
 pub use backfill::{backfill_memory_review_in_range, BackfillReviewSummary};
@@ -42,7 +42,10 @@ pub use daily::{
     DailyReviewSummary, DAILY_REVIEW_TICK_INTERVAL,
 };
 pub use inference_provider::InferenceReviewProvider;
-pub(crate) use pipeline::{append_review_history, append_review_history_from_source, derive_source_insight, refresh_review_vectors};
+pub(crate) use pipeline::{
+    append_review_history, append_review_history_from_source, derive_source_insight,
+    refresh_review_vectors,
+};
 pub use pipeline::{
     review_one_memory, review_one_memory_with_mode, MemoryReviewOutcome, ReviewError, ReviewInput,
     ReviewProvider, ReviewWriteMode, ReviewedMemory, SameDayCandidate,

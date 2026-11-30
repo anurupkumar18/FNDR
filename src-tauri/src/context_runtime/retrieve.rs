@@ -858,11 +858,20 @@ mod tests {
         merged.consolidated_from = vec!["earlier-frame".into()];
         let mut standalone = source_statement_record("standalone");
         let mut raw: serde_json::Value = serde_json::from_str(&standalone.raw_evidence).unwrap();
-        raw.as_object_mut().unwrap().remove("source_evidence_history");
+        raw.as_object_mut()
+            .unwrap()
+            .remove("source_evidence_history");
         standalone.raw_evidence = raw.to_string();
-        runtime.block_on(state.store.add_batch_preserving_ids(&[merged, standalone])).unwrap();
-        assert!(runtime.block_on(memory_source_statements(&state, "earlier-frame")).unwrap().is_empty());
-        let statements = runtime.block_on(memory_source_statements(&state, "standalone")).unwrap();
+        runtime
+            .block_on(state.store.add_batch_preserving_ids(&[merged, standalone]))
+            .unwrap();
+        assert!(runtime
+            .block_on(memory_source_statements(&state, "earlier-frame"))
+            .unwrap()
+            .is_empty());
+        let statements = runtime
+            .block_on(memory_source_statements(&state, "standalone"))
+            .unwrap();
         assert_eq!(statements.len(), 1);
         assert_eq!(statements[0].quote, "Check the release evidence.");
         assert_eq!(statements[0].source_sha256, "a".repeat(64));

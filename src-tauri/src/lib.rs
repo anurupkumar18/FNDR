@@ -542,12 +542,10 @@ impl AppState {
         &self,
         update: impl FnOnce(&mut Config) -> bool,
     ) -> Result<(), String> {
-        let changed = privacy::update_policy_config(
-            &self.config,
-            &self.privacy_policy,
-            update,
-            |next| next.save().map_err(|error| error.to_string()),
-        )?;
+        let changed =
+            privacy::update_policy_config(&self.config, &self.privacy_policy, update, |next| {
+                next.save().map_err(|error| error.to_string())
+            })?;
         if let Some(stamp) = changed {
             self.emit_privacy_policy_changed(stamp);
         }
@@ -556,9 +554,9 @@ impl AppState {
 
     /// All production private-mode transitions use the publication gate.
     pub fn set_incognito(&self, enabled: bool) -> bool {
-        let changed = self.privacy_policy.commit(|| {
-            self.is_incognito.swap(enabled, Ordering::SeqCst) != enabled
-        });
+        let changed = self
+            .privacy_policy
+            .commit(|| self.is_incognito.swap(enabled, Ordering::SeqCst) != enabled);
         if let Some(stamp) = changed {
             self.emit_privacy_policy_changed(stamp);
             true
@@ -576,7 +574,10 @@ impl AppState {
     pub fn begin_privacy_mutation(&self) -> PrivacyMutation<'_> {
         let guard = self.privacy_policy.begin_destructive();
         self.emit_privacy_policy_changed(self.privacy_policy.current_stamp());
-        PrivacyMutation { state: self, guard: Some(guard) }
+        PrivacyMutation {
+            state: self,
+            guard: Some(guard),
+        }
     }
 
     /// Queue graph extraction from a flushed memory row (normalized like Lance indexing).
@@ -818,7 +819,8 @@ impl PrivacyMutation<'_> {
     pub fn finish(mut self) {
         if let Some(guard) = self.guard.take() {
             guard.finish();
-            self.state.emit_privacy_policy_changed(self.state.privacy_policy.current_stamp());
+            self.state
+                .emit_privacy_policy_changed(self.state.privacy_policy.current_stamp());
         }
     }
 }
@@ -827,7 +829,8 @@ impl Drop for PrivacyMutation<'_> {
     fn drop(&mut self) {
         if let Some(guard) = self.guard.take() {
             drop(guard);
-            self.state.emit_privacy_policy_changed(self.state.privacy_policy.current_stamp());
+            self.state
+                .emit_privacy_policy_changed(self.state.privacy_policy.current_stamp());
         }
     }
 }

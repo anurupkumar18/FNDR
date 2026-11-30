@@ -1466,14 +1466,20 @@ fn text_capture_source_evidence(
     input: &str,
     app_name: &str,
 ) -> Option<crate::inference::extraction_evidence::ExtractionEvidence> {
-    let observations = crate::inference::extraction_evidence::source_observations_from_ocr(input, app_name);
-    let Some(extraction) = extraction else { return observations; };
+    let observations =
+        crate::inference::extraction_evidence::source_observations_from_ocr(input, app_name);
+    let Some(extraction) = extraction else {
+        return observations;
+    };
     if let Some(current) = extraction.source_evidence.as_mut() {
         if let Some(ref observed) = observations {
             if current.version == observed.version
                 && current.source_sha256 == observed.source_sha256
                 && current.statements.is_empty()
-                && !current.issues.iter().any(|issue| issue == "source_evidence_hash_mismatch")
+                && !current
+                    .issues
+                    .iter()
+                    .any(|issue| issue == "source_evidence_hash_mismatch")
             {
                 current.statements = observed.statements.clone();
             }
@@ -3832,9 +3838,8 @@ pub async fn run_capture_loop(state: Arc<AppState>) -> Result<(), Box<dyn std::e
                 extraction_issues = validated.1;
             }
         }
-        let capture_source_evidence = text_capture_source_evidence(
-            structured_memory.as_mut(), &qwen_cleaned_text, &app_name,
-        );
+        let capture_source_evidence =
+            text_capture_source_evidence(structured_memory.as_mut(), &qwen_cleaned_text, &app_name);
         // Count "this memory's structured fields are likely hallucinated"
         // signals. Two or more of these stacked with grounding < 0.5 means
         // the row would land as a Willow/Shottr-style polluted card —
@@ -5125,7 +5130,9 @@ fn unchanged_native_url<'a>(original: Option<&str>, sanitized: Option<&'a str>) 
 }
 
 fn same_capture_origin(left: &MemoryRecord, right: &MemoryRecord) -> bool {
-    !left.app_name.trim().is_empty() && left.app_name == right.app_name && left.bundle_id == right.bundle_id
+    !left.app_name.trim().is_empty()
+        && left.app_name == right.app_name
+        && left.bundle_id == right.bundle_id
 }
 
 fn attach_native_observations(
@@ -5194,10 +5201,11 @@ async fn merge_or_append_memory_record_at_policy(
 
     if let Some(anchor) = incoming_anchor.as_ref() {
         if let Some(anchor_id) = continuity_index.get(anchor).cloned() {
-            if let Some(batch_idx) = batch
-                .iter()
-                .position(|record| record.id == anchor_id && !record.is_leaf_row() && same_capture_origin(record, &incoming))
-            {
+            if let Some(batch_idx) = batch.iter().position(|record| {
+                record.id == anchor_id
+                    && !record.is_leaf_row()
+                    && same_capture_origin(record, &incoming)
+            }) {
                 observed_targets::merge_histories(
                     &batch[batch_idx].raw_evidence,
                     &incoming.raw_evidence,
@@ -5232,7 +5240,9 @@ async fn merge_or_append_memory_record_at_policy(
                 .await
                 .map_err(|e| e.to_string())?;
             runtime_metrics::since_ms("mem.merge_search_ms", merge_search_started);
-            if let Some(existing) = existing.filter(|record| !record.is_leaf_row() && same_capture_origin(record, &incoming)) {
+            if let Some(existing) = existing
+                .filter(|record| !record.is_leaf_row() && same_capture_origin(record, &incoming))
+            {
                 observed_targets::merge_histories(&existing.raw_evidence, &incoming.raw_evidence)?;
                 let merge_write_started = Instant::now();
                 let merged =
@@ -5265,7 +5275,9 @@ async fn merge_or_append_memory_record_at_policy(
         let merge_search_started = Instant::now();
         let batch_target = best_batch_merge_target(batch, &incoming);
         runtime_metrics::since_ms("mem.merge_search_ms", merge_search_started);
-        if let Some(batch_idx) = batch_target.filter(|index| same_capture_origin(&batch[*index], &incoming)) {
+        if let Some(batch_idx) =
+            batch_target.filter(|index| same_capture_origin(&batch[*index], &incoming))
+        {
             observed_targets::merge_histories(
                 &batch[batch_idx].raw_evidence,
                 &incoming.raw_evidence,
@@ -5298,7 +5310,9 @@ async fn merge_or_append_memory_record_at_policy(
         let merge_search_started = Instant::now();
         let persisted_target = best_persisted_merge_target(state, &incoming).await?;
         runtime_metrics::since_ms("mem.merge_search_ms", merge_search_started);
-        if let Some(existing) = persisted_target.filter(|record| same_capture_origin(record, &incoming)) {
+        if let Some(existing) =
+            persisted_target.filter(|record| same_capture_origin(record, &incoming))
+        {
             observed_targets::merge_histories(&existing.raw_evidence, &incoming.raw_evidence)?;
             let merge_write_started = Instant::now();
             let merged =
@@ -5330,7 +5344,9 @@ async fn merge_or_append_memory_record_at_policy(
         let merge_search_started = Instant::now();
         let batch_target = best_batch_lexical_merge_target(batch, &incoming);
         runtime_metrics::since_ms("mem.merge_search_ms", merge_search_started);
-        if let Some(batch_idx) = batch_target.filter(|index| same_capture_origin(&batch[*index], &incoming)) {
+        if let Some(batch_idx) =
+            batch_target.filter(|index| same_capture_origin(&batch[*index], &incoming))
+        {
             observed_targets::merge_histories(
                 &batch[batch_idx].raw_evidence,
                 &incoming.raw_evidence,
@@ -5363,7 +5379,9 @@ async fn merge_or_append_memory_record_at_policy(
         let merge_search_started = Instant::now();
         let persisted_target = best_persisted_lexical_merge_target(state, &incoming).await?;
         runtime_metrics::since_ms("mem.merge_search_ms", merge_search_started);
-        if let Some(existing) = persisted_target.filter(|record| same_capture_origin(record, &incoming)) {
+        if let Some(existing) =
+            persisted_target.filter(|record| same_capture_origin(record, &incoming))
+        {
             observed_targets::merge_histories(&existing.raw_evidence, &incoming.raw_evidence)?;
             let merge_write_started = Instant::now();
             let merged =
@@ -5505,7 +5523,11 @@ async fn best_persisted_merge_target(
         .iter()
         .filter(|candidate| !candidate.is_leaf_row())
         .filter(|candidate| candidate.id != incoming.id)
-        .filter(|candidate| candidate.app_name == incoming.app_name && candidate.bundle_id == incoming.bundle_id && !candidate.app_name.trim().is_empty())
+        .filter(|candidate| {
+            candidate.app_name == incoming.app_name
+                && candidate.bundle_id == incoming.bundle_id
+                && !candidate.app_name.trim().is_empty()
+        })
         .filter_map(|candidate| {
             let scored = score_search_candidate(incoming, candidate);
             if !passes_merge_threshold(scored) {
@@ -5545,7 +5567,11 @@ async fn best_persisted_lexical_merge_target(
         .iter()
         .filter(|candidate| !candidate.is_leaf_row())
         .filter(|candidate| candidate.id != incoming.id)
-        .filter(|candidate| candidate.app_name == incoming.app_name && candidate.bundle_id == incoming.bundle_id && !candidate.app_name.trim().is_empty())
+        .filter(|candidate| {
+            candidate.app_name == incoming.app_name
+                && candidate.bundle_id == incoming.bundle_id
+                && !candidate.app_name.trim().is_empty()
+        })
         .filter_map(|candidate| {
             let scored = score_search_candidate_lexical(incoming, candidate);
             if !passes_lexical_merge_threshold(scored) {
@@ -7160,22 +7186,45 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(crate::storage::Store::new(dir.path()).unwrap());
         let state_store = Arc::new(crate::storage::StateStore::new(dir.path()).unwrap());
-        let state = AppState::new(dir.path().to_path_buf(), crate::config::Config::default(), store.clone(), state_store, crate::graph::GraphStore::new(store), None);
-        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
-            let existing = merge_test_record("existing");
-            for other_app in [true, false] {
-                let mut incoming = merge_test_record("incoming");
-                incoming.timestamp = 2;
-                if other_app { incoming.app_name = "Other app".into(); }
-                else { incoming.bundle_id = Some("other.bundle".into()); }
-                let anchor = continuity_anchor_for_memory(&incoming).unwrap();
-                let mut continuity = HashMap::from([(anchor, existing.id.clone())]);
-                let mut batch = vec![existing.clone()];
-                let result = merge_or_append_memory_record(&state, &mut batch, &mut continuity, incoming, None, None).await.unwrap();
-                assert_eq!(result.id, "incoming");
-                assert_eq!(batch.len(), 2);
-            }
-        });
+        let state = AppState::new(
+            dir.path().to_path_buf(),
+            crate::config::Config::default(),
+            store.clone(),
+            state_store,
+            crate::graph::GraphStore::new(store),
+            None,
+        );
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let existing = merge_test_record("existing");
+                for other_app in [true, false] {
+                    let mut incoming = merge_test_record("incoming");
+                    incoming.timestamp = 2;
+                    if other_app {
+                        incoming.app_name = "Other app".into();
+                    } else {
+                        incoming.bundle_id = Some("other.bundle".into());
+                    }
+                    let anchor = continuity_anchor_for_memory(&incoming).unwrap();
+                    let mut continuity = HashMap::from([(anchor, existing.id.clone())]);
+                    let mut batch = vec![existing.clone()];
+                    let result = merge_or_append_memory_record(
+                        &state,
+                        &mut batch,
+                        &mut continuity,
+                        incoming,
+                        None,
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                    assert_eq!(result.id, "incoming");
+                    assert_eq!(batch.len(), 2);
+                }
+            });
     }
 
     #[tokio::test]
@@ -7187,9 +7236,18 @@ mod tests {
         let mut incoming = merge_test_record("incoming");
         incoming.window_title = "Public roadmap".into();
         incoming.raw_evidence = "{}".into();
-        let merged = merge_memory_records_with_policy(original, incoming, None, None, false, false).await;
-        assert!(crate::memory_review::source::authorized_current_evidence(&merged, &[]).unwrap().is_some());
-        assert!(crate::memory_review::source::authorized_current_evidence(&merged, &["confidential".into()]).is_err());
+        let merged =
+            merge_memory_records_with_policy(original, incoming, None, None, false, false).await;
+        assert!(
+            crate::memory_review::source::authorized_current_evidence(&merged, &[])
+                .unwrap()
+                .is_some()
+        );
+        assert!(crate::memory_review::source::authorized_current_evidence(
+            &merged,
+            &["confidential".into()]
+        )
+        .is_err());
     }
 
     #[test]
@@ -8340,17 +8398,38 @@ Activity patterns and insights dashboard
         finalize_extraction(&mut extraction, input);
         extraction.user_intent = "ship immediately".into();
         extraction.todos = vec!["ship immediately".into()];
-        let evidence = text_capture_source_evidence(Some(&mut extraction), input, "Editor").unwrap();
+        let evidence =
+            text_capture_source_evidence(Some(&mut extraction), input, "Editor").unwrap();
         assert!(!evidence.statements.is_empty());
-        assert!(evidence.statements.iter().all(|s| s.kind == "observation" && input.contains(&s.quote)));
-        assert!(evidence.statements.iter().any(|s| s.quote.contains("Do not ship")));
-        assert!(evidence.statements.iter().any(|s| s.quote.contains("12 ms / 240 ms")));
+        assert!(evidence
+            .statements
+            .iter()
+            .all(|s| s.kind == "observation" && input.contains(&s.quote)));
+        assert!(evidence
+            .statements
+            .iter()
+            .any(|s| s.quote.contains("Do not ship")));
+        assert!(evidence
+            .statements
+            .iter()
+            .any(|s| s.quote.contains("12 ms / 240 ms")));
         assert!(evidence.statements.len() <= 6);
-        assert!(evidence.statements.iter().all(|s| s.quote.chars().count() <= 1024));
-        assert!(evidence.issues.iter().any(|i| i.starts_with("invalid_intent_source_refs")));
-        assert!(evidence.issues.iter().any(|i| i.starts_with("invalid_action_source_refs")));
+        assert!(evidence
+            .statements
+            .iter()
+            .all(|s| s.quote.chars().count() <= 1024));
+        assert!(evidence
+            .issues
+            .iter()
+            .any(|i| i.starts_with("invalid_intent_source_refs")));
+        assert!(evidence
+            .issues
+            .iter()
+            .any(|i| i.starts_with("invalid_action_source_refs")));
         assert!(extraction.user_intent.is_empty() && extraction.todos.is_empty());
-        assert!(!serde_json::to_string(&evidence).unwrap().contains("fabricated"));
+        assert!(!serde_json::to_string(&evidence)
+            .unwrap()
+            .contains("fabricated"));
         let independent = text_capture_source_evidence(None, input, "Editor").unwrap();
         assert_eq!(independent.source_sha256, evidence.source_sha256);
         assert!(text_capture_source_evidence(None, "", "Editor").is_none());
@@ -8363,17 +8442,38 @@ Activity patterns and insights dashboard
         let mut extraction = StructuredMemoryExtraction::default();
         extraction.source_refs.intent = vec![json!(1)];
         finalize_extraction(&mut extraction, input);
-        let before = extraction.source_evidence.as_ref().unwrap().statements.clone();
-        let evidence = text_capture_source_evidence(Some(&mut extraction), input, "Editor").unwrap();
+        let before = extraction
+            .source_evidence
+            .as_ref()
+            .unwrap()
+            .statements
+            .clone();
+        let evidence =
+            text_capture_source_evidence(Some(&mut extraction), input, "Editor").unwrap();
         assert_eq!(evidence.statements, before);
         let mut rejected = extraction.clone();
         let rejected_evidence = rejected.source_evidence.as_mut().unwrap();
         rejected_evidence.statements.clear();
-        rejected_evidence.issues.push("source_evidence_hash_mismatch".into());
-        assert!(text_capture_source_evidence(Some(&mut rejected), input, "Editor").unwrap().statements.is_empty());
-        let mismatched = text_capture_source_evidence(Some(&mut extraction), "Different captured text.", "Editor").unwrap();
+        rejected_evidence
+            .issues
+            .push("source_evidence_hash_mismatch".into());
+        assert!(
+            text_capture_source_evidence(Some(&mut rejected), input, "Editor")
+                .unwrap()
+                .statements
+                .is_empty()
+        );
+        let mismatched = text_capture_source_evidence(
+            Some(&mut extraction),
+            "Different captured text.",
+            "Editor",
+        )
+        .unwrap();
         assert!(mismatched.statements.is_empty());
-        assert!(mismatched.issues.iter().any(|i| i == "source_evidence_hash_mismatch"));
+        assert!(mismatched
+            .issues
+            .iter()
+            .any(|i| i == "source_evidence_hash_mismatch"));
         let long = format!("{}truncated tail", "a".repeat(4000));
         assert!(text_capture_source_evidence(None, &long, "Editor").is_none());
     }

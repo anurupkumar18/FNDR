@@ -334,13 +334,25 @@ fn periodic_retention_removes_old_rows_and_compacts_child_chunks() {
     let nodes = runtime.block_on(store.get_all_nodes()).unwrap();
     assert!(nodes.is_empty(), "unattributed legacy graph cache is reset");
     assert!(runtime.block_on(store.get_all_edges()).unwrap().is_empty());
-    let retained = runtime.block_on(store.get_memory_by_id(&current.id)).unwrap().unwrap();
+    let retained = runtime
+        .block_on(store.get_memory_by_id(&current.id))
+        .unwrap()
+        .unwrap();
     let state = std::sync::Arc::new(fndr_lib::AppState::new(
-        dir.path().to_path_buf(), fndr_lib::config::Config::default(), store.clone(),
+        dir.path().to_path_buf(),
+        fndr_lib::config::Config::default(),
+        store.clone(),
         std::sync::Arc::new(fndr_lib::storage::StateStore::new(dir.path()).unwrap()),
-        fndr_lib::graph::GraphStore::new(store.clone()), None,
+        fndr_lib::graph::GraphStore::new(store.clone()),
+        None,
     ));
-    runtime.block_on(fndr_lib::context_runtime::sync_memory_record(state.as_ref(), &retained, Some("screen"))).unwrap();
+    runtime
+        .block_on(fndr_lib::context_runtime::sync_memory_record(
+            state.as_ref(),
+            &retained,
+            Some("screen"),
+        ))
+        .unwrap();
     let rebuilt = runtime.block_on(store.get_all_nodes()).unwrap();
     assert!(rebuilt.iter().any(|node| node.id == current_node_id));
     assert!(!rebuilt.iter().any(|node| node.id == old_node_id));

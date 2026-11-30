@@ -820,19 +820,33 @@ struct DownloadPlan {
 }
 impl DownloadPlan {
     fn progress_credit(&self, filename: &str, bytes: u64) -> u64 {
-        if self.verified_files.contains(filename) { 0 } else { bytes }
+        if self.verified_files.contains(filename) {
+            0
+        } else {
+            bytes
+        }
     }
 }
 
 /// Hash only during the serialized explicit operation, never status polling.
 fn download_plan(definition: &models::ModelDefinition, directory: &Path) -> DownloadPlan {
     let main = std::iter::once((definition.filename, definition.sha256));
-    let extras = definition.extra_files.iter().map(|file| (file.filename, file.sha256));
-    let mut plan = DownloadPlan { total_bytes: definition.size_bytes, verified_files: Default::default() };
+    let extras = definition
+        .extra_files
+        .iter()
+        .map(|file| (file.filename, file.sha256));
+    let mut plan = DownloadPlan {
+        total_bytes: definition.size_bytes,
+        verified_files: Default::default(),
+    };
     for (filename, expected) in main.chain(extras) {
         let path = directory.join(filename);
-        let Ok(metadata) = path.metadata() else { continue; };
-        if metadata.is_file() && expected.is_some_and(|digest| models::verify_file_sha256(&path, digest).is_ok()) {
+        let Ok(metadata) = path.metadata() else {
+            continue;
+        };
+        if metadata.is_file()
+            && expected.is_some_and(|digest| models::verify_file_sha256(&path, digest).is_ok())
+        {
             plan.verified_files.insert(filename);
             plan.total_bytes = plan.total_bytes.saturating_sub(metadata.len());
         }
@@ -1053,10 +1067,7 @@ async fn do_download(
             );
             return Ok(credited);
         }
-        emit_download_log(
-            app,
-            "Existing file failed verification.",
-        );
+        emit_download_log(app, "Existing file failed verification.");
         // Keep the old path until the replacement has been fully verified.
     }
 
@@ -1285,7 +1296,10 @@ fn model_removal_paths(
     filename: &str,
     catalog: &[models::ModelDefinition],
 ) -> Vec<PathBuf> {
-    let mut paths = vec![directory.join(filename), directory.join(format!("{filename}.partial"))];
+    let mut paths = vec![
+        directory.join(filename),
+        directory.join(format!("{filename}.partial")),
+    ];
     let Some(model) = catalog.iter().find(|model| {
         model.id == crate::inference::model_config::MULTIMODAL_MODEL_ID
             && model.filename == filename
@@ -1296,11 +1310,19 @@ fn model_removal_paths(
         let shared = catalog.iter().any(|other| {
             other.id != model.id
                 && directory.join(other.filename).is_file()
-                && other.extra_files.iter().any(|file| file.filename == extra.filename)
+                && other
+                    .extra_files
+                    .iter()
+                    .any(|file| file.filename == extra.filename)
         });
-        if shared { continue; }
+        if shared {
+            continue;
+        }
         let path = directory.join(extra.filename);
-        if extra.sha256.is_some_and(|digest| models::verify_file_sha256(&path, digest).is_ok()) {
+        if extra
+            .sha256
+            .is_some_and(|digest| models::verify_file_sha256(&path, digest).is_ok())
+        {
             paths.push(path);
         }
         paths.push(directory.join(format!("{}.partial", extra.filename)));
@@ -1322,7 +1344,9 @@ mod tests {
         let model = crate::models::ModelDefinition {
             filename: "main.gguf",
             extra_files: &[crate::models::ExtraModelFile {
-                filename: "projector.gguf", download_url: "unused", sha256: Some(DIGEST),
+                filename: "projector.gguf",
+                download_url: "unused",
+                sha256: Some(DIGEST),
             }],
             ..*crate::models::model_by_id("qwen3-vl-2b").unwrap()
         };
@@ -1336,17 +1360,32 @@ mod tests {
         assert!(paths.contains(&dir.join("projector.gguf")));
         assert!(paths.contains(&dir.join("projector.gguf.partial")));
         assert!(!paths.contains(&dir.join("legacy-F16.gguf")));
-        let shared = crate::models::ModelDefinition { id: "another-model", filename: "other.gguf", ..model };
+        let shared = crate::models::ModelDefinition {
+            id: "another-model",
+            filename: "other.gguf",
+            ..model
+        };
         std::fs::write(dir.join("other.gguf"), b"other").unwrap();
         let shared_paths = super::model_removal_paths(dir, "main.gguf", &[model, shared]);
         assert!(!shared_paths.contains(&dir.join("projector.gguf")));
         assert!(!shared_paths.contains(&dir.join("projector.gguf.partial")));
         std::fs::write(dir.join("projector.gguf"), b"custom replacement").unwrap();
-        assert!(!super::model_removal_paths(dir, "main.gguf", &[model]).contains(&dir.join("projector.gguf")));
+        assert!(!super::model_removal_paths(dir, "main.gguf", &[model])
+            .contains(&dir.join("projector.gguf")));
         let direct = super::model_removal_paths(dir, "legacy-F16.gguf", &[model]);
-        assert_eq!(direct, vec![dir.join("legacy-F16.gguf"), dir.join("legacy-F16.gguf.partial")]);
+        assert_eq!(
+            direct,
+            vec![
+                dir.join("legacy-F16.gguf"),
+                dir.join("legacy-F16.gguf.partial")
+            ]
+        );
         std::fs::write(dir.join("projector.gguf"), b"hello").unwrap();
-        for path in paths { if path.exists() { std::fs::remove_file(path).unwrap(); } }
+        for path in paths {
+            if path.exists() {
+                std::fs::remove_file(path).unwrap();
+            }
+        }
         assert!(!dir.join("main.gguf").exists());
         assert!(!dir.join("projector.gguf").exists());
         assert!(!dir.join("projector.gguf.partial").exists());
@@ -1395,18 +1434,43 @@ mod tests {
 
     #[test]
     fn image_addon_progress_excludes_the_installed_main() {
-        use crate::inference::model_config::{MULTIMODAL_MODEL_FILENAME as MAIN_FILE, MULTIMODAL_MODEL_SIZE_BYTES as MAIN, MULTIMODAL_PROJECTOR_FILENAME as PROJECTOR_FILE, MULTIMODAL_PROJECTOR_SIZE_BYTES as PROJECTOR};
-        let plan = super::DownloadPlan { total_bytes: PROJECTOR, verified_files: [MAIN_FILE].into_iter().collect() };
+        use crate::inference::model_config::{
+            MULTIMODAL_MODEL_FILENAME as MAIN_FILE, MULTIMODAL_MODEL_SIZE_BYTES as MAIN,
+            MULTIMODAL_PROJECTOR_FILENAME as PROJECTOR_FILE,
+            MULTIMODAL_PROJECTOR_SIZE_BYTES as PROJECTOR,
+        };
+        let plan = super::DownloadPlan {
+            total_bytes: PROJECTOR,
+            verified_files: [MAIN_FILE].into_iter().collect(),
+        };
         assert_eq!(plan.progress_credit(MAIN_FILE, MAIN), 0);
         let start = super::bundle_progress("qwen3-vl-2b", 0, 0, plan.total_bytes, false);
-        assert_eq!((start.bytes_downloaded, start.total_bytes, start.percent), (0, PROJECTOR, 0.0));
+        assert_eq!(
+            (start.bytes_downloaded, start.total_bytes, start.percent),
+            (0, PROJECTOR, 0.0)
+        );
         let half = super::bundle_progress("qwen3-vl-2b", 0, PROJECTOR / 2, plan.total_bytes, false);
         assert_eq!(half.percent, 50.0);
-        let verifying = super::bundle_progress("qwen3-vl-2b", 0, plan.progress_credit(PROJECTOR_FILE, PROJECTOR), plan.total_bytes, false);
+        let verifying = super::bundle_progress(
+            "qwen3-vl-2b",
+            0,
+            plan.progress_credit(PROJECTOR_FILE, PROJECTOR),
+            plan.total_bytes,
+            false,
+        );
         assert_eq!(verifying.percent, 99.9);
         assert!(!verifying.done);
-        let done = super::bundle_progress("qwen3-vl-2b", PROJECTOR, plan.progress_credit(MAIN_FILE, MAIN), plan.total_bytes, true);
-        assert_eq!((done.bytes_downloaded, done.total_bytes, done.percent), (PROJECTOR, PROJECTOR, 100.0));
+        let done = super::bundle_progress(
+            "qwen3-vl-2b",
+            PROJECTOR,
+            plan.progress_credit(MAIN_FILE, MAIN),
+            plan.total_bytes,
+            true,
+        );
+        assert_eq!(
+            (done.bytes_downloaded, done.total_bytes, done.percent),
+            (PROJECTOR, PROJECTOR, 100.0)
+        );
         assert!(done.done);
     }
 

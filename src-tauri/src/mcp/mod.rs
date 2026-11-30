@@ -3535,8 +3535,13 @@ async fn run_memory_graph_query(
     {
         return Err(internal_tool_error("Graph unavailable during private mode"));
     }
-    let result = tool_success(json!({"query": args.query, "index_status": index_status, "nodes": nodes, "edges": [], "coverage": "incomplete"}));
-    app_state.privacy_policy.publish_if_current(&stamp, || result).map_err(internal_tool_error)
+    let result = tool_success(
+        json!({"query": args.query, "index_status": index_status, "nodes": nodes, "edges": [], "coverage": "incomplete"}),
+    );
+    app_state
+        .privacy_policy
+        .publish_if_current(&stamp, || result)
+        .map_err(internal_tool_error)
 }
 
 async fn run_memory_graph_context(
@@ -3567,14 +3572,25 @@ async fn run_memory_graph_context(
         })
         .transpose()?;
     let _source = app_state.store.source_projection_guard().await;
-    let project_requested = args.project.as_deref().is_some_and(|project| !project.trim().is_empty());
+    let project_requested = args
+        .project
+        .as_deref()
+        .is_some_and(|project| !project.trim().is_empty());
     let (neighborhood, reason) = if project_requested {
-        (Some(crate::graph::schema::GraphSubgraph::default()), Some("Project associations are unavailable for this graph."))
+        (
+            Some(crate::graph::schema::GraphSubgraph::default()),
+            Some("Project associations are unavailable for this graph."),
+        )
     } else {
         let (graph, _) = crate::ipc::commands::graph::authorized_graph_admitted(&app_state, true)
             .await
             .map_err(internal_tool_error)?;
-        (start.map(|id| crate::graph::traversal::bfs_neighborhood(&graph, id, args.depth.clamp(1, 3))), None)
+        (
+            start.map(|id| {
+                crate::graph::traversal::bfs_neighborhood(&graph, id, args.depth.clamp(1, 3))
+            }),
+            None,
+        )
     };
     let insight =
         json!({"top_project_nodes": [], "top_edges": [], "conflicts": [], "wiki_summary": ""});
@@ -3584,8 +3600,13 @@ async fn run_memory_graph_context(
     {
         return Err(internal_tool_error("Graph unavailable during private mode"));
     }
-    let result = tool_success(json!({"index_status": index_status, "neighborhood": neighborhood, "insight": insight, "coverage": "incomplete", "coverage_reason": reason, "policy_stamp": stamp}));
-    app_state.privacy_policy.publish_if_current(&stamp, || result).map_err(internal_tool_error)
+    let result = tool_success(
+        json!({"index_status": index_status, "neighborhood": neighborhood, "insight": insight, "coverage": "incomplete", "coverage_reason": reason, "policy_stamp": stamp}),
+    );
+    app_state
+        .privacy_policy
+        .publish_if_current(&stamp, || result)
+        .map_err(internal_tool_error)
 }
 
 async fn run_memory_recent_changes(
@@ -4753,50 +4774,123 @@ mod tests {
         blocked.url = Some("https://example.test/PRIVATE_NODE".into());
         blocked.confidence_score = 1.0;
         blocked.insight_card_confidence = 1.0;
-        runtime.block_on(state.store.add_batch_preserving_ids(&[visible.clone(), blocked.clone()])).unwrap();
+        runtime
+            .block_on(
+                state
+                    .store
+                    .add_batch_preserving_ids(&[visible.clone(), blocked.clone()]),
+            )
+            .unwrap();
         let graph = crate::graph::graph_store::GraphStore::new(state.store.clone());
         let visible_graph = crate::capture::entity_extractor::extract(&visible);
         let hidden_graph = crate::capture::entity_extractor::extract(&blocked);
-        let visible_seed = visible_graph.nodes.iter().find(|node| node.node_type == GraphNodeType::Memory).unwrap().id;
-        let visible_url = visible_graph.nodes.iter().find(|node| node.node_type == GraphNodeType::Url).unwrap().id;
-        let hidden_seed = hidden_graph.nodes.iter().find(|node| node.node_type == GraphNodeType::Memory).unwrap().id;
+        let visible_seed = visible_graph
+            .nodes
+            .iter()
+            .find(|node| node.node_type == GraphNodeType::Memory)
+            .unwrap()
+            .id;
+        let visible_url = visible_graph
+            .nodes
+            .iter()
+            .find(|node| node.node_type == GraphNodeType::Url)
+            .unwrap()
+            .id;
+        let hidden_seed = hidden_graph
+            .nodes
+            .iter()
+            .find(|node| node.node_type == GraphNodeType::Memory)
+            .unwrap()
+            .id;
         for node in visible_graph.nodes.iter().chain(hidden_graph.nodes.iter()) {
             runtime.block_on(graph.upsert_node(node)).unwrap();
         }
         for edge in visible_graph.edges.iter().chain(hidden_graph.edges.iter()) {
             runtime.block_on(graph.upsert_edge(edge)).unwrap();
         }
-        for (id, target, marker) in [(11, hidden_seed, "PRIVATE_EDGE"), (12, visible_url, "PRIVATE_UNBACKED")] {
-            runtime.block_on(graph.upsert_edge(&GraphEdge {
-                id: uuid::Uuid::from_u128(id), source_id: visible_seed, target_id: target,
-                edge_type: GraphEdgeType::SimilarTo, confidence: 0.9, conflict_flag: false,
-                created_at: chrono::Utc::now(), metadata: json!({"marker": marker}),
-            })).unwrap();
+        for (id, target, marker) in [
+            (11, hidden_seed, "PRIVATE_EDGE"),
+            (12, visible_url, "PRIVATE_UNBACKED"),
+        ] {
+            runtime
+                .block_on(graph.upsert_edge(&GraphEdge {
+                    id: uuid::Uuid::from_u128(id),
+                    source_id: visible_seed,
+                    target_id: target,
+                    edge_type: GraphEdgeType::SimilarTo,
+                    confidence: 0.9,
+                    conflict_flag: false,
+                    created_at: chrono::Utc::now(),
+                    metadata: json!({"marker": marker}),
+                }))
+                .unwrap();
         }
         state.config.write().blocklist = vec!["privateworkspace".into()];
         let args = |project: Option<&str>, seed: uuid::Uuid| GraphContextArgs {
-            project: project.map(str::to_string), start_node_id: Some(seed.to_string()), depth: 2,
+            project: project.map(str::to_string),
+            start_node_id: Some(seed.to_string()),
+            depth: 2,
         };
-        let response = runtime.block_on(run_memory_graph_context(state.clone(), args(None, visible_seed))).unwrap();
+        let response = runtime
+            .block_on(run_memory_graph_context(
+                state.clone(),
+                args(None, visible_seed),
+            ))
+            .unwrap();
         let neighborhood = &response["structuredContent"]["neighborhood"];
-        assert!(neighborhood["nodes"].as_array().unwrap().iter().any(|node| node["id"] == visible_seed.to_string()));
-        assert!(neighborhood["nodes"].as_array().unwrap().iter().any(|node| node["id"] == visible_url.to_string()));
-        assert!(neighborhood["edges"].as_array().unwrap().iter().any(|edge| edge["source_id"] == visible_seed.to_string() && edge["target_id"] == visible_url.to_string()));
+        assert!(neighborhood["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|node| node["id"] == visible_seed.to_string()));
+        assert!(neighborhood["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|node| node["id"] == visible_url.to_string()));
+        assert!(neighborhood["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|edge| edge["source_id"] == visible_seed.to_string()
+                && edge["target_id"] == visible_url.to_string()));
         assert!(!response.to_string().contains("PRIVATE_"));
         assert!(!response.to_string().contains("SimilarTo"));
         assert_eq!(response["structuredContent"]["coverage"], "incomplete");
         assert!(response["structuredContent"]["policy_stamp"].is_object());
 
-        let scoped = runtime.block_on(run_memory_graph_context(state.clone(), args(Some("Other project"), visible_seed))).unwrap();
-        assert!(scoped["structuredContent"]["neighborhood"]["nodes"].as_array().unwrap().is_empty());
-        assert!(scoped["structuredContent"]["neighborhood"]["edges"].as_array().unwrap().is_empty());
+        let scoped = runtime
+            .block_on(run_memory_graph_context(
+                state.clone(),
+                args(Some("Other project"), visible_seed),
+            ))
+            .unwrap();
+        assert!(scoped["structuredContent"]["neighborhood"]["nodes"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+        assert!(scoped["structuredContent"]["neighborhood"]["edges"]
+            .as_array()
+            .unwrap()
+            .is_empty());
         assert_eq!(scoped["structuredContent"]["coverage"], "incomplete");
-        assert_eq!(scoped["structuredContent"]["coverage_reason"], "Project associations are unavailable for this graph.");
+        assert_eq!(
+            scoped["structuredContent"]["coverage_reason"],
+            "Project associations are unavailable for this graph."
+        );
         assert!(scoped["structuredContent"]["policy_stamp"].is_object());
 
-        let hidden = runtime.block_on(run_memory_graph_context(state, args(None, hidden_seed))).unwrap();
-        assert!(hidden["structuredContent"]["neighborhood"]["nodes"].as_array().unwrap().is_empty());
-        assert!(hidden["structuredContent"]["neighborhood"]["edges"].as_array().unwrap().is_empty());
+        let hidden = runtime
+            .block_on(run_memory_graph_context(state, args(None, hidden_seed)))
+            .unwrap();
+        assert!(hidden["structuredContent"]["neighborhood"]["nodes"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+        assert!(hidden["structuredContent"]["neighborhood"]["edges"]
+            .as_array()
+            .unwrap()
+            .is_empty());
     }
 
     #[test]

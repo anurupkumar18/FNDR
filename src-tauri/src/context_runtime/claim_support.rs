@@ -126,14 +126,16 @@ pub fn observations(
             .filter(|id| {
                 ids.contains(id)
                     && records.get(*id).is_some_and(|record| {
-                        crate::context_runtime::evidence_pack::source_statements_for_record(record, blocklist)
-                            .iter()
-                            .any(|candidate| {
-                                candidate.source_sha256 == statement.source_sha256
-                                    && candidate.line == statement.line
-                                    && candidate.kind == statement.kind
-                                    && candidate.quote == statement.quote
-                            })
+                        crate::context_runtime::evidence_pack::source_statements_for_record(
+                            record, blocklist,
+                        )
+                        .iter()
+                        .any(|candidate| {
+                            candidate.source_sha256 == statement.source_sha256
+                                && candidate.line == statement.line
+                                && candidate.kind == statement.kind
+                                && candidate.quote == statement.quote
+                        })
                     })
             })
             .cloned()
@@ -271,7 +273,8 @@ mod tests {
         record.raw_evidence = raw("Reason: old rule.");
         let evidence = EvidencePack {
             source_statements: crate::context_runtime::evidence_pack::source_statements_for_record(
-                &record, &[],
+                &record,
+                &[],
             ),
             ..Default::default()
         };
@@ -285,13 +288,16 @@ mod tests {
                 &[card.clone()],
                 &records,
                 "authentication",
-                "Why?", &[]
+                "Why?",
+                &[]
             )
             .len(),
             1
         );
         record.raw_evidence = raw("Reason: changed rule.");
         records.insert(record.id.clone(), record);
-        assert!(observations(&evidence, &[card], &records, "authentication", "Why?", &[]).is_empty());
+        assert!(
+            observations(&evidence, &[card], &records, "authentication", "Why?", &[]).is_empty()
+        );
     }
 }

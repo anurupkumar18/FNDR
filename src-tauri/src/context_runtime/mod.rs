@@ -16,10 +16,10 @@ use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use tauri::Emitter;
 
+pub mod answer_run;
 pub mod chunk_route;
 pub mod claim_support;
 pub mod composer;
-pub mod answer_run;
 pub mod context_pack;
 pub mod entity_route;
 pub mod evidence_pack;
@@ -169,8 +169,11 @@ pub(crate) async fn current_projection_source(
     memory_id: &str,
     stamp: &crate::privacy::policy::PolicyStamp,
 ) -> Result<Option<MemoryRecord>, String> {
-    let mut rows = state.store.get_memories_by_ids(&[memory_id.to_string()])
-        .await.map_err(|e| e.to_string())?;
+    let mut rows = state
+        .store
+        .get_memories_by_ids(&[memory_id.to_string()])
+        .await
+        .map_err(|e| e.to_string())?;
     let Some(record) = rows.remove(memory_id).filter(|row| row.id == memory_id) else {
         return Ok(None);
     };
@@ -191,10 +194,15 @@ pub async fn sync_memory_record(
     // Parent deletion, replacement and projection share admission. No model work
     // or guarded parent mutator may be called from this child-write section.
     let _write = state.store.source_projection_guard().await;
-    let current = current_projection_source(state, &record.id, &stamp).await?
+    let current = current_projection_source(state, &record.id, &stamp)
+        .await?
         .ok_or_else(|| "Memory is no longer available for derived activity.".to_string())?;
     let record = &current;
-    state.graph.ingest_memory(record).await.map_err(|e| e.to_string())?;
+    state
+        .graph
+        .ingest_memory(record)
+        .await
+        .map_err(|e| e.to_string())?;
 
     let event = build_activity_event(state, record, source_hint).await?;
     state
@@ -573,7 +581,8 @@ pub async fn build_context_pack(
     // below is child reads/writes and cannot recurse into parent mutation.
     let _write = state.store.source_projection_guard().await;
     if state.is_incognito.load(std::sync::atomic::Ordering::SeqCst)
-        || !state.privacy_policy.is_current(&stamp) {
+        || !state.privacy_policy.is_current(&stamp)
+    {
         return Err("Privacy changed while preparing context.".into());
     }
     let mut events = Vec::new();
@@ -807,7 +816,8 @@ pub async fn build_context_delta(
     let stamp = state.privacy_policy.snapshot()?;
     let _write = state.store.source_projection_guard().await;
     if state.is_incognito.load(std::sync::atomic::Ordering::SeqCst)
-        || !state.privacy_policy.is_current(&stamp) {
+        || !state.privacy_policy.is_current(&stamp)
+    {
         return Err("Privacy changed while preparing context.".into());
     }
     let delta = build_context_delta_admitted(state, session_id, since_timestamp).await?;
@@ -3421,8 +3431,12 @@ pub(crate) async fn retrieve_fused_controlled(
     // A loaded local model widens short abstract queries before they are
     // embedded, as Search did before it moved onto `retrieve` (VS-25).
     let expansion = match (control, inference.as_deref()) {
-        (Some(control), Some(engine)) if crate::search::QueryProfile::from_query(query).is_abstract_concept_query() => {
-            engine.expand_search_query_controlled(query, control.clone()).await
+        (Some(control), Some(engine))
+            if crate::search::QueryProfile::from_query(query).is_abstract_concept_query() =>
+        {
+            engine
+                .expand_search_query_controlled(query, control.clone())
+                .await
         }
         (Some(_), _) => Vec::new(),
         (None, _) => crate::search::llm_query_expansion(inference.as_deref(), query).await,
@@ -3543,10 +3557,21 @@ pub(crate) async fn run_query_controlled(
 
     if let Some(control) = control {
         control.check()?;
-        let ids = fused.iter().map(|hit| hit.memory_id.clone()).collect::<Vec<_>>();
-        let records = state.store.get_memories_by_ids(&ids).await.map_err(|error| error.to_string())?;
+        let ids = fused
+            .iter()
+            .map(|hit| hit.memory_id.clone())
+            .collect::<Vec<_>>();
+        let records = state
+            .store
+            .get_memories_by_ids(&ids)
+            .await
+            .map_err(|error| error.to_string())?;
         let blocklist = state.config.read().blocklist.clone();
-        if ids.iter().any(|id| records.get(id).is_none_or(|record| !retrieve::memory_is_visible(record, &blocklist))) {
+        if ids.iter().any(|id| {
+            records
+                .get(id)
+                .is_none_or(|record| !retrieve::memory_is_visible(record, &blocklist))
+        }) {
             return Err("The answer's sources are no longer available.".into());
         }
         control.check()?;
@@ -3747,20 +3772,40 @@ mod tests {
             let mut private = context_visibility_record("private");
             private.app_name = "PrivateWorkspace".into();
             let deleted = context_visibility_record("deleted");
-            state.store.add_batch_preserving_ids(&[current, private.clone(), deleted.clone()]).await.unwrap();
+            state
+                .store
+                .add_batch_preserving_ids(&[current, private.clone(), deleted.clone()])
+                .await
+                .unwrap();
             state.store.delete_memory_by_id(&deleted.id).await.unwrap();
             state.config.write().blocklist = vec!["privateworkspace".into()];
-            for refused in [private, deleted, context_visibility_record("missing"), context_visibility_record("redirected")] {
+            for refused in [
+                private,
+                deleted,
+                context_visibility_record("missing"),
+                context_visibility_record("redirected"),
+            ] {
                 assert!(sync_memory_record(&state, &refused, None).await.is_err());
             }
-            assert!(state.store.list_activity_events(20, None).await.unwrap().is_empty());
+            assert!(state
+                .store
+                .list_activity_events(20, None)
+                .await
+                .unwrap()
+                .is_empty());
             assert!(state.store.get_all_nodes().await.unwrap().is_empty());
             let event = sync_memory_record(&state, &stale, None).await.unwrap();
             assert!(event.summary.starts_with("Current retained observation"));
             let events = state.store.list_activity_events(20, None).await.unwrap();
             assert_eq!(events.len(), 1);
-            assert!(!serde_json::to_string(&events).unwrap().contains("STALE_PAYLOAD"));
-            assert!(!serde_json::to_string(&state.store.get_all_nodes().await.unwrap()).unwrap().contains("STALE_PAYLOAD"));
+            assert!(!serde_json::to_string(&events)
+                .unwrap()
+                .contains("STALE_PAYLOAD"));
+            assert!(
+                !serde_json::to_string(&state.store.get_all_nodes().await.unwrap())
+                    .unwrap()
+                    .contains("STALE_PAYLOAD")
+            );
         });
     }
 
@@ -3778,13 +3823,23 @@ mod tests {
                 aliases: vec!["Atlas".into()],
                 ..Default::default()
             });
-            state.store.upsert_entity_aliases(&build_alias_records(&old)).await.unwrap();
+            state
+                .store
+                .upsert_entity_aliases(&build_alias_records(&old))
+                .await
+                .unwrap();
             state.store.upsert_activity_events(&[old]).await.unwrap();
             let row = context_visibility_record("visible");
-            state.store.add_batch_preserving_ids(&[row.clone()]).await.unwrap();
+            state
+                .store
+                .add_batch_preserving_ids(&[row.clone()])
+                .await
+                .unwrap();
             let event = sync_memory_record(&state, &row, None).await.unwrap();
             assert!(!serde_json::to_string(&event).unwrap().contains("PRIVATE_"));
-            let pages = compile_knowledge_pages(&state, Some("Atlas")).await.unwrap();
+            let pages = compile_knowledge_pages(&state, Some("Atlas"))
+                .await
+                .unwrap();
             assert!(!serde_json::to_string(&pages).unwrap().contains("PRIVATE_"));
         });
     }
@@ -3799,30 +3854,70 @@ mod tests {
             erased.snippet = "ERASED_SECRET".into();
             erased.project = "ErasedProject".into();
             let survivor = context_visibility_record("survivor");
-            state.store.add_batch_preserving_ids(&[erased.clone(), survivor.clone()]).await.unwrap();
+            state
+                .store
+                .add_batch_preserving_ids(&[erased.clone(), survivor.clone()])
+                .await
+                .unwrap();
             for row in [&erased, &survivor] {
                 sync_memory_record(&state, row, None).await.unwrap();
                 state.enqueue_graph_from_flushed_memory(row);
             }
-            crate::ipc::commands::commit_graph_updates_now(state.clone()).await.unwrap();
-            build_context_delta(&state, "erasure-session", Some(0)).await.unwrap();
-            assert!(!state.store.list_context_deltas(10, None).await.unwrap().is_empty());
+            crate::ipc::commands::commit_graph_updates_now(state.clone())
+                .await
+                .unwrap();
+            build_context_delta(&state, "erasure-session", Some(0))
+                .await
+                .unwrap();
+            assert!(!state
+                .store
+                .list_context_deltas(10, None)
+                .await
+                .unwrap()
+                .is_empty());
             state.store.delete_memory_by_id(&erased.id).await.unwrap();
             assert!(sync_memory_record(&state, &erased, None).await.is_err());
             state.enqueue_graph_from_flushed_memory(&erased);
-            crate::ipc::commands::commit_graph_updates_now(state.clone()).await.unwrap();
+            crate::ipc::commands::commit_graph_updates_now(state.clone())
+                .await
+                .unwrap();
             let events = state.store.list_activity_events(20, None).await.unwrap();
             assert_eq!(events.len(), 1);
             assert_eq!(events[0].memory_id, survivor.id);
-            assert!(state.store.list_context_deltas(10, None).await.unwrap().is_empty());
-            assert!(state.store.get_project_context("ErasedProject").await.unwrap().is_none());
+            assert!(state
+                .store
+                .list_context_deltas(10, None)
+                .await
+                .unwrap()
+                .is_empty());
+            assert!(state
+                .store
+                .get_project_context("ErasedProject")
+                .await
+                .unwrap()
+                .is_none());
             assert!(state.store.get_all_nodes().await.unwrap().is_empty());
             let graph = crate::graph::graph_store::GraphStore::new(state.store.clone());
-            assert!(graph.all_nodes().await.unwrap().iter().all(|n| !n.source_memory_ids.contains(&erased.id)));
-            assert!(state.store.get_memories_by_ids(&[survivor.id.clone()]).await.unwrap().contains_key(&survivor.id));
+            assert!(graph
+                .all_nodes()
+                .await
+                .unwrap()
+                .iter()
+                .all(|n| !n.source_memory_ids.contains(&erased.id)));
+            assert!(state
+                .store
+                .get_memories_by_ids(&[survivor.id.clone()])
+                .await
+                .unwrap()
+                .contains_key(&survivor.id));
             sync_memory_record(&state, &survivor, None).await.unwrap();
             assert!(!state.store.get_all_nodes().await.unwrap().is_empty());
-            assert!(state.store.get_project_context("Atlas").await.unwrap().is_some());
+            assert!(state
+                .store
+                .get_project_context("Atlas")
+                .await
+                .unwrap()
+                .is_some());
             let json = serde_json::to_string(&state.store.get_all_nodes().await.unwrap()).unwrap();
             assert!(!json.contains("ERASED_SECRET"));
         });
@@ -3835,19 +3930,36 @@ mod tests {
         let state = context_visibility_state(dir.path());
         rt.block_on(async {
             let row = context_visibility_record("queued-source");
-            state.store.add_batch_preserving_ids(&[row.clone()]).await.unwrap();
+            state
+                .store
+                .add_batch_preserving_ids(&[row.clone()])
+                .await
+                .unwrap();
             let guard = state.store.source_projection_guard().await;
             let deletion = state.store.delete_memory_by_id(&row.id);
             tokio::pin!(deletion);
-            assert!(tokio::time::timeout(std::time::Duration::from_millis(5), &mut deletion).await.is_err());
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(5), &mut deletion)
+                    .await
+                    .is_err()
+            );
             let projection = sync_memory_record(&state, &row, None);
             tokio::pin!(projection);
-            assert!(tokio::time::timeout(std::time::Duration::from_millis(5), &mut projection).await.is_err());
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(5), &mut projection)
+                    .await
+                    .is_err()
+            );
             drop(guard);
             deletion.await.unwrap();
             assert!(projection.await.is_err());
             assert!(state.store.get_all_nodes().await.unwrap().is_empty());
-            assert!(state.store.list_activity_events(20, None).await.unwrap().is_empty());
+            assert!(state
+                .store
+                .list_activity_events(20, None)
+                .await
+                .unwrap()
+                .is_empty());
         });
     }
 

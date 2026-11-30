@@ -88,7 +88,10 @@ pub async fn set_blocklist(
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty())
             .fold(Vec::new(), |mut acc: Vec<String>, value| {
-                if !acc.iter().any(|existing| existing.eq_ignore_ascii_case(&value)) {
+                if !acc
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(&value))
+                {
                     acc.push(value);
                 }
                 acc
@@ -327,14 +330,22 @@ pub async fn add_to_blocklist(site: String, state: State<'_, Arc<AppState>>) -> 
     let site_key = privacy_site_key(&site);
 
     state.update_privacy_config(|config| {
-        let changed = !config.blocklist.iter().any(|b| b.eq_ignore_ascii_case(&site_key));
+        let changed = !config
+            .blocklist
+            .iter()
+            .any(|b| b.eq_ignore_ascii_case(&site_key));
         if changed {
             config.blocklist.push(site_key.clone());
         }
-        config.dismissed_privacy_alerts.retain(|value| !privacy_site_matches(value, &site_key));
+        config
+            .dismissed_privacy_alerts
+            .retain(|value| !privacy_site_matches(value, &site_key));
         changed
     })?;
-    state.pending_privacy_alerts.write().retain(|a| !privacy_site_matches(&a.domain_or_title, &site_key));
+    state
+        .pending_privacy_alerts
+        .write()
+        .retain(|a| !privacy_site_matches(&a.domain_or_title, &site_key));
     // Treat a newly persisted exclusion as an immediate privacy boundary.
     // In-flight OCR/model/speech from the formerly allowed context must not
     // survive while the slower retroactive memory deletion runs below.
@@ -450,11 +461,16 @@ mod agent_notes_settings_tests {
         let config = RwLock::new(Config::default());
         let policy = crate::privacy::policy::PolicyRuntime::default();
         let before = policy.snapshot().unwrap();
-        let result = crate::privacy::update_policy_config(&config, &policy, |next| {
-            next.blocklist = vec!["PrivateApp".into()];
-            next.verbatim.enabled = false;
-            true
-        }, |_| Err("read-only".into()));
+        let result = crate::privacy::update_policy_config(
+            &config,
+            &policy,
+            |next| {
+                next.blocklist = vec!["PrivateApp".into()];
+                next.verbatim.enabled = false;
+                true
+            },
+            |_| Err("read-only".into()),
+        );
         assert_eq!(result.unwrap_err(), "read-only");
         assert!(config.read().verbatim.enabled);
         assert!(!config.read().blocklist.contains(&"PrivateApp".into()));
@@ -467,21 +483,26 @@ mod agent_notes_settings_tests {
         let policy = crate::privacy::policy::PolicyRuntime::default();
         let before = policy.snapshot().unwrap();
         for enabled in [false, true] {
-            crate::privacy::update_policy_config(&config, &policy, |next| {
-                let changed = next.verbatim.enabled != enabled;
-                next.verbatim.enabled = enabled;
-                changed
-            }, |_| {
-                // This would deadlock if persistence held the publication gate.
-                assert!(policy.snapshot().is_ok());
-                Ok(())
-            }).unwrap();
+            crate::privacy::update_policy_config(
+                &config,
+                &policy,
+                |next| {
+                    let changed = next.verbatim.enabled != enabled;
+                    next.verbatim.enabled = enabled;
+                    changed
+                },
+                |_| {
+                    // This would deadlock if persistence held the publication gate.
+                    assert!(policy.snapshot().is_ok());
+                    Ok(())
+                },
+            )
+            .unwrap();
         }
         assert!(config.read().verbatim.enabled);
         assert_eq!(config.read().verbatim.retention_days, 7);
         assert!(!policy.is_current(&before));
     }
-
 }
 
 #[cfg(test)]

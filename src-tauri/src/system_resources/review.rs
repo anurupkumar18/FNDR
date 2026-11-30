@@ -203,7 +203,9 @@ impl Budget {
     }
     fn settle(&mut self, now: Instant, elapsed: Duration, provider_completed: bool) {
         self.refill(now);
-        if !provider_completed { return; }
+        if !provider_completed {
+            return;
+        }
         self.credits = (self.credits + RESERVATION_SECONDS - elapsed.as_secs_f64())
             .clamp(0.0, CAPACITY_SECONDS);
     }
@@ -236,7 +238,10 @@ pub(crate) fn reserve_review_budget() -> Option<ReviewBudgetPermit> {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .reserve(now)
-        .then(|| ReviewBudgetPermit { started: now, provider_completed: false })
+        .then(|| ReviewBudgetPermit {
+            started: now,
+            provider_completed: false,
+        })
 }
 
 impl Drop for ReviewBudgetPermit {
@@ -249,7 +254,11 @@ impl Drop for ReviewBudgetPermit {
             .unwrap()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .settle(now, now.saturating_duration_since(self.started), self.provider_completed);
+            .settle(
+                now,
+                now.saturating_duration_since(self.started),
+                self.provider_completed,
+            );
     }
 }
 
@@ -438,10 +447,17 @@ mod tests {
     #[test]
     fn review_budget_cancel_keeps_reservation_until_normal_refill() {
         let start = Instant::now();
-        let mut budget = Budget { credits: CAPACITY_SECONDS, updated: start };
+        let mut budget = Budget {
+            credits: CAPACITY_SECONDS,
+            updated: start,
+        };
         assert!(budget.reserve(start));
         assert!(budget.reserve(start));
-        budget.settle(start + Duration::from_secs(1), Duration::from_secs(1), false);
+        budget.settle(
+            start + Duration::from_secs(1),
+            Duration::from_secs(1),
+            false,
+        );
         assert!(!budget.reserve(start + Duration::from_secs(1)));
         assert!(budget.reserve(start + Duration::from_secs(450)));
     }

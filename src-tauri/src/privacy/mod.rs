@@ -2,8 +2,8 @@
 
 mod blocklist;
 pub mod erase;
-pub mod policy;
 pub mod export;
+pub mod policy;
 pub mod recording;
 pub mod exclusions;
 pub mod safety_gate;

@@ -217,7 +217,9 @@ pub fn spawn(state: Arc<AppState>, interval: std::time::Duration) {
         loop {
             ticker.tick().await;
 
-            if state.pending_memory_reviews.len() == 0 { continue; }
+            if state.pending_memory_reviews.len() == 0 {
+                continue;
+            }
             crate::system_resources::prepare_review_resources(&state, false).await;
             if !allows_memory_review_worker(&state) {
                 continue;
@@ -331,34 +333,72 @@ mod tests {
     async fn resource_pressure_cancels_active_review_without_publishing_or_spending_retry() {
         struct PressureProvider(Arc<AppState>);
         impl ReviewProvider for PressureProvider {
-            fn review<'a>(&'a self, _: &'a ReviewInput) -> futures::future::BoxFuture<'a, Result<ReviewedMemory, String>> {
+            fn review<'a>(
+                &'a self,
+                _: &'a ReviewInput,
+            ) -> futures::future::BoxFuture<'a, Result<ReviewedMemory, String>> {
                 async move {
-                    self.0.graph_governor_battery_saver.store(true, Ordering::SeqCst);
+                    self.0
+                        .graph_governor_battery_saver
+                        .store(true, Ordering::SeqCst);
                     futures::future::pending().await
-                }.boxed()
+                }
+                .boxed()
             }
         }
         let state = build_state().await;
         let mut row = crate::storage::MemoryRecord {
-            id: "pressure-review".into(), app_name: "Notes".into(),
+            id: "pressure-review".into(),
+            app_name: "Notes".into(),
             window_title: "Parser regression plan".into(),
             clean_text: "Keep the existing parser tests.".into(),
             memory_context: "Prior interpretation".into(),
-            raw_evidence: r#"{"source_kind":"ax"}"#.into(), ..Default::default()
+            raw_evidence: r#"{"source_kind":"ax"}"#.into(),
+            ..Default::default()
         };
         super::super::source::seed_test_source(&mut row);
-        state.store.add_batch_preserving_ids(&[row.clone()]).await.unwrap();
-        let job = MemoryReviewJob { memory_id: row.id.clone(), day_bucket: String::new(), enqueued_at_ms: 1000 };
-        let outcome = tokio::time::timeout(std::time::Duration::from_secs(2), review_one_memory_for_state(
-            &state, &state.store, &PressureProvider(state.clone()), None, &job, 1000, ReviewWriteMode::ReviewedLocal,
-        )).await.expect("resource cancellation is bounded").unwrap();
+        state
+            .store
+            .add_batch_preserving_ids(&[row.clone()])
+            .await
+            .unwrap();
+        let job = MemoryReviewJob {
+            memory_id: row.id.clone(),
+            day_bucket: String::new(),
+            enqueued_at_ms: 1000,
+        };
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            review_one_memory_for_state(
+                &state,
+                &state.store,
+                &PressureProvider(state.clone()),
+                None,
+                &job,
+                1000,
+                ReviewWriteMode::ReviewedLocal,
+            ),
+        )
+        .await
+        .expect("resource cancellation is bounded")
+        .unwrap();
         assert!(matches!(outcome, MemoryReviewOutcome::Skipped { .. }));
-        let current = state.store.get_memory_by_id(&row.id).await.unwrap().unwrap();
+        let current = state
+            .store
+            .get_memory_by_id(&row.id)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(current.memory_context, row.memory_context);
         let work = super::super::jobs::read_work(&current).unwrap();
         assert_eq!(work.state, super::super::jobs::WorkState::Retry);
         assert_eq!(work.attempts, 0);
-        assert!(serde_json::from_str::<serde_json::Value>(&current.raw_evidence).unwrap().get("review_history").is_none());
+        assert!(
+            serde_json::from_str::<serde_json::Value>(&current.raw_evidence)
+                .unwrap()
+                .get("review_history")
+                .is_none()
+        );
     }
 
     #[tokio::test]

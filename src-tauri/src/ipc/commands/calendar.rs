@@ -95,11 +95,17 @@ pub struct BriefMemory {
     pub source_sha256: Option<String>,
 }
 
-fn select_sources(dated: Vec<Vec<BriefMemory>>, undated: Vec<Vec<BriefMemory>>) -> Vec<BriefMemory> {
+fn select_sources(
+    dated: Vec<Vec<BriefMemory>>,
+    undated: Vec<Vec<BriefMemory>>,
+) -> Vec<BriefMemory> {
     let mut selected = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for groups in [dated, undated] {
-        let mut groups = groups.into_iter().map(std::collections::VecDeque::from).collect::<Vec<_>>();
+        let mut groups = groups
+            .into_iter()
+            .map(std::collections::VecDeque::from)
+            .collect::<Vec<_>>();
         while selected.len() < BRIEF_MEMORIES {
             let mut progressed = false;
             for group in &mut groups {
@@ -108,11 +114,17 @@ fn select_sources(dated: Vec<Vec<BriefMemory>>, undated: Vec<Vec<BriefMemory>>) 
                     let duplicate = item.source_sha256.as_ref().is_some_and(|hash| {
                         !seen.insert((hash.clone(), item.source_line, item.snippet.clone()))
                     });
-                    if !duplicate { selected.push(item); }
+                    if !duplicate {
+                        selected.push(item);
+                    }
                 }
-                if selected.len() == BRIEF_MEMORIES { break; }
+                if selected.len() == BRIEF_MEMORIES {
+                    break;
+                }
             }
-            if !progressed { break; }
+            if !progressed {
+                break;
+            }
         }
     }
     selected
@@ -178,7 +190,8 @@ fn eligible_meeting_parent(
     blocklist: &[String],
     incognito: bool,
 ) -> bool {
-    record.id == id && !incognito
+    record.id == id
+        && !incognito
         && crate::context_runtime::context_memory_is_visible(record, blocklist)
 }
 
@@ -190,7 +203,8 @@ fn current_observations(
     entry: Option<&crate::storage::VerbatimEntry>,
 ) -> Vec<crate::proactive_signals::meeting_delta::DatedObservation> {
     let blocklist = app.config.read().blocklist.clone();
-    let direct = match crate::memory_review::source::authorized_current_evidence(record, &blocklist) {
+    let direct = match crate::memory_review::source::authorized_current_evidence(record, &blocklist)
+    {
         Ok(Some(_)) => observations(record, meeting, window.from_ms, window.through_ms, None),
         Ok(None) => Vec::new(),
         Err(_) => return Vec::new(),
@@ -228,7 +242,9 @@ fn authorized_undated_observation(
     meeting: &str,
     blocklist: &[String],
 ) -> Option<crate::proactive_signals::meeting_delta::DatedObservation> {
-    crate::memory_review::source::authorized_current_evidence(record, blocklist).ok().flatten()?;
+    crate::memory_review::source::authorized_current_evidence(record, blocklist)
+        .ok()
+        .flatten()?;
     undated_observation(record, meeting)
 }
 
@@ -303,8 +319,12 @@ pub async fn next_meeting_brief(state: State<'_, Arc<AppState>>) -> Result<Meeti
         .iter()
         .filter(|id| {
             parents.get(*id).is_some_and(|record| {
-                eligible_meeting_parent(record, id, &blocklist, app.is_incognito.load(Ordering::SeqCst))
-                    && retained_text_candidate(record, window.from_ms, window.through_ms)
+                eligible_meeting_parent(
+                    record,
+                    id,
+                    &blocklist,
+                    app.is_incognito.load(Ordering::SeqCst),
+                ) && retained_text_candidate(record, window.from_ms, window.through_ms)
             })
         })
         .cloned()
@@ -320,7 +340,12 @@ pub async fn next_meeting_brief(state: State<'_, Arc<AppState>>) -> Result<Meeti
         let Some(record) = parents.get(&hit.id) else {
             continue;
         };
-        if !eligible_meeting_parent(record, &hit.id, &blocklist, app.is_incognito.load(Ordering::SeqCst)) {
+        if !eligible_meeting_parent(
+            record,
+            &hit.id,
+            &blocklist,
+            app.is_incognito.load(Ordering::SeqCst),
+        ) {
             continue;
         }
         let mut group = Vec::new();
@@ -328,7 +353,11 @@ pub async fn next_meeting_brief(state: State<'_, Arc<AppState>>) -> Result<Meeti
             current_observations(app, record, &title, &window, retained.get(&record.id))
         {
             group.push(BriefMemory {
-                title: if record.app_name.trim().is_empty() { "Source".into() } else { record.app_name.clone() },
+                title: if record.app_name.trim().is_empty() {
+                    "Source".into()
+                } else {
+                    record.app_name.clone()
+                },
                 id: record.id.clone(),
                 app_name: record.app_name.clone(),
                 timestamp: Some(record.timestamp),
@@ -344,9 +373,17 @@ pub async fn next_meeting_brief(state: State<'_, Arc<AppState>>) -> Result<Meeti
         }
         if let Some(observation) = authorized_undated_observation(record, &title, &blocklist) {
             undated_groups.push(vec![BriefMemory {
-                id: record.id.clone(), title: if record.app_name.trim().is_empty() { "Source".into() } else { record.app_name.clone() },
-                app_name: record.app_name.clone(), timestamp: None, snippet: observation.quote,
-                source_category: SourceCategory::Recorded, source_line: observation.line,
+                id: record.id.clone(),
+                title: if record.app_name.trim().is_empty() {
+                    "Source".into()
+                } else {
+                    record.app_name.clone()
+                },
+                app_name: record.app_name.clone(),
+                timestamp: None,
+                snippet: observation.quote,
+                source_category: SourceCategory::Recorded,
+                source_line: observation.line,
                 source_sha256: Some(observation.source_sha256),
             }]);
         }
@@ -496,10 +533,13 @@ mod tests {
             source_line: line,
             source_sha256: None,
         };
-        let selected = select_sources(vec![
-            (1..=6).map(|line| row("first", line)).collect(),
-            vec![row("second", 1)],
-        ], vec![]);
+        let selected = select_sources(
+            vec![
+                (1..=6).map(|line| row("first", line)).collect(),
+                vec![row("second", 1)],
+            ],
+            vec![],
+        );
         assert_eq!(selected.len(), BRIEF_MEMORIES);
         assert_eq!(selected[1].id, "second");
     }
@@ -507,8 +547,11 @@ mod tests {
     #[test]
     fn meeting_undated_context_requires_permitted_bound_original_source() {
         let mut record = crate::storage::MemoryRecord {
-            id: "source".into(), app_name: "Editor".into(), window_title: "Private roadmap".into(),
-            source_type: "screen".into(), clean_text: "Authentication migration requires review before rollout.".into(),
+            id: "source".into(),
+            app_name: "Editor".into(),
+            window_title: "Private roadmap".into(),
+            source_type: "screen".into(),
+            clean_text: "Authentication migration requires review before rollout.".into(),
             ..Default::default()
         };
         crate::memory_review::source::seed_test_source(&mut record);
@@ -516,19 +559,39 @@ mod tests {
         record.consolidated_from.push("older".into());
         record.window_title = "Public roadmap".into();
         assert!(authorized_undated_observation(&record, "Authentication migration", &[]).is_some());
-        assert!(authorized_undated_observation(&record, "Authentication migration", &["private".into()]).is_none());
+        assert!(authorized_undated_observation(
+            &record,
+            "Authentication migration",
+            &["private".into()]
+        )
+        .is_none());
         let mut raw: serde_json::Value = serde_json::from_str(&record.raw_evidence).unwrap();
-        raw.as_object_mut().unwrap().remove("source_evidence_origin");
+        raw.as_object_mut()
+            .unwrap()
+            .remove("source_evidence_origin");
         record.raw_evidence = raw.to_string();
         assert!(authorized_undated_observation(&record, "Authentication migration", &[]).is_none());
     }
 
     #[test]
     fn meeting_parent_authorization_rejects_blocked_deleted_and_aliases() {
-        let mut record = crate::storage::MemoryRecord { id: "current".into(), app_name: "Editor".into(), window_title: "Authentication migration".into(), clean_text: "Authentication migration planning and deployment verification.".into(), raw_evidence: "{}".into(), source_type: "screen".into(), ..Default::default() };
+        let mut record = crate::storage::MemoryRecord {
+            id: "current".into(),
+            app_name: "Editor".into(),
+            window_title: "Authentication migration".into(),
+            clean_text: "Authentication migration planning and deployment verification.".into(),
+            raw_evidence: "{}".into(),
+            source_type: "screen".into(),
+            ..Default::default()
+        };
         assert!(eligible_meeting_parent(&record, "current", &[], false));
         assert!(!eligible_meeting_parent(&record, "old", &[], false));
-        assert!(!eligible_meeting_parent(&record, "current", &["editor".into()], false));
+        assert!(!eligible_meeting_parent(
+            &record,
+            "current",
+            &["editor".into()],
+            false
+        ));
         assert!(!eligible_meeting_parent(&record, "current", &[], true));
         record.is_soft_deleted = true;
         assert!(!eligible_meeting_parent(&record, "current", &[], false));
@@ -537,16 +600,32 @@ mod tests {
     #[test]
     fn dated_rows_take_priority_and_undated_rows_share_budget_and_deduplicate() {
         let row = |id: &str, line: u32, timestamp: Option<i64>| BriefMemory {
-            id: id.into(), title: id.into(), app_name: "Editor".into(), timestamp,
-            snippet: format!("line {line}"), source_category: SourceCategory::Recorded,
-            source_line: line, source_sha256: Some("a".repeat(64)),
+            id: id.into(),
+            title: id.into(),
+            app_name: "Editor".into(),
+            timestamp,
+            snippet: format!("line {line}"),
+            source_category: SourceCategory::Recorded,
+            source_line: line,
+            source_sha256: Some("a".repeat(64)),
         };
         let dated = vec![vec![row("dated", 1, Some(10)), row("dated", 2, Some(10))]];
-        let undated = (1..=7).map(|line| vec![row("merged", line, None)]).collect();
+        let undated = (1..=7)
+            .map(|line| vec![row("merged", line, None)])
+            .collect();
         let selected = select_sources(dated, undated);
         assert_eq!(selected.len(), 6);
-        assert_eq!(selected.iter().filter(|item| item.timestamp.is_some()).count(), 2);
-        assert_eq!(selected.iter().filter(|item| item.source_line == 1).count(), 1);
+        assert_eq!(
+            selected
+                .iter()
+                .filter(|item| item.timestamp.is_some())
+                .count(),
+            2
+        );
+        assert_eq!(
+            selected.iter().filter(|item| item.source_line == 1).count(),
+            1
+        );
         assert_eq!(selected.last().unwrap().source_line, 6);
     }
 

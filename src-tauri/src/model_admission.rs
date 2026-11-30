@@ -71,7 +71,9 @@ impl State {
 impl AdmissionGate {
     /// Includes an active foreground call so idle work does not join its queue.
     pub(crate) fn foreground_pending(&self) -> bool {
-        self.state.lock().map(|state| state.active_foreground || !state.foreground.is_empty())
+        self.state
+            .lock()
+            .map(|state| state.active_foreground || !state.foreground.is_empty())
             .unwrap_or(true)
     }
 

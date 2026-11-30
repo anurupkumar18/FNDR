@@ -11,8 +11,10 @@ use std::sync::atomic::Ordering;
 
 #[path = "source_origin.rs"]
 mod source_origin;
-pub(crate) use source_origin::{authorized_current_evidence, current_source_evidence,
-    preserve_merged_source_origin, record_has_merged_source, stamp_current_source_origin};
+pub(crate) use source_origin::{
+    authorized_current_evidence, current_source_evidence, preserve_merged_source_origin,
+    record_has_merged_source, stamp_current_source_origin,
+};
 
 const MAX_SOURCE_CHARS: usize = 4000;
 
@@ -40,12 +42,20 @@ pub(crate) fn host_source(record: &MemoryRecord) -> Result<Option<SourceInput>, 
     canonical_host(record, current_source_evidence(record)?)
 }
 
-fn authorized_host_source(record: &MemoryRecord, blocklist: &[String]) -> Result<Option<SourceInput>, String> {
+fn authorized_host_source(
+    record: &MemoryRecord,
+    blocklist: &[String],
+) -> Result<Option<SourceInput>, String> {
     canonical_host(record, authorized_current_evidence(record, blocklist)?)
 }
 
-fn canonical_host(record: &MemoryRecord, evidence: Option<crate::inference::extraction_evidence::ExtractionEvidence>) -> Result<Option<SourceInput>, String> {
-    let Some(evidence) = evidence else { return Ok(None); };
+fn canonical_host(
+    record: &MemoryRecord,
+    evidence: Option<crate::inference::extraction_evidence::ExtractionEvidence>,
+) -> Result<Option<SourceInput>, String> {
+    let Some(evidence) = evidence else {
+        return Ok(None);
+    };
     let origin = source_origin::origin_digest_value(record, &evidence.source_sha256)?;
     let mut components = Vec::new();
     for evidence in [evidence] {
@@ -55,29 +65,46 @@ fn canonical_host(record: &MemoryRecord, evidence: Option<crate::inference::extr
         for statement in &evidence.statements {
             let parts = statement.quote.split('\n').collect::<Vec<_>>();
             let start = statement.line.saturating_sub(2) + 1;
-            let end = start.checked_add(u32::try_from(parts.len().saturating_sub(1)).map_err(|_| "Invalid source window")?)
+            let end = start
+                .checked_add(
+                    u32::try_from(parts.len().saturating_sub(1))
+                        .map_err(|_| "Invalid source window")?,
+                )
                 .ok_or("Invalid source window")?;
-            if parts.is_empty() || parts.len() > 3 || end > 4000 || statement.line < start
-                || statement.line > end || end.saturating_sub(statement.line) > 1
+            if parts.is_empty()
+                || parts.len() > 3
+                || end > 4000
+                || statement.line < start
+                || statement.line > end
+                || end.saturating_sub(statement.line) > 1
                 || (statement.line > 1 && parts.len() < 2)
                 || parts[(statement.line - start) as usize].trim().is_empty()
             {
                 return Err("Invalid source window".into());
             }
             if end == statement.line {
-                if source_end.is_some_and(|prior| prior != end) { return Err("Conflicting source boundaries".into()); }
+                if source_end.is_some_and(|prior| prior != end) {
+                    return Err("Conflicting source boundaries".into());
+                }
                 source_end = Some(end);
             }
             for (offset, text) in parts.iter().enumerate() {
-                let line = start.checked_add(u32::try_from(offset).map_err(|_| "Invalid source window")?)
+                let line = start
+                    .checked_add(u32::try_from(offset).map_err(|_| "Invalid source window")?)
                     .ok_or("Invalid source window")?;
                 if let Some(previous) = lines.get(&line) {
-                    if previous != text { return Err("Conflicting source windows".into()); }
+                    if previous != text {
+                        return Err("Conflicting source windows".into());
+                    }
                 } else {
                     lines.insert(line, (*text).to_string());
                 }
             }
-            refs.push((start, end, json!({"kind": statement.kind, "line": statement.line, "quote": statement.quote})));
+            refs.push((
+                start,
+                end,
+                json!({"kind": statement.kind, "line": statement.line, "quote": statement.quote}),
+            ));
         }
         if source_end.is_some_and(|end| lines.keys().any(|line| *line > end)) {
             return Err("Conflicting source boundaries".into());
@@ -86,13 +113,19 @@ fn canonical_host(record: &MemoryRecord, evidence: Option<crate::inference::extr
         while let Some((start, first)) = iter.next() {
             let mut end = start;
             let mut physical_lines = vec![first];
-            while iter.peek().is_some_and(|(line, _)| end.checked_add(1) == Some(*line)) {
+            while iter
+                .peek()
+                .is_some_and(|(line, _)| end.checked_add(1) == Some(*line))
+            {
                 let (line, text) = iter.next().unwrap();
                 end = line;
                 physical_lines.push(text);
             }
-            let references = refs.iter().filter(|(first, last, _)| *first <= end && *last >= start)
-                .map(|(_, _, value)| value.clone()).collect::<Vec<_>>();
+            let references = refs
+                .iter()
+                .filter(|(first, last, _)| *first <= end && *last >= start)
+                .map(|(_, _, value)| value.clone())
+                .collect::<Vec<_>>();
             components.push((physical_lines.join("\n"), json!({"source_sha256": evidence.source_sha256, "start": start, "end": end, "lines": physical_lines, "references": references})));
         }
     }
@@ -102,19 +135,33 @@ fn canonical_host(record: &MemoryRecord, evidence: Option<crate::inference::extr
     for (text, component) in components {
         let next = text.chars().count() + if selected.is_empty() { 0 } else { 2 };
         if count + next > MAX_SOURCE_CHARS {
-            if selected.is_empty() { return Err("Source component exceeds budget".into()); }
+            if selected.is_empty() {
+                return Err("Source component exceeds budget".into());
+            }
             break;
         }
         count += next;
         selected.push(text);
         provenance.push(component);
     }
-    if selected.is_empty() { return Ok(None); }
+    if selected.is_empty() {
+        return Ok(None);
+    }
     let text = selected.join("\n\n");
-    let digest = format!("{:x}", Sha256::digest(
-        json!({"kind":"host_quotes_v2", "origin":origin, "components":provenance}).to_string().as_bytes()
-    ));
-    Ok(Some(SourceInput { kind: "host_quotes_v2", text, digest, captured_at: None }))
+    let digest = format!(
+        "{:x}",
+        Sha256::digest(
+            json!({"kind":"host_quotes_v2", "origin":origin, "components":provenance})
+                .to_string()
+                .as_bytes()
+        )
+    );
+    Ok(Some(SourceInput {
+        kind: "host_quotes_v2",
+        text,
+        digest,
+        captured_at: None,
+    }))
 }
 
 fn from_entry(
@@ -123,7 +170,9 @@ fn from_entry(
     state: &AppState,
     now_ms: i64,
 ) -> Option<SourceInput> {
-    if record_has_merged_source(record) { return None; }
+    if record_has_merged_source(record) {
+        return None;
+    }
     let entry = entry?;
     let config = state.config.read();
     if !config.verbatim.enabled
@@ -341,29 +390,43 @@ mod tests {
 
     #[test]
     fn overlapping_host_windows_preserve_physical_lines_and_qualifiers() {
-        let record = MemoryRecord { raw_evidence: json!({"source_evidence":evidence('a', vec![
-            reference(1, "cargo test --lib\nMira: Do not ship"),
-            reference(2, "cargo test --lib\nMira: Do not ship\n"),
-            reference(4, "\nPending verification"),
-        ])}).to_string(), ..Default::default() };
+        let record = MemoryRecord {
+            raw_evidence: json!({"source_evidence":evidence('a', vec![
+                reference(1, "cargo test --lib\nMira: Do not ship"),
+                reference(2, "cargo test --lib\nMira: Do not ship\n"),
+                reference(4, "\nPending verification"),
+            ])})
+            .to_string(),
+            ..Default::default()
+        };
         let result = host_source(&record).unwrap().unwrap();
-        assert_eq!(result.text, "cargo test --lib\nMira: Do not ship\n\nPending verification");
+        assert_eq!(
+            result.text,
+            "cargo test --lib\nMira: Do not ship\n\nPending verification"
+        );
         assert_eq!(result.text.matches("cargo test --lib").count(), 1);
         let mut changed = record.clone();
         let mut raw: Value = serde_json::from_str(&changed.raw_evidence).unwrap();
         raw["source_evidence"]["statements"][0]["kind"] = json!("intent");
         changed.raw_evidence = raw.to_string();
-        assert_ne!(result.digest, host_source(&changed).unwrap().unwrap().digest);
+        assert_ne!(
+            result.digest,
+            host_source(&changed).unwrap().unwrap().digest
+        );
     }
 
     #[test]
     fn real_extraction_windows_reconstruct_one_cargo_run() {
-        let input = "$ cargo test --lib\nrunning 12 tests\ntest parser::case ... ok\ntest result: ok";
+        let input =
+            "$ cargo test --lib\nrunning 12 tests\ntest parser::case ... ok\ntest result: ok";
         let mut draft = crate::inference::StructuredMemoryExtraction::default();
         draft.source_refs.intent = vec![json!(1), json!(2)];
         draft.source_refs.actions = vec![json!(3)];
         crate::inference::extraction_evidence::finalize_extraction(&mut draft, input);
-        let record = MemoryRecord { raw_evidence: json!({"source_evidence":draft.source_evidence}).to_string(), ..Default::default() };
+        let record = MemoryRecord {
+            raw_evidence: json!({"source_evidence":draft.source_evidence}).to_string(),
+            ..Default::default()
+        };
         let source = host_source(&record).unwrap().unwrap();
         assert_eq!(source.text, input);
         assert_eq!(source.text.matches("$ cargo test --lib").count(), 1);
@@ -376,21 +439,31 @@ mod tests {
             "source_evidence":evidence('a', vec![reference(1, "Repeated line\nQualifier"), reference(5, "Previous\nRepeated line\nQualifier")]),
             "source_evidence_history":[evidence('b', vec![reference(1, "Repeated line\nQualifier")])]
         }).to_string(), ..Default::default() };
-        assert!(host_source(&record).is_err(), "unknown historical origin must refuse");
+        assert!(
+            host_source(&record).is_err(),
+            "unknown historical origin must refuse"
+        );
         let mut raw: Value = serde_json::from_str(&record.raw_evidence).unwrap();
-        raw.as_object_mut().unwrap().remove("source_evidence_history");
+        raw.as_object_mut()
+            .unwrap()
+            .remove("source_evidence_history");
         record.raw_evidence = raw.to_string();
         let result = host_source(&record).unwrap().unwrap();
         assert_eq!(result.text.matches("Repeated line").count(), 2);
         record.raw_evidence = json!({"source_evidence":evidence('a', vec![
             reference(1, "One\nTwo"), reference(2, "One\nChanged\nThree")
-        ])}).to_string();
+        ])})
+        .to_string();
         assert!(host_source(&record).is_err());
-        record.raw_evidence = json!({"source_evidence":evidence('a', vec![reference(3, "only one line")])}).to_string();
+        record.raw_evidence =
+            json!({"source_evidence":evidence('a', vec![reference(3, "only one line")])})
+                .to_string();
         assert!(host_source(&record).is_err());
         record.raw_evidence = json!({"source_evidence":evidence('a', vec![reference(1, "end"), reference(3, "later\nline\nlast")])}).to_string();
         assert!(host_source(&record).is_err());
-        record.raw_evidence = json!({"source_evidence":evidence('a', vec![reference(4001, "before\nafter")])}).to_string();
+        record.raw_evidence =
+            json!({"source_evidence":evidence('a', vec![reference(4001, "before\nafter")])})
+                .to_string();
         assert!(host_source(&record).is_err());
     }
 
@@ -405,14 +478,20 @@ mod tests {
             "source_evidence": evidence('a', vec![reference(2, &window(&a)), reference(6, &window(&b)), reference(10, &window(&c)), reference(14, &window(&d))])
         }).to_string(), ..Default::default() };
         let result = host_source(&record).unwrap().unwrap();
-        assert_eq!(result.text, format!("{}\n\n{}\n\n{}", window(&a), window(&b), window(&c)));
+        assert_eq!(
+            result.text,
+            format!("{}\n\n{}\n\n{}", window(&a), window(&b), window(&c))
+        );
         let line = "x".repeat(340);
         let mut connected = vec![reference(1, &format!("{line}\n{line}"))];
         for anchor in [4, 6, 8, 10] {
             connected.push(reference(anchor, &format!("{line}\n{line}\n{line}")));
         }
         connected.push(reference(12, &format!("{line}\n{line}")));
-        let too_large = MemoryRecord { raw_evidence: json!({"source_evidence":evidence('a', connected)}).to_string(), ..Default::default() };
+        let too_large = MemoryRecord {
+            raw_evidence: json!({"source_evidence":evidence('a', connected)}).to_string(),
+            ..Default::default()
+        };
         assert!(host_source(&too_large).is_err());
     }
 
@@ -431,7 +510,10 @@ mod tests {
         let mut changed: Value = serde_json::from_str(&record.raw_evidence).unwrap();
         changed["source_evidence"]["source_sha256"] = json!("b".repeat(64));
         record.raw_evidence = changed.to_string();
-        assert!(host_source(&record).is_err(), "SHA mismatch cannot inherit origin");
+        assert!(
+            host_source(&record).is_err(),
+            "SHA mismatch cannot inherit origin"
+        );
         changed["source_evidence_origin"]["source_sha256"] = json!("b".repeat(64));
         let old = changed["source_evidence"].clone();
         changed["source_evidence"]["statements"] = json!([]);
