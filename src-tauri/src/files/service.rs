@@ -1158,6 +1158,213 @@ mod tests {
     }
 
     #[test]
+    fn observed_path_join_uses_current_files_and_original_time_and_app() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = documents(dir.path());
+        std::fs::write(folder.join("other.md"), "Invoice K7Q2LM unrelated.").unwrap();
+        let (service, _) = service(dir.path(), None);
+        service
+            .set_settings(FilesSettings {
+                enabled: true,
+                folders: vec![folder.to_string_lossy().into()],
+                ..FilesSettings::default()
+            })
+            .unwrap();
+        wait_for(&service, FilesState::Idle);
+        let path = folder.join("invoice.md").canonicalize().unwrap();
+        let app_data = dir.path().join("memory");
+        std::fs::create_dir_all(&app_data).unwrap();
+        let store = crate::storage::Store::new(&app_data).unwrap();
+        let raw = serde_json::json!({"observed_targets":[{"version":1,"observation_id":"00000000-0000-4000-8000-000000000001","observed_at_ms":100,"acquisition":"ax_document","app_name":"Preview","target":{"kind":"file_path","value":path.to_string_lossy(),"policy_path":path.to_string_lossy()}}]}).to_string();
+        let parent = crate::storage::MemoryRecord {
+            id: "capture".into(),
+            app_name: "Preview".into(),
+            raw_evidence: raw,
+            ..Default::default()
+        };
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            store
+                .add_batch_preserving_ids(&[parent.clone()])
+                .await
+                .unwrap();
+            store
+                .index_observations_after_commit(&parent)
+                .await
+                .unwrap();
+            let query = || service.search("K7Q2LM", None, 20, true).unwrap();
+            assert!(query().hits.len() >= 2);
+            let window = Some(crate::context_runtime::query_filters::TimeRange {
+                start_ms: 100,
+                end_ms: 101,
+            });
+            let join = |range, app, blocked| {
+                crate::ipc::commands::files::join_observed_file_results(
+                    &store,
+                    Arc::clone(&service),
+                    query(),
+                    range,
+                    app,
+                    blocked,
+                    20,
+                    false,
+                )
+            };
+            let found = join(window, Some("Preview"), vec![]).await.unwrap();
+            assert!(found.observation_coverage_incomplete);
+            assert_eq!(found.hits.len(), 1);
+            assert_eq!(Path::new(&found.hits[0].path).canonicalize().unwrap(), path);
+            assert_eq!(found.hits[0].observed_path_at_ms, Some(100));
+            assert!(join(
+                Some(crate::context_runtime::query_filters::TimeRange {
+                    start_ms: 101,
+                    end_ms: 102
+                }),
+                None,
+                vec![]
+            )
+            .await
+            .unwrap()
+            .hits
+            .is_empty());
+            assert!(join(window, Some("Chrome"), vec![])
+                .await
+                .unwrap()
+                .hits
+                .is_empty());
+            assert!(join(window, None, vec!["invoice.md".into()])
+                .await
+                .unwrap()
+                .hits
+                .is_empty());
+            store.delete_memory_by_id(&parent.id).await.unwrap();
+            assert!(join(window, None, vec![]).await.unwrap().hits.is_empty());
+        });
+        service.stop();
+    }
+
+    #[test]
+    #[ignore = "requires pinned Files models, helpers, and frozen testbed"]
+    fn real_helper_observed_join_preserves_frozen_file_ranks() {
+        fn find(root: &Path, name: &str) -> Option<PathBuf> {
+            for entry in std::fs::read_dir(root).ok()? {
+                let path = entry.ok()?.path();
+                if path.is_dir() {
+                    if let Some(found) = find(&path, name) {
+                        return Some(found);
+                    }
+                } else if path.file_name().is_some_and(|item| item == name) {
+                    return path.canonicalize().ok();
+                }
+            }
+            None
+        }
+        let root =
+            PathBuf::from(std::env::var("FNDR_FILES_EVAL_ROOT").expect("FNDR_FILES_EVAL_ROOT"));
+        let models =
+            PathBuf::from(std::env::var("FNDR_FILES_EVAL_MODELS").expect("FNDR_FILES_EVAL_MODELS"));
+        let fixture: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../evals/files/queries.json"
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        let queries = fixture["queries"].as_array().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(model::dir(dir.path())).unwrap();
+        for file in model::ALL {
+            crate::models::verify_file_sha256(&models.join(file.name), file.sha256).unwrap();
+            std::os::unix::fs::symlink(
+                models.join(file.name),
+                model::dir(dir.path()).join(file.name),
+            )
+            .unwrap();
+        }
+        let programs = Programs::locate();
+        assert!(programs.helper.is_some() && programs.reader.is_some());
+        let hooks = Hooks {
+            path_allowed: Box::new(|_| true),
+            hold: Box::new(|| None),
+            minute: Box::new(|| 720),
+            power: Box::new(Power::default),
+            emit: Box::new(|_| {}),
+        };
+        let service = FilesService::start(dir.path().to_path_buf(), programs, hooks);
+        service
+            .set_settings(FilesSettings {
+                enabled: true,
+                folders: vec![root.to_string_lossy().into()],
+                index_on_battery: true,
+                ..FilesSettings::default()
+            })
+            .unwrap();
+        let started = Instant::now();
+        loop {
+            let status = service.status();
+            if status.state == FilesState::Idle {
+                assert_eq!(status.counts.failed, 0);
+                break;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(300),
+                "index timed out: {:?}",
+                status
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let memory_dir = dir.path().join("memory");
+        std::fs::create_dir_all(&memory_dir).unwrap();
+        let store = crate::storage::Store::new(&memory_dir).unwrap();
+        let mut records = Vec::new();
+        let mut paths = std::collections::HashSet::new();
+        for case in queries {
+            let expected = case["expect"].as_str().unwrap();
+            let path = find(&root, expected).unwrap_or_else(|| panic!("missing {expected}"));
+            if !paths.insert(path.clone()) {
+                continue;
+            }
+            let id = uuid::Uuid::new_v4().to_string();
+            let raw = serde_json::json!({"observed_targets":[{"version":1,"observation_id":uuid::Uuid::new_v4().to_string(),"observed_at_ms":100,"acquisition":"ax_document","app_name":"Preview","target":{"kind":"file_path","value":path.to_string_lossy(),"policy_path":path.to_string_lossy()}}]}).to_string();
+            records.push(crate::storage::MemoryRecord {
+                id,
+                app_name: "Preview".into(),
+                raw_evidence: raw,
+                ..Default::default()
+            });
+        }
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            store.add_batch_preserving_ids(&records).await.unwrap();
+            for parent in &records { store.index_observations_after_commit(parent).await.unwrap(); }
+            let range = Some(crate::context_runtime::query_filters::TimeRange { start_ms: 100, end_ms: 101 });
+            let mut baseline_at_1 = 0; let mut joined_at_1 = 0; let mut joined_at_5 = 0;
+            for case in queries {
+                let query = case["query"].as_str().unwrap(); let expected = case["expect"].as_str().unwrap();
+                let before = service.search(query, None, 100, false).unwrap();
+                let rank_before = before.hits.iter().position(|hit| Path::new(&hit.path).file_name().is_some_and(|name| name == expected));
+                let after = crate::ipc::commands::files::join_observed_file_results(&store, Arc::clone(&service), before, range, Some("Preview"), vec![], 100, false).await.unwrap();
+                let rank_after = after.hits.iter().position(|hit| Path::new(&hit.path).file_name().is_some_and(|name| name == expected));
+                assert!(after.observation_coverage_incomplete);
+                assert!(rank_after.zip(rank_before).is_none_or(|(a,b)| a <= b), "{query} rank regressed");
+                baseline_at_1 += usize::from(rank_before == Some(0)); joined_at_1 += usize::from(rank_after == Some(0)); joined_at_5 += usize::from(rank_after.is_some_and(|r| r < 5));
+                println!("{query}: baseline={rank_before:?} joined={rank_after:?}");
+            }
+            println!("baseline top1 {baseline_at_1}/{}; joined top1 {joined_at_1}/{} top5 {joined_at_5}/{}", queries.len(), queries.len(), queries.len());
+            assert!(joined_at_1 >= baseline_at_1 && joined_at_1 * 100 >= queries.len() * 80 && joined_at_5 * 100 >= queries.len() * 95);
+            let search = service.search(queries[0]["query"].as_str().unwrap(), None, 100, false).unwrap();
+            let wrong = crate::ipc::commands::files::join_observed_file_results(&store, Arc::clone(&service), search, range, Some("WrongApp"), vec![], 100, false).await.unwrap();
+            assert!(wrong.hits.is_empty());
+            let search = service.search(queries[0]["query"].as_str().unwrap(), None, 100, false).unwrap();
+            let wrong_time = Some(crate::context_runtime::query_filters::TimeRange { start_ms: 101, end_ms: 102 });
+            let wrong = crate::ipc::commands::files::join_observed_file_results(&store, Arc::clone(&service), search, wrong_time, None, vec![], 100, false).await.unwrap();
+            assert!(wrong.hits.is_empty());
+        });
+        service.stop();
+    }
+
+    #[test]
     fn off_until_turned_on_then_indexes_and_searches() {
         let dir = tempfile::tempdir().unwrap();
         let folder = documents(dir.path());

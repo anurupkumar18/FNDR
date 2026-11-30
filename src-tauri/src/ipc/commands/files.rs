@@ -19,6 +19,7 @@ use tauri::{AppHandle, Emitter, State};
 static SERVICE: OnceLock<Arc<FilesService>> = OnceLock::new();
 static MODEL_BUSY: AtomicBool = AtomicBool::new(false);
 static SETTINGS_WRITER: OnceLock<Arc<tokio::sync::Mutex<()>>> = OnceLock::new();
+static OBSERVATION_PATH_CHECKS: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
 
 /// Download, import and deletion must not mutate the same model files together.
 struct ModelOperation;
@@ -367,9 +368,44 @@ pub async fn files_search(
     .map_err(|error| error.to_string())??;
     if observed {
         let blocklist = state.config.read().blocklist.clone();
+        result = join_observed_file_results(
+            &state.store,
+            Arc::clone(service),
+            result,
+            range,
+            app,
+            blocklist,
+            limit,
+            incompatible_app,
+        )
+        .await?;
+    }
+    state.privacy_policy.publish_if_current(&stamp, || {
+        result.policy_stamp = Some(stamp.clone());
+        result
+    })
+}
+
+pub(crate) async fn join_observed_file_results(
+    store: &crate::storage::Store,
+    service: Arc<FilesService>,
+    mut result: FilesSearch,
+    range: Option<crate::context_runtime::query_filters::TimeRange>,
+    app: Option<&str>,
+    blocklist: Vec<String>,
+    limit: usize,
+    incompatible_app: bool,
+) -> Result<FilesSearch, String> {
+    {
         let validation_service = Arc::clone(&service);
         let checked_blocklist = blocklist.clone();
+        let permit = Arc::clone(
+            OBSERVATION_PATH_CHECKS.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(2))),
+        )
+        .try_acquire_owned()
+        .map_err(|_| "File observation checks are busy. Try again.".to_string())?;
         let checked = tauri::async_runtime::spawn_blocking(move || {
+            let _permit = permit;
             result
                 .hits
                 .into_iter()
@@ -388,8 +424,7 @@ pub async fn files_search(
             start_ms: i64::MIN,
             end_ms: i64::MAX,
         });
-        let observations = state
-            .store
+        let observations = store
             .resolve_observed_targets(range.start_ms, range.end_ms, app, 120, &blocklist)
             .await
             .map(|(rows, _)| rows)
@@ -429,10 +464,7 @@ pub async fn files_search(
         result.strong = strong;
         result.observation_coverage_incomplete = true;
     }
-    state.privacy_policy.publish_if_current(&stamp, || {
-        result.policy_stamp = Some(stamp.clone());
-        result
-    })
+    Ok(result)
 }
 
 /// Downloads EmbeddingGemma 2 (865 MB, once), with `files://download` progress events.
