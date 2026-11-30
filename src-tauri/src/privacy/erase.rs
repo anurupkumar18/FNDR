@@ -17,10 +17,6 @@ pub async fn erase_memories(
         }
     }
     if !deleted_ids.is_empty() {
-        crate::graph::graph_store::GraphStore::new(store.clone())
-            .forget_memory_sources(&deleted_ids)
-            .await
-            .map_err(|error| error.to_string())?;
         store
             .compact_and_prune_erased_data()
             .await

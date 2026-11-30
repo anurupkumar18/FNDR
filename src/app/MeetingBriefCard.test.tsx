@@ -9,6 +9,7 @@ const ipc = vi.hoisted(() => ({
     calendarMeetingPrepState: vi.fn(),
     openCalendarPrivacySettings: vi.fn(),
     resolveWorkSet: vi.fn(),
+    listenPrivacyPolicyChanges: vi.fn(),
 }));
 vi.mock("@/shared/ipc/tauri", () => ipc);
 
@@ -25,7 +26,10 @@ const ready = (overrides: Partial<MeetingBrief> = {}): MeetingBrief => ({
 });
 
 describe("MeetingBriefCard", () => {
-    beforeEach(() => vi.clearAllMocks());
+    beforeEach(() => {
+        vi.clearAllMocks();
+        ipc.listenPrivacyPolicyChanges.mockResolvedValue(() => {});
+    });
     afterEach(cleanup);
 
     it("labels how soon a meeting starts", () => {
@@ -60,6 +64,82 @@ describe("MeetingBriefCard", () => {
         fireEvent.click(await screen.findByRole("button", { name: "Turn on meeting prep" }));
         expect(ipc.setCalendarMeetingPrep).toHaveBeenCalledWith(true);
         await waitFor(() => expect(screen.getByRole("heading", { name: "FNDR demo walkthrough" })).toBeTruthy());
+    });
+
+    it("labels scheduled context without implying attendance or confirmed project membership", async () => {
+        ipc.nextMeetingBrief.mockResolvedValue(ready({
+            window: { kind: "previous_scheduled_occurrence", fromMs: Date.now() - 86_400_000, throughMs: Date.now() },
+            observationsAreHeuristic: true,
+        }));
+        render(<MeetingBriefCard onOpenMemory={vi.fn()} />);
+        expect(await screen.findByText(/Since the previous scheduled occurrence/)).toBeTruthy();
+        expect(screen.getByText(/Attendance isn’t assumed/)).toBeTruthy();
+        expect(screen.getByText(/Potentially related observations/)).toBeTruthy();
+    });
+
+    it("shows attributed source status and opens its original memory", async () => {
+        ipc.nextMeetingBrief.mockResolvedValue(ready({ memories: [
+            { id: "m1", title: "Authentication migration", appName: "Editor", timestamp: Date.now() - 1000, snippet: "Authentication migration\nStatus: pending\nReview the rollout", sourceCategory: "pending", sourceLine: 2 },
+            { id: "m2", title: "Authentication migration", appName: "Editor", timestamp: Date.now() - 500, snippet: "Status: complete", sourceCategory: "complete", sourceLine: 4 },
+        ] }));
+        const open = vi.fn();
+        render(<MeetingBriefCard onOpenMemory={open} />);
+        expect(await screen.findByText(/Source says pending/)).toBeTruthy();
+        expect(screen.getByText(/Source says complete/)).toBeTruthy();
+        expect(screen.getByText(/Current status is unclear/)).toBeTruthy();
+        expect(screen.getByText(/Status: pending/)).toHaveTextContent("Review the rollout");
+        expect(screen.getByText(/Status: pending/)).toHaveStyle({ whiteSpace: "pre-wrap" });
+        fireEvent.click(screen.getAllByRole("button", { name: "Open memory: Authentication migration" })[1]);
+        expect(open).toHaveBeenCalledWith("m2");
+    });
+
+    it("separates undated related context and opens its source", async () => {
+        ipc.nextMeetingBrief.mockResolvedValue(ready({ memories: [
+            { id: "dated", title: "Dated source", appName: "Editor", timestamp: Date.now() - 1000, snippet: "A dated observation", sourceCategory: "recorded" },
+            { id: "merged", title: "Merged source", appName: "Editor", timestamp: null, snippet: "Authentication migration\nStatus: complete\nDo not deploy yet", sourceCategory: "recorded", sourceLine: 3, sourceSha256: "abc" },
+        ] }));
+        const open = vi.fn();
+        render(<MeetingBriefCard onOpenMemory={open} />);
+        expect(await screen.findByText("Related context — capture time unverified")).toBeTruthy();
+        expect(screen.getByText(/Do not deploy yet/)).toBeTruthy();
+        expect(screen.queryByText(/Source says complete/)).toBeNull();
+        fireEvent.click(screen.getByRole("button", { name: "Open memory: Merged source" }));
+        expect(open).toHaveBeenCalledWith("merged");
+    });
+
+    it("does not assign the dated window to undated-only context", async () => {
+        ipc.nextMeetingBrief.mockResolvedValue(ready({
+            window: { kind: "previous_scheduled_occurrence", fromMs: 1, throughMs: 2 },
+            memories: [{ id: "merged", title: "Merged source", appName: "Editor", timestamp: null, snippet: "Authentication migration", sourceCategory: "recorded" }],
+        }));
+        render(<MeetingBriefCard onOpenMemory={vi.fn()} />);
+        expect(await screen.findByText("Related context — capture time unverified")).toBeTruthy();
+        expect(screen.queryByText(/Since the previous scheduled occurrence/)).toBeNull();
+    });
+
+    it("clears a displayed brief on privacy change and rejects an older in-flight result", async () => {
+        let notify: (stamp: { session: string; generation: number }) => void = () => {};
+        ipc.listenPrivacyPolicyChanges.mockImplementation(async (handler) => { notify = handler; return () => {}; });
+        let finish: (brief: MeetingBrief) => void = () => {};
+        ipc.nextMeetingBrief.mockResolvedValueOnce(ready({ policyStamp: { session: "one", generation: 0 } }))
+            .mockImplementationOnce(() => new Promise<MeetingBrief>((resolve) => { finish = resolve; }))
+            .mockResolvedValue(ready({ state: "private", memories: [], policyStamp: { session: "one", generation: 2 } }));
+        render(<MeetingBriefCard onOpenMemory={vi.fn()} />);
+        await screen.findByRole("heading", { name: "FNDR demo walkthrough" });
+        const { act } = await import("@testing-library/react");
+        await act(async () => notify({ session: "one", generation: 1 }));
+        expect(screen.queryByRole("heading", { name: "FNDR demo walkthrough" })).toBeNull();
+        await act(async () => notify({ session: "one", generation: 2 }));
+        await act(async () => finish(ready({ title: "Stale private title", policyStamp: { session: "one", generation: 0 } })));
+        expect(screen.queryByText("Stale private title")).toBeNull();
+    });
+
+    it("offers recovery after a failed brief without retaining old content", async () => {
+        ipc.nextMeetingBrief.mockRejectedValueOnce(new Error("offline")).mockResolvedValue(ready());
+        render(<MeetingBriefCard onOpenMemory={vi.fn()} />);
+        expect(await screen.findByRole("alert")).toBeTruthy();
+        fireEvent.click(screen.getByRole("button", { name: "Try meeting prep again" }));
+        expect(await screen.findByRole("heading", { name: "FNDR demo walkthrough" })).toBeTruthy();
     });
 
     it("renders nothing without a meeting", async () => {

@@ -943,6 +943,15 @@ pub(super) fn batch_to_search_results(batch: &RecordBatch) -> Vec<SearchResult> 
                 .map(|c| vector_distance_to_similarity(c.value(i)))
                 .unwrap_or(1.0);
             SearchResult {
+                target_policy: raw_evidences
+                    .as_ref()
+                    .map(|_| {
+                        crate::storage::schema::TargetPolicyProjection::from_raw(&get_str(
+                            &raw_evidences,
+                            i,
+                        ))
+                    })
+                    .unwrap_or_default(),
                 id: get_str(&ids, i),
                 timestamp: timestamps.as_ref().map(|c| c.value(i)).unwrap_or(0),
                 app_name: get_str(&app_names, i),
@@ -1083,6 +1092,48 @@ pub(super) fn batch_to_search_results(batch: &RecordBatch) -> Vec<SearchResult> 
 #[cfg(test)]
 mod text_source_tests {
     use super::*;
+
+    #[test]
+    fn arrow_target_projection_is_private_and_missing_column_is_unchecked() {
+        let raw = r#"{"observed_targets":[{"version":1,"observation_id":"00000000-0000-4000-8000-000000000001","observed_at_ms":100,"acquisition":"ax_document","app_name":"Preview","target":{"kind":"file_path","value":"/secret/paper.pdf","policy_path":"/secret/paper.pdf"}}]}"#;
+        let schema = Arc::new(arrow_schema::Schema::new(vec![
+            Field::new("raw_evidence", DataType::Utf8, false),
+            Field::new("app_name", DataType::Utf8, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(vec![raw])),
+                Arc::new(StringArray::from(vec!["Preview"])),
+            ],
+        )
+        .unwrap();
+        let result = batch_to_search_results(&batch).remove(0);
+        assert!(crate::context_runtime::retrieve::result_is_permitted(
+            &result,
+            &[]
+        ));
+        assert!(!crate::context_runtime::retrieve::result_is_permitted(
+            &result,
+            &["secret".into()]
+        ));
+        assert!(!serde_json::to_string(&result)
+            .unwrap()
+            .contains("/secret/paper.pdf"));
+        let missing_schema = Arc::new(arrow_schema::Schema::new(vec![Field::new(
+            "id",
+            DataType::Utf8,
+            false,
+        )]));
+        let missing =
+            RecordBatch::try_new(missing_schema, vec![Arc::new(StringArray::from(vec!["m"]))])
+                .unwrap();
+        let result = batch_to_search_results(&missing).remove(0);
+        assert!(!crate::context_runtime::retrieve::result_is_permitted(
+            &result,
+            &[]
+        ));
+    }
 
     #[test]
     fn serialized_search_result_text_source_uses_existing_arrow_evidence() {

@@ -108,7 +108,7 @@ export function createPreviewFilesHandler(emit: (event: string, payload: unknown
                         && (!kinds?.length || kinds.includes(hit.kind))
                         && words.some((word) => `${hit.path} ${hit.excerpt}`.toLowerCase().includes(word))).slice(0, limit)
                     : [];
-                return { hits: structuredClone(hits), strong: hits.length, meaning: modelReady && args.wordsOnly !== true };
+                return { hits: structuredClone(hits), strong: hits.length, meaning: modelReady && args.wordsOnly !== true, policy_stamp: { session: "preview", generation: 0 } };
             }
             case "files_suggested_folders":
                 return [DOCUMENTS, `${ROOT}/Pictures`, `${ROOT}/Downloads`];
@@ -144,15 +144,15 @@ export function createPreviewFilesHandler(emit: (event: string, payload: unknown
                 if (args.model === true) modelReady = false;
                 return changed();
             case "files_thumbnails":
-                return Object.fromEntries(fixtures.filter((hit) => (args.paths as string[] ?? []).includes(hit.path)).map((hit) => [hit.path, picture]));
+                return { value: Object.fromEntries(fixtures.filter((hit) => (args.paths as string[] ?? []).includes(hit.path)).map((hit) => [hit.path, picture])), policy_stamp: { session: "preview", generation: 0 } };
             case "files_preview":
                 fixture();
-                return picture;
+                return { value: picture, policy_stamp: { session: "preview", generation: 0 } };
             case "files_passage":
-                return fixture().excerpt;
+                return { text: fixture().excerpt, policy_stamp: { session: "preview", generation: 0 } };
             case "files_clip":
                 fixture();
-                return "data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YQAAAAA=";
+                return { value: "data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YQAAAAA=", policy_stamp: { session: "preview", generation: 0 } };
             case "files_open":
                 return fixture().kind === "pdf" ? "preview" : "default";
             case "files_open_code":

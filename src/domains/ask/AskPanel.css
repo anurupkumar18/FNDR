@@ -45,6 +45,7 @@
 .ask-assistant-message > .ask-speaker { color: var(--text-primary); font-size: 13px; margin-bottom: 12px; }
 .ask-result { display: flex; flex-direction: column; gap: 14px; }
 .ask-answer { margin: 0; font-size: 17px; line-height: 1.7; color: var(--text-primary); white-space: pre-wrap; overflow-wrap: anywhere; }
+.ask-observation p { margin: 0; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; }
 .ask-outcome { display: inline-flex; align-items: center; gap: 8px; align-self: flex-start; color: var(--accent); font-size: 13px; font-weight: 600; }
 .ask-outcome::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
 .ask-outcome--not_enough_evidence, .ask-outcome--partial_answer { color: var(--text-secondary); }

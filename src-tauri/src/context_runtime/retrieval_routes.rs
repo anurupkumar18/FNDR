@@ -252,6 +252,9 @@ pub fn hit_from_search_result(
 
 pub fn memory_record_to_search_result(record: &MemoryRecord, score: f32) -> SearchResult {
     SearchResult {
+        target_policy: crate::storage::schema::TargetPolicyProjection::from_raw(
+            &record.raw_evidence,
+        ),
         id: record.id.clone(),
         timestamp: record.timestamp,
         app_name: record.app_name.clone(),

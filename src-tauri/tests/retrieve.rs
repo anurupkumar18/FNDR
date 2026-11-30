@@ -506,7 +506,7 @@ fn retrieve_turns_time_and_app_phrases_into_filters() {
 }
 
 #[test]
-fn retrieve_falls_back_to_the_whole_vault_when_a_parsed_filter_finds_nothing() {
+fn retrieve_keeps_a_parsed_observation_filter_when_nothing_matches() {
     let runtime = tokio::runtime::Runtime::new().expect("runtime");
     let (_dir, state) = day_state(&runtime);
 
@@ -517,14 +517,34 @@ fn retrieve_falls_back_to_the_whole_vault_when_a_parsed_filter_finds_nothing() {
         ))
         .expect("retrieve");
 
-    // "on Notion" names no stored app, so it stays text; nothing is ten days
-    // old here, so the search widens to everything with the words as typed.
-    assert!(!result.hits.is_empty());
-    assert_eq!(result.filters.time, None);
+    // "on Notion" names no stored app, so it stays text; no capture is ten
+    // days old, and the requested observation window must remain in force.
+    assert!(result.hits.is_empty());
+    assert!(result
+        .filters
+        .time
+        .as_deref()
+        .is_some_and(|time| time.starts_with("range:")));
     assert_eq!(
         result.filters.query,
         "launch checklist from 10 days ago on Notion"
     );
+}
+
+#[test]
+fn event_dates_remain_content_but_explicit_observation_dates_filter() {
+    let runtime = tokio::runtime::Runtime::new().expect("runtime");
+    let (_dir, state) = seeded_state(&runtime);
+    let event = runtime
+        .block_on(retrieve(&state, &request("team lunch on Friday")))
+        .unwrap();
+    assert!(event.filters.time.is_none());
+    assert!(event.hits.iter().any(|hit| hit.memory_id == "lunch"));
+    let observed = runtime
+        .block_on(retrieve(&state, &request("team lunch I saw 10 days ago")))
+        .unwrap();
+    assert!(observed.filters.time.is_some());
+    assert!(observed.hits.is_empty());
 }
 
 #[test]

@@ -7,13 +7,12 @@ import {
 import { ActivityTrace } from "@/shared/components/ActivityTrace";
 import { PanelState } from "@/shared/components/PanelState";
 import {
-    getMemoryReviewStatus,
     getRuntimeMetrics,
-    type MemoryReviewWorkerStatus,
     type RuntimeMetricsSnapshot,
 } from "@/shared/ipc/tauri";
 import { usePolling } from "@/shared/hooks/usePolling";
 import "./PipelineInspectorPanel.css";
+import { MemoryReviewControls } from "./MemoryReviewControls";
 
 const BYTES_PER_MIB = 1024 * 1024;
 const BYTES_PER_GIB = 1024 * 1024 * 1024;
@@ -97,8 +96,6 @@ export function EngineMetricsCard({ enabled, title }: EngineMetricsCardProps) {
     const [runtimeMetricsError, setRuntimeMetricsError] = useState<string | null>(null);
     const [runtimeMetricsLoading, setRuntimeMetricsLoading] = useState(enabled);
     const [runtimeActivity, setRuntimeActivity] = useState<ActivityTraceSnapshot | null>(null);
-    const [reviewStatus, setReviewStatus] = useState<MemoryReviewWorkerStatus | null>(null);
-    const [reviewStatusError, setReviewStatusError] = useState<string | null>(null);
     const mountedRef = useRef(true);
     const runtimeMetricsRef = useRef(runtimeMetrics);
     runtimeMetricsRef.current = runtimeMetrics;
@@ -188,22 +185,7 @@ export function EngineMetricsCard({ enabled, title }: EngineMetricsCardProps) {
         }
     }, []);
 
-    const loadReviewStatus = useCallback(async (isMounted: () => boolean) => {
-        try {
-            const status = await getMemoryReviewStatus();
-            if (isMounted()) {
-                setReviewStatus(status);
-                setReviewStatusError(null);
-            }
-        } catch {
-            if (isMounted()) {
-                setReviewStatusError("Memory review status is unavailable.");
-            }
-        }
-    }, []);
-
     usePolling(loadRuntimeMetrics, 3000, enabled);
-    usePolling(loadReviewStatus, 5000, enabled);
 
     const system = runtimeMetrics?.system;
     const modelMemory = useMemo(() => {
@@ -276,37 +258,7 @@ export function EngineMetricsCard({ enabled, title }: EngineMetricsCardProps) {
                                 : "not loaded"}
                         </dd>
                         <dt>Memory review</dt>
-                        {reviewStatus ? (
-                            <dd
-                                data-testid="memory-review-status"
-                                title={
-                                    reviewStatus.last_error_kind
-                                        ? `last error: ${reviewStatus.last_error_kind}`
-                                        : reviewStatus.pressure_blocked
-                                          ? "blocked by system pressure or inference availability"
-                                          : reviewStatus.worker_enabled
-                                            ? "running"
-                                            : "disabled"
-                                }
-                            >
-                                {reviewStatus.worker_enabled
-                                    ? reviewStatus.pressure_blocked
-                                        ? "deferred"
-                                        : "running"
-                                    : "off"}
-                                {" · queue "}
-                                {reviewStatus.queue_depth}
-                            </dd>
-                        ) : reviewStatusError ? (
-                            <dd aria-describedby="engine-review-status-error">
-                                unavailable
-                                <span id="engine-review-status-error" className="pipeline-sr-only">
-                                    {reviewStatusError}
-                                </span>
-                            </dd>
-                        ) : (
-                            <dd>checking…</dd>
-                        )}
+                        <dd><MemoryReviewControls enabled={enabled} technical /></dd>
                     </dl>
 
                     {system && (

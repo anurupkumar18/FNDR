@@ -241,7 +241,7 @@ fn set_capture_paused_for_user(state: &AppState, paused: bool) -> Result<(), Str
 
 fn resume_capture_for_user(state: &AppState) -> Result<(), String> {
     state.set_user_capture_paused(false)?;
-    if state.is_incognito.swap(false, Ordering::SeqCst) {
+    if state.set_incognito(false) {
         tracing::info!("Private mode cleared by desktop resume");
     }
     Ok(())
@@ -430,12 +430,11 @@ pub async fn get_retention_days(state: State<'_, Arc<AppState>>) -> Result<u32, 
 /// Set retention days (0 = keep forever)
 #[tauri::command]
 pub async fn set_retention_days(state: State<'_, Arc<AppState>>, days: u32) -> Result<(), String> {
-    let mut config = state.inner().config.write();
-    config.retention_days = days;
-    config
-        .save()
-        .map_err(|e: Box<dyn std::error::Error>| e.to_string())?;
-    Ok(())
+    state.update_privacy_config(|config| {
+        let changed = config.retention_days != days;
+        config.retention_days = days;
+        changed
+    })
 }
 
 /// Get unique app names for filter dropdown
@@ -470,12 +469,15 @@ pub async fn delete_older_than(
     state: State<'_, Arc<AppState>>,
     days: u32,
 ) -> Result<usize, String> {
-    let deleted = state
+    let mutation = state.begin_privacy_mutation();
+    let result = state
         .inner()
         .store
         .delete_older_than(days)
         .await
-        .map_err(|e: Box<dyn std::error::Error>| e.to_string())?;
+        .map_err(|e: Box<dyn std::error::Error>| e.to_string());
+    mutation.finish();
+    let deleted = result?;
     if deleted > 0 {
         state.invalidate_memory_derived_caches();
     }
@@ -1477,6 +1479,7 @@ mod daily_summary_wording_tests {
 
     fn capture(app: &str, title: &str, summary: &str, minute: i64) -> SearchResult {
         SearchResult {
+            target_policy: crate::storage::schema::TargetPolicyProjection::from_raw("{}"),
             id: format!("{app}-{minute}"),
             app_name: app.to_string(),
             window_title: title.to_string(),
@@ -1537,6 +1540,60 @@ mod daily_summary_wording_tests {
         let kept = surfaceable_daily_records(day(), &["Messages".to_string()]);
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].app_name, "Mail");
+    }
+
+    #[tokio::test]
+    async fn daily_summary_uses_persisted_target_policy_projection() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_path_buf();
+        let store = tokio::task::spawn_blocking(move || crate::storage::Store::new(&path).unwrap())
+            .await
+            .unwrap();
+        let record = |id: &str, raw: String| crate::storage::MemoryRecord {
+            id: id.into(),
+            timestamp: 150,
+            day_bucket: "2026-11-30".into(),
+            app_name: "Mail".into(),
+            window_title: "Migration project discussion".into(),
+            snippet: "Reviewed the migration plan and next review steps.".into(),
+            display_summary: "Reviewed the migration plan and next review steps.".into(),
+            clean_text: "Reviewed the migration plan and next review steps in detail.".into(),
+            raw_evidence: raw,
+            embedding: vec![0.1; crate::embedding::EMBEDDING_DIM],
+            ..Default::default()
+        };
+        let target = serde_json::json!({"observed_targets": [{
+            "version": 1, "observation_id": uuid::Uuid::new_v4().to_string(), "observed_at_ms": 150,
+            "acquisition": "browser_native_url", "app_name": "Mail",
+            "target": {"kind": "url", "value": "https://private.example/document"}
+        }]})
+        .to_string();
+        store
+            .add_batch_preserving_ids(&[
+                record("legacy", "{}".into()),
+                record("blocked", target),
+                record("malformed", r#"{"observed_targets":[42]}"#.into()),
+            ])
+            .await
+            .unwrap();
+        let rows = store.get_search_results_in_range(100, 200).await.unwrap();
+        assert_eq!(rows.len(), 3);
+        let allowed = surfaceable_daily_records(rows, &["private.example".into()]);
+        assert_eq!(
+            allowed
+                .iter()
+                .map(|row| row.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["legacy"]
+        );
+        let unchecked = SearchResult {
+            app_name: "Mail".into(),
+            ..Default::default()
+        };
+        assert!(!crate::context_runtime::retrieve::result_is_permitted(
+            &unchecked,
+            &[]
+        ));
     }
 
     #[test]

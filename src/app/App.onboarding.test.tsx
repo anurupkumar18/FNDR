@@ -51,9 +51,13 @@ vi.mock("@/shared/ipc/onboarding", () => ({
     recordOnboardingFunnelEvent,
     getAppleModelStatus: vi.fn().mockResolvedValue({ availability: "unsupported_os", enabled: false }),
     listAvailableModels: vi.fn().mockResolvedValue([]),
+    getModelDownloadStatus: vi.fn().mockResolvedValue({ state: "idle", model_id: null, filename: null, download_url: null, destination_path: null, temp_path: null, bytes_downloaded: 0, total_bytes: 0, percent: 0, done: false, error: null, logs: [], updated_at_ms: 0 }),
+    onDownloadStatus: vi.fn().mockResolvedValue(() => {}),
     saveOnboardingState: vi.fn().mockResolvedValue(undefined),
 }));
 vi.mock("@/shared/ipc/tauri", () => ({
+    listenPrivacyPolicyChanges: vi.fn().mockResolvedValue(() => {}),
+    nextMeetingBrief: vi.fn().mockResolvedValue({ state: "no_meeting", title: null, startsAt: null, strongMatch: false, thread: null, memories: [] }),
     getActionSettings: vi.fn().mockResolvedValue({ actions_kill_switch: false, confirm_unnamed_apps: false }),
     setActionSettings: vi.fn().mockResolvedValue({ actions_kill_switch: false, confirm_unnamed_apps: false }),
     listActionApprovals: vi.fn().mockResolvedValue([]),

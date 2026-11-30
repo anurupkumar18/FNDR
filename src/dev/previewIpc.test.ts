@@ -350,10 +350,15 @@ describe("development UI preview IPC", () => {
             totalBytes: 0,
             lastResult: null,
         });
-        await expect(invoke("arm_screen_guide_diagnostic")).resolves.toMatchObject({
-            armed: true,
-            expiresInMs: 300_000,
-        });
+        const clock = vi.spyOn(Date, "now").mockReturnValue(1_800_000_000_000);
+        try {
+            await expect(invoke("arm_screen_guide_diagnostic")).resolves.toMatchObject({
+                armed: true,
+                expiresInMs: 300_000,
+            });
+        } finally {
+            clock.mockRestore();
+        }
         await expect(invoke("delete_screen_guide_diagnostics")).resolves.toMatchObject({
             armed: false,
             expiresInMs: null,

@@ -289,7 +289,7 @@ impl QueryProfile {
     /// True when the raw query is an abstract concept (lowercase, no
     /// capitalised proper-noun heuristics, 1-3 tokens). Abstract concept
     /// queries need MORE semantic weight, not less.
-    fn is_abstract_concept_query(&self) -> bool {
+    pub(crate) fn is_abstract_concept_query(&self) -> bool {
         if !self.is_short_intent_query() {
             return false;
         }

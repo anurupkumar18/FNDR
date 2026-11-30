@@ -580,6 +580,9 @@ const previewRuntimeMetrics: RuntimeMetricsSnapshot = {
 };
 
 const previewReviewStatus: MemoryReviewWorkerStatus = {
+    configured_enabled: true, last_scan_at_ms: previewNow - 45_000,
+    pending_in_last_scan: 3, retry_in_last_scan: 0, quarantined_in_last_scan: 0,
+    completed_in_last_scan: 1, unchanged_in_last_scan: 2,
     queue_depth: 3,
     last_review_at_ms: previewNow - 45_000,
     last_error_kind: null,
@@ -871,6 +874,7 @@ function searchPreviewCards(
  */
 export function createPreviewIpcHandler(): PreviewIpcHandler {
     const files = createPreviewFilesHandler(emitPreviewEventIfAvailable);
+    const reviewStatus = { ...previewReviewStatus };
     let previewCaptureStatus: CaptureStatus = {
         ...captureStatus,
         pipeline: { ...captureStatus.pipeline },
@@ -1482,7 +1486,12 @@ export function createPreviewIpcHandler(): PreviewIpcHandler {
                 }
                 return `Preview-only summary for “${query}”: ${snippets.slice(0, 2).join(" ")}`;
             }
-            case "fndr_answer": {
+            case "fndr_answer_register":
+                return "preview-ticket";
+            case "fndr_answer_stop":
+                return null;
+            case "fndr_answer":
+            case "fndr_answer_run": {
                 const query = requiredString(payload, "query", command);
                 const hasPreviewEvidence = /accessibility|browser|contrast|design|fndr|home|keyboard|permission|preview|roadmap|ui|ux/i.test(query);
                 const matchingCards = hasPreviewEvidence
@@ -1506,6 +1515,7 @@ export function createPreviewIpcHandler(): PreviewIpcHandler {
                             reason: "No preview memory matched this question.",
                         },
                         surfacing_reasons: [],
+                        policy_stamp: { session: "preview", generation: 0 },
                     };
                     return refusal;
                 }
@@ -1523,6 +1533,8 @@ export function createPreviewIpcHandler(): PreviewIpcHandler {
                         urls: [],
                     },
                     cards,
+                    conversation_scope: { user_intent: query, app: null, time: null },
+                    policy_stamp: { session: "preview", generation: 0 },
                     verify_outcome: { kind: "grounded", confidence: 0.94 },
                     surfacing_reasons: cards.map((card) => ({
                         headline: `Matched ${card.title}`,
@@ -1550,7 +1562,7 @@ export function createPreviewIpcHandler(): PreviewIpcHandler {
                     id, node_type: nodeType, label, confidence: 0.9, source_memory_ids: sourceIds,
                     created_at: createdAt, updated_at: createdAt, stale: false, metadata: {},
                 });
-                return {
+                return { value: {
                     nodes: [
                         ...projects.map((project) => node(`project:${project}`, "project", project, [])),
                         ...previewCards.map((card) => node(`memory:${card.id}`, "memory", card.title, [card.id])),
@@ -1564,7 +1576,7 @@ export function createPreviewIpcHandler(): PreviewIpcHandler {
                         })),
                     louvain: {},
                     cluster_0_name: "",
-                };
+                }, policy_stamp: { session: "preview", generation: 0 }, coverage: "incomplete" };
             }
             case "fndr_get_related_memories": {
                 const memoryId =
@@ -1923,7 +1935,16 @@ export function createPreviewIpcHandler(): PreviewIpcHandler {
             case "get_runtime_metrics":
                 return clonePreview(previewRuntimeMetrics);
             case "get_memory_review_status":
-                return { ...previewReviewStatus };
+                return { ...reviewStatus };
+            case "set_memory_review_enabled": {
+                const enabled = payloadRecord(payload)?.enabled;
+                if (typeof enabled !== "boolean") throw new Error("Preview review setting requires enabled.");
+                reviewStatus.configured_enabled = enabled;
+                reviewStatus.worker_enabled = enabled;
+                return { ...reviewStatus };
+            }
+            case "retry_memory_reviews":
+                return { reset: 0, processed: 0, deferred: false };
             case "get_privacy_proof":
                 return clonePreview(previewPrivacyProof);
             case "get_meeting_status":

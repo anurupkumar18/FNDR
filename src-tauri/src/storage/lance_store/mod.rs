@@ -174,6 +174,9 @@ const INDEX_NOISE_HOSTS: &[&str] = &[
 /// LanceDB-backed store for memory records.
 pub struct Store {
     data_dir: PathBuf,
+    write_admission: tokio::sync::Mutex<()>,
+    observation_index: Option<super::observation_index::ObservationIndex>,
+    observation_index_known_absent: bool,
     table: Table,
     rows_since_fts_optimize: AtomicUsize,
     memories_v5_table: Table,
@@ -197,6 +200,8 @@ pub struct Store {
 
 mod arrow_and_filters;
 mod normalize_embed_migrate;
+mod projection_erasure;
+mod review_write;
 mod schemas;
 mod text_kw;
 mod verbatim;
@@ -256,6 +261,23 @@ impl Store {
         ) = rt.block_on(open_all_tables(&db_path))?;
 
         let verbatim_table = rt.block_on(verbatim::open_verbatim_table(&db_path))?;
+        let observation_index =
+            match rt.block_on(super::observation_index::ObservationIndex::open(&data_dir)) {
+                Ok(index) => Some(index),
+                Err(error) => {
+                    tracing::warn!(%error, "observation index unavailable; coverage is incomplete");
+                    None
+                }
+            };
+
+        let observation_index_known_absent = observation_index.is_none()
+            && matches!(
+                data_dir
+                    .join("lancedb")
+                    .join("native_observations_v1.lance")
+                    .try_exists(),
+                Ok(false)
+            );
 
         // Migrate legacy storages if present.
         let memories_json = data_dir.join("memories.json");
@@ -289,7 +311,10 @@ impl Store {
 
         Ok(Self {
             data_dir,
+            observation_index,
+            observation_index_known_absent,
             table,
+            write_admission: tokio::sync::Mutex::new(()),
             rows_since_fts_optimize: AtomicUsize::new(0),
             memories_v5_table,
             memory_chunks_table,
@@ -309,6 +334,91 @@ impl Store {
             graph_nodes_table,
             graph_edges_table,
         })
+    }
+
+    /// Projection callers must reload/authorize their parent after admission.
+    /// While held, call only child-table methods that do not acquire this gate;
+    /// never run model/embedding work or a guarded parent mutation.
+    pub(crate) async fn source_projection_guard(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.write_admission.lock().await
+    }
+
+    /// Update the rebuildable observation index after an authoritative parent
+    /// commit. A failure must not undo that parent; coverage stays incomplete.
+    pub(crate) async fn index_observations_after_commit(
+        &self,
+        parent: &MemoryRecord,
+    ) -> Result<(), String> {
+        let _write = self.write_admission.lock().await;
+        let mut current = self
+            .get_memories_by_ids(&[parent.id.clone()])
+            .await
+            .map_err(|error| error.to_string())?;
+        self.index_observations_admitted(&parent.id, current.remove(&parent.id).as_ref())
+            .await
+    }
+
+    pub(crate) async fn index_observations_admitted(
+        &self,
+        parent_id: &str,
+        parent: Option<&MemoryRecord>,
+    ) -> Result<(), String> {
+        let index = self
+            .observation_index
+            .as_ref()
+            .ok_or("observation index unavailable")?;
+        index.remove_parents(&[parent_id.to_owned()]).await?;
+        if let Some(parent) = parent {
+            index.upsert_parent(parent).await?;
+        }
+        Ok(())
+    }
+
+    /// Untrusted candidates only. Callers must rehydrate and reauthorize each
+    /// parent and match the exact retained observation before using its target.
+    pub(crate) async fn observed_target_candidates(
+        &self,
+        start_ms: i64,
+        end_ms: i64,
+        app: Option<&str>,
+        limit: usize,
+    ) -> Result<super::observation_index::ObservationCandidates, String> {
+        let index = self
+            .observation_index
+            .as_ref()
+            .ok_or("observation index unavailable")?;
+        index.candidates(start_ms, end_ms, app, limit).await
+    }
+
+    pub(crate) async fn remove_observations_for_parents(
+        &self,
+        ids: &[String],
+    ) -> Result<(), String> {
+        match &self.observation_index {
+            Some(index) => index.remove_parents(ids).await,
+            None if self.observation_index_known_absent => Ok(()),
+            None => Err("observation index cleanup unavailable".into()),
+        }
+    }
+
+    /// Called only while the parent writer is admitted.
+    pub(crate) async fn compact_observation_index_admitted(
+        &self,
+        older_than_days: i64,
+    ) -> Result<(), String> {
+        match &self.observation_index {
+            Some(index) => index.compact_and_prune(older_than_days).await,
+            None if self.observation_index_known_absent => Ok(()),
+            None => Err("observation index cleanup unavailable".into()),
+        }
+    }
+
+    pub(crate) async fn clear_observation_index(&self) -> Result<(), String> {
+        match &self.observation_index {
+            Some(index) => index.clear().await,
+            None if self.observation_index_known_absent => Ok(()),
+            None => Err("observation index cleanup unavailable".into()),
+        }
     }
 
     pub async fn upsert_tasks(&self, tasks: &[Task]) -> Result<(), Box<dyn std::error::Error>> {
@@ -831,6 +941,21 @@ impl Store {
         Ok(results)
     }
 
+    pub(crate) async fn bounded_legacy_nodes(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<GraphNode>, Box<dyn std::error::Error>> {
+        let batches = self
+            .nodes_table
+            .query()
+            .limit(limit)
+            .execute()
+            .await?
+            .try_collect::<Vec<_>>()
+            .await?;
+        Ok(batches.iter().flat_map(batch_to_nodes).collect())
+    }
+
     /// Fetch graph nodes of a single type, newest first.
     pub async fn get_nodes_by_type(
         &self,
@@ -1062,8 +1187,28 @@ impl Store {
         &self,
         records: &[MemoryRecord],
     ) -> Result<usize, Box<dyn std::error::Error>> {
+        self.add_batch_if_admitted(records, |_| true).await
+    }
+
+    /// Recheck original capture policy after waiting for admitted Store writers.
+    /// The callback is synchronous and must not acquire this Store's gate.
+    pub(crate) async fn add_batch_if_admitted(
+        &self,
+        records: &[MemoryRecord],
+        may_publish: impl Fn(&MemoryRecord) -> bool,
+    ) -> Result<usize, Box<dyn std::error::Error>> {
+        self.add_batch_ids_if_admitted(records, may_publish)
+            .await
+            .map(|ids| ids.len())
+    }
+
+    pub(crate) async fn add_batch_ids_if_admitted(
+        &self,
+        records: &[MemoryRecord],
+        may_publish: impl Fn(&MemoryRecord) -> bool,
+    ) -> Result<Vec<String>, Box<dyn std::error::Error>> {
         if records.is_empty() {
-            return Ok(0);
+            return Ok(Vec::new());
         }
         let incoming_count = records.len();
         let normalized = records
@@ -1071,7 +1216,9 @@ impl Store {
             .map(normalize_record_for_index)
             .filter(is_indexable_memory_record)
             .collect::<Vec<_>>();
-        let compacted = dedup_records_for_insert(&normalized);
+        let mut compacted = dedup_records_for_insert(&normalized);
+        let _write = self.write_admission.lock().await;
+        compacted.retain(|record| may_publish(record));
         let skipped_count = incoming_count.saturating_sub(normalized.len());
         let deduped_count = normalized.len().saturating_sub(compacted.len());
         let inserted_count = compacted.len();
@@ -1083,10 +1230,10 @@ impl Store {
             "lancedb:add_batch"
         );
         if compacted.is_empty() {
-            return Ok(0);
+            return Ok(Vec::new());
         }
-        self.insert_memory_batch(&compacted).await?;
-        Ok(inserted_count)
+        self.insert_memory_batch_locked(&compacted).await?;
+        Ok(compacted.into_iter().map(|record| record.id).collect())
     }
 
     /// Product-named wrapper for writing one memory chunk to the stable index.
@@ -1134,6 +1281,15 @@ impl Store {
         &self,
         records: &[MemoryRecord],
     ) -> Result<(), Box<dyn std::error::Error>> {
+        let _write = self.write_admission.lock().await;
+        self.replace_memories_preserving_chunks_locked(records)
+            .await
+    }
+
+    async fn replace_memories_preserving_chunks_locked(
+        &self,
+        records: &[MemoryRecord],
+    ) -> Result<(), Box<dyn std::error::Error>> {
         if records.is_empty() {
             return Ok(());
         }
@@ -1148,7 +1304,9 @@ impl Store {
             .map(|record| record.id.clone())
             .collect();
         if !forgotten.is_empty() {
-            self.delete_verbatim_for_memories(&forgotten).await?;
+            self.remove_observations_for_parents(&forgotten).await?;
+            self.erase_memory_projections_locked(&forgotten).await?;
+            self.delete_verbatim_for_memories_locked(&forgotten).await?;
         }
         let normalized = records
             .iter()
@@ -1177,6 +1335,7 @@ impl Store {
         before: &MemoryRecord,
         after: &MemoryRecord,
     ) -> Result<bool, Box<dyn std::error::Error>> {
+        let _write = self.write_admission.lock().await;
         if before.id != after.id || before.id.trim().is_empty() {
             return Err("Invalid maintenance memory id".into());
         }
@@ -1293,6 +1452,7 @@ impl Store {
         &self,
         records: &[MemoryRecord],
     ) -> Result<(), Box<dyn std::error::Error>> {
+        let _write = self.write_admission.lock().await;
         if records.is_empty() {
             return Ok(());
         }
@@ -1311,6 +1471,7 @@ impl Store {
         &self,
         chunks: &[MemoryChunkRecord],
     ) -> Result<(), Box<dyn std::error::Error>> {
+        let _write = self.write_admission.lock().await;
         if chunks.is_empty() {
             return Ok(());
         }
@@ -1340,6 +1501,14 @@ impl Store {
     /// Delete child chunks for a bounded parent batch with one pair of count
     /// probes instead of repeating both probes for every parent.
     pub async fn delete_chunks_for_memories(
+        &self,
+        memory_ids: &[String],
+    ) -> Result<usize, Box<dyn std::error::Error>> {
+        let _write = self.write_admission.lock().await;
+        self.delete_chunks_for_memories_locked(memory_ids).await
+    }
+
+    async fn delete_chunks_for_memories_locked(
         &self,
         memory_ids: &[String],
     ) -> Result<usize, Box<dyn std::error::Error>> {
@@ -1452,6 +1621,14 @@ impl Store {
         &self,
         older_than_days: i64,
     ) -> Result<OptimizeStats, Box<dyn std::error::Error>> {
+        let _write = self.write_admission.lock().await;
+        self.compact_and_prune_locked(older_than_days).await
+    }
+
+    async fn compact_and_prune_locked(
+        &self,
+        older_than_days: i64,
+    ) -> Result<OptimizeStats, Box<dyn std::error::Error>> {
         self.table
             .optimize(OptimizeAction::Compact {
                 options: CompactionOptions::default(),
@@ -1480,13 +1657,16 @@ impl Store {
             })
             .await?;
         self.prune_verbatim_versions(older_than_days).await?;
+        self.compact_observation_index_admitted(older_than_days)
+            .await?;
         Ok(stats)
     }
 
     /// Reclaim old versions of every table changed by a privacy erasure.
     /// The app data directory's instance lock makes immediate pruning safe.
     pub async fn compact_and_prune_erased_data(&self) -> Result<(), Box<dyn std::error::Error>> {
-        self.compact_and_prune(0).await?;
+        let _write = self.write_admission.lock().await;
+        self.compact_and_prune_locked(0).await?;
         for table in [
             &self.memories_v5_table,
             &self.memory_chunks_table,
@@ -1495,6 +1675,13 @@ impl Store {
             &self.graph_nodes_table,
             &self.graph_edges_table,
             &self.tasks_table,
+            &self.activity_events_table,
+            &self.project_contexts_table,
+            &self.decision_ledger_table,
+            &self.context_packs_table,
+            &self.context_deltas_table,
+            &self.entity_aliases_table,
+            &self.knowledge_pages_table,
         ] {
             table
                 .optimize(OptimizeAction::Compact {
@@ -1740,8 +1927,9 @@ impl Store {
         &self,
         records: &[MemoryRecord],
     ) -> Result<(), String> {
+        let _write = self.write_admission.lock().await;
         if records.is_empty() {
-            self.delete_all().await.map_err(|e| e.to_string())?;
+            self.delete_all_locked().await.map_err(|e| e.to_string())?;
             return Ok(());
         }
 
@@ -1907,6 +2095,14 @@ impl Store {
         &self,
         records: &[MemoryRecord],
     ) -> Result<(), Box<dyn std::error::Error>> {
+        let _write = self.write_admission.lock().await;
+        self.insert_memory_batch_locked(records).await
+    }
+
+    async fn insert_memory_batch_locked(
+        &self,
+        records: &[MemoryRecord],
+    ) -> Result<(), Box<dyn std::error::Error>> {
         if records.is_empty() {
             return Ok(());
         }
@@ -1928,6 +2124,7 @@ impl Store {
         &self,
         updates: &[(String, f32)],
     ) -> Result<(), Box<dyn std::error::Error>> {
+        let _write = self.write_admission.lock().await;
         for (id, new_decay) in updates {
             let escaped_id = sql_escape(id);
             self.table
@@ -1942,6 +2139,7 @@ impl Store {
 
     /// Touch accessed records: reset decay to 1.0 and update last_accessed_at.
     pub async fn touch_accessed(&self, ids: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+        let _write = self.write_admission.lock().await;
         let now_ms = chrono::Utc::now().timestamp_millis();
         for id in ids {
             let escaped_id = sql_escape(id);
@@ -1963,17 +2161,21 @@ impl Store {
         &self,
         domain: &str,
     ) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+        let _write = self.write_admission.lock().await;
         let escaped = sql_escape(&domain.to_lowercase());
         let filter = format!(
             "LOWER(window_title) LIKE '%{}%' OR LOWER(url) LIKE '%{}%'",
             escaped, escaped
         );
         let ids = self.memory_ids_for_filter(&filter).await?;
+        self.remove_observations_for_parents(&ids).await?;
+        self.erase_memory_projections_locked(&ids).await?;
         self.table.delete(&filter).await?;
         for id in &ids {
-            self.delete_chunks_for_memory(id).await?;
+            self.delete_chunks_for_memories_locked(&[id.clone()])
+                .await?;
         }
-        self.delete_verbatim_for_memories(&ids).await?;
+        self.delete_verbatim_for_memories_locked(&ids).await?;
         Ok(ids)
     }
 
@@ -2037,13 +2239,23 @@ impl Store {
         &self,
         filter: &str,
     ) -> Result<(Vec<String>, usize), Box<dyn std::error::Error>> {
+        let _write = self.write_admission.lock().await;
+        self.delete_memories_matching_locked(filter).await
+    }
+
+    async fn delete_memories_matching_locked(
+        &self,
+        filter: &str,
+    ) -> Result<(Vec<String>, usize), Box<dyn std::error::Error>> {
         let ids = self.memory_ids_for_filter(filter).await?;
         if ids.is_empty() {
             return Ok((ids, 0));
         }
+        self.remove_observations_for_parents(&ids).await?;
+        self.erase_memory_projections_locked(&ids).await?;
         self.table.delete(filter).await?;
-        let chunks = self.delete_chunks_for_memories(&ids).await?;
-        self.delete_verbatim_for_memories(&ids).await?;
+        let chunks = self.delete_chunks_for_memories_locked(&ids).await?;
+        self.delete_verbatim_for_memories_locked(&ids).await?;
         for id_batch in ids.chunks(128) {
             if let Some(v5_filter) = build_string_match_filter("id", id_batch) {
                 self.memories_v5_table.delete(&v5_filter).await?;
@@ -2677,12 +2889,19 @@ impl Store {
 
     /// Delete all records.
     pub async fn delete_all(&self) -> Result<(), Box<dyn std::error::Error>> {
+        let _write = self.write_admission.lock().await;
+        self.delete_all_locked().await
+    }
+
+    async fn delete_all_locked(&self) -> Result<(), Box<dyn std::error::Error>> {
+        self.clear_observation_index().await?;
+        self.clear_memory_projections_locked().await?;
         self.table.delete("id IS NOT NULL").await?;
         self.memories_v5_table.delete("id IS NOT NULL").await?;
         self.memory_chunks_table
             .delete("memory_id IS NOT NULL")
             .await?;
-        self.delete_all_verbatim().await?;
+        self.delete_all_verbatim_locked().await?;
         Ok(())
     }
 
@@ -2721,6 +2940,7 @@ impl Store {
     /// rows. Imported rows follow `import_retention_days` instead
     /// ([`Self::delete_imports_older_than`]), so this sweep never takes them.
     pub async fn delete_older_than(&self, days: u32) -> Result<usize, Box<dyn std::error::Error>> {
+        let _write = self.write_admission.lock().await;
         let cutoff = chrono::Utc::now() - chrono::Duration::days(days as i64);
         let cutoff_ms = cutoff.timestamp_millis();
         let filter = format!(
@@ -2729,10 +2949,12 @@ impl Store {
         );
         let ids = self.memory_ids_for_filter(&filter).await?;
 
+        self.remove_observations_for_parents(&ids).await?;
+        self.erase_memory_projections_locked(&ids).await?;
         // Count before deletion.
         let before = self.table.count_rows(None).await?;
-        self.delete_chunks_for_memories(&ids).await?;
-        self.delete_verbatim_for_memories(&ids).await?;
+        self.delete_chunks_for_memories_locked(&ids).await?;
+        self.delete_verbatim_for_memories_locked(&ids).await?;
         let graph_ids: Vec<String> = ids.iter().map(|id| format!("memory:{id}")).collect();
         for batch in graph_ids.chunks(128) {
             self.delete_graph_nodes(batch).await?;
@@ -2749,14 +2971,30 @@ impl Store {
         &self,
         memory_id: &str,
     ) -> Result<usize, Box<dyn std::error::Error>> {
+        let _write = self.write_admission.lock().await;
+        self.delete_memory_by_id_locked(memory_id).await
+    }
+
+    async fn delete_memory_by_id_locked(
+        &self,
+        memory_id: &str,
+    ) -> Result<usize, Box<dyn std::error::Error>> {
         let before = self.table.count_rows(None).await?;
         let id = sql_escape(memory_id);
+        if self.table.count_rows(Some(format!("id = '{id}'"))).await? == 0 {
+            return Ok(0);
+        }
+        self.remove_observations_for_parents(&[memory_id.to_string()])
+            .await?;
+        self.erase_memory_projections_locked(&[memory_id.to_string()])
+            .await?;
         self.table.delete(&format!("id = '{id}'")).await?;
         self.memories_v5_table
             .delete(&format!("id = '{id}'"))
             .await?;
-        self.delete_chunks_for_memory(memory_id).await?;
-        self.delete_verbatim_for_memories(&[memory_id.to_string()])
+        self.delete_chunks_for_memories_locked(&[memory_id.to_string()])
+            .await?;
+        self.delete_verbatim_for_memories_locked(&[memory_id.to_string()])
             .await?;
         let after = self.table.count_rows(None).await?;
         Ok(before.saturating_sub(after))
@@ -3105,3 +3343,6 @@ fn validate_memory_chunk_vectors(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod observation_erasure_tests;

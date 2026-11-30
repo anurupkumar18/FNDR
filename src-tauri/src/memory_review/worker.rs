@@ -17,7 +17,9 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 
 use super::allows_memory_review_worker;
-use super::pipeline::{review_one_memory, MemoryReviewOutcome, ReviewProvider};
+use super::pipeline::{
+    review_one_memory_for_state, MemoryReviewOutcome, ReviewProvider, ReviewWriteMode,
+};
 #[cfg(test)]
 use super::queue::MemoryReviewJob;
 
@@ -42,6 +44,8 @@ pub enum DeferReason {
     PressureGate,
     InferenceUnavailable,
     Paused,
+    ModelBusy,
+    Disabled,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -51,22 +55,39 @@ pub struct MemoryReviewWorkerStatus {
     pub last_error_kind: Option<String>,
     pub worker_enabled: bool,
     pub pressure_blocked: bool,
+    pub configured_enabled: bool,
+    pub last_scan_at_ms: i64,
+    pub pending_in_last_scan: usize,
+    pub retry_in_last_scan: usize,
+    pub quarantined_in_last_scan: usize,
+    pub completed_in_last_scan: usize,
+    pub unchanged_in_last_scan: usize,
 }
 
 static LAST_REVIEW_AT_MS: AtomicI64 = AtomicI64::new(0);
 static LAST_ERROR_KIND: Mutex<Option<String>> = Mutex::new(None);
 
 pub fn status(state: &AppState) -> MemoryReviewWorkerStatus {
+    let configured_enabled = state.config.read().memory_review_enabled;
+    let scan = state.pending_memory_reviews.scan.lock().clone();
     let pressure_blocked = !state.is_paused.load(Ordering::Relaxed)
         && state.inference.read().is_some()
-        && !crate::system_resources::allows_graph_idle_commit(state);
+        && crate::system_resources::review_denial(state, false).is_some();
     MemoryReviewWorkerStatus {
         queue_depth: state.pending_memory_reviews.len(),
         last_review_at_ms: LAST_REVIEW_AT_MS.load(Ordering::Relaxed),
         last_error_kind: LAST_ERROR_KIND.lock().clone(),
-        worker_enabled: !state.is_paused.load(Ordering::Relaxed)
+        worker_enabled: configured_enabled
+            && !state.is_paused.load(Ordering::Relaxed)
             && state.inference.read().is_some(),
         pressure_blocked,
+        configured_enabled,
+        last_scan_at_ms: scan.at_ms,
+        pending_in_last_scan: scan.pending,
+        retry_in_last_scan: scan.retry,
+        quarantined_in_last_scan: scan.quarantined,
+        completed_in_last_scan: scan.completed,
+        unchanged_in_last_scan: scan.unchanged,
     }
 }
 
@@ -79,7 +100,11 @@ pub async fn tick_once(
     embedder: Option<&Embedder>,
     now_ms: i64,
 ) -> TickOutcome {
+    crate::system_resources::prepare_review_resources(state, false).await;
     if !allows_memory_review_worker(state) {
+        if !state.config.read().memory_review_enabled {
+            return TickOutcome::Deferred(DeferReason::Disabled);
+        }
         if state.is_paused.load(std::sync::atomic::Ordering::Relaxed) {
             set_last_error("paused");
             return TickOutcome::Deferred(DeferReason::Paused);
@@ -105,9 +130,22 @@ pub async fn tick_once(
     // Acquire the global model pipeline lock so capture and the worker never
     // talk to the LLM at the same time. The lock is released when this scope
     // ends — `_guard` makes that explicit.
-    let _guard = state.model_pipeline_lock.lock().await;
+    let Ok(_guard) = state.model_pipeline_lock.try_lock() else {
+        state.pending_memory_reviews.enqueue(job);
+        return TickOutcome::Deferred(DeferReason::ModelBusy);
+    };
 
-    match review_one_memory(store, provider, embedder, &job, now_ms).await {
+    match review_one_memory_for_state(
+        state,
+        store,
+        provider,
+        embedder,
+        &job,
+        now_ms,
+        ReviewWriteMode::ReviewedLocal,
+    )
+    .await
+    {
         Ok(outcome) => {
             match &outcome {
                 MemoryReviewOutcome::Reviewed { .. } => {
@@ -175,21 +213,29 @@ pub fn spawn(state: Arc<AppState>, interval: std::time::Duration) {
         // when the app is still loading models.
         tokio::time::sleep(std::time::Duration::from_secs(60)).await;
         let mut ticker = tokio::time::interval(interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             ticker.tick().await;
 
+            if state.pending_memory_reviews.len() == 0 {
+                continue;
+            }
+            crate::system_resources::prepare_review_resources(&state, false).await;
+            if !allows_memory_review_worker(&state) {
+                continue;
+            }
             let provider = match build_inference_review_provider(&state) {
                 Some(provider) => provider,
                 None => continue,
             };
-            let embedder = match Embedder::new() {
-                Ok(embedder) => Some(embedder),
+            let embedder = match crate::ipc::commands::common::shared_embedder() {
+                Ok(embedder) => embedder,
                 Err(err) => {
                     tracing::warn!(
                         err = %err,
                         "memory_review: embedder unavailable this tick; will retry"
                     );
-                    None
+                    continue;
                 }
             };
 
@@ -198,7 +244,7 @@ pub fn spawn(state: Arc<AppState>, interval: std::time::Duration) {
                 &state,
                 &state.store,
                 provider.as_ref(),
-                embedder.as_ref(),
+                Some(embedder),
                 now_ms,
             )
             .await;
@@ -281,6 +327,116 @@ mod tests {
             graph,
             None,
         ))
+    }
+
+    #[tokio::test]
+    async fn resource_pressure_cancels_active_review_without_publishing_or_spending_retry() {
+        struct PressureProvider(Arc<AppState>);
+        impl ReviewProvider for PressureProvider {
+            fn review<'a>(
+                &'a self,
+                _: &'a ReviewInput,
+            ) -> futures::future::BoxFuture<'a, Result<ReviewedMemory, String>> {
+                async move {
+                    self.0
+                        .graph_governor_battery_saver
+                        .store(true, Ordering::SeqCst);
+                    futures::future::pending().await
+                }
+                .boxed()
+            }
+        }
+        let state = build_state().await;
+        let mut row = crate::storage::MemoryRecord {
+            id: "pressure-review".into(),
+            app_name: "Notes".into(),
+            window_title: "Parser regression plan".into(),
+            clean_text: "Keep the existing parser tests.".into(),
+            memory_context: "Prior interpretation".into(),
+            raw_evidence: r#"{"source_kind":"ax"}"#.into(),
+            ..Default::default()
+        };
+        super::super::source::seed_test_source(&mut row);
+        state
+            .store
+            .add_batch_preserving_ids(&[row.clone()])
+            .await
+            .unwrap();
+        let job = MemoryReviewJob {
+            memory_id: row.id.clone(),
+            day_bucket: String::new(),
+            enqueued_at_ms: 1000,
+        };
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            review_one_memory_for_state(
+                &state,
+                &state.store,
+                &PressureProvider(state.clone()),
+                None,
+                &job,
+                1000,
+                ReviewWriteMode::ReviewedLocal,
+            ),
+        )
+        .await
+        .expect("resource cancellation is bounded")
+        .unwrap();
+        assert!(matches!(outcome, MemoryReviewOutcome::Skipped { .. }));
+        let current = state
+            .store
+            .get_memory_by_id(&row.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(current.memory_context, row.memory_context);
+        let work = super::super::jobs::read_work(&current).unwrap();
+        assert_eq!(work.state, super::super::jobs::WorkState::Retry);
+        assert_eq!(work.attempts, 0);
+        assert!(
+            serde_json::from_str::<serde_json::Value>(&current.raw_evidence)
+                .unwrap()
+                .get("review_history")
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_off_save_preserves_preference_tokens_and_policy_epoch() {
+        let state = build_state().await;
+        let token = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        state.pending_memory_reviews.bind_cancel(&token);
+        let stamp = state.privacy_policy.snapshot().unwrap();
+        assert!(
+            super::super::settings::set_enabled_with_save(&state, false, |_| Err(
+                "disk full".into()
+            ))
+            .is_err()
+        );
+        assert!(state.config.read().memory_review_enabled);
+        assert!(!token.load(Ordering::SeqCst));
+        assert_eq!(state.privacy_policy.snapshot().unwrap(), stamp);
+        super::super::settings::set_enabled_with_save(&state, false, |_| Ok(())).unwrap();
+        super::super::settings::set_enabled_with_save(&state, true, |_| Ok(())).unwrap();
+        assert!(
+            token.load(Ordering::SeqCst),
+            "Off then On must not revive in-flight review"
+        );
+        assert_eq!(state.privacy_policy.snapshot().unwrap(), stamp);
+    }
+
+    #[tokio::test]
+    async fn disabled_worker_keeps_queue_and_does_not_call_provider() {
+        let state = build_state().await;
+        state.config.write().memory_review_enabled = false;
+        state.pending_memory_reviews.enqueue(MemoryReviewJob {
+            memory_id: "pending".into(),
+            day_bucket: String::new(),
+            enqueued_at_ms: 1,
+        });
+        let result = tick_once(&state, &state.store, &AlwaysOkProvider, None, 2).await;
+        assert_eq!(result, TickOutcome::Deferred(DeferReason::Disabled));
+        assert_eq!(state.pending_memory_reviews.len(), 1);
     }
 
     #[tokio::test]

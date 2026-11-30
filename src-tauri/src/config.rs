@@ -797,6 +797,9 @@ pub struct Config {
     pub dedupe_threshold: u32,
     /// Force capture every N seconds even if duplicate
     pub forced_capture_interval: u64,
+    /// Allow bounded background review while this Mac is awake.
+    #[serde(default = "default_true")]
+    pub memory_review_enabled: bool,
     /// Days to retain records
     pub retention_days: u32,
     /// Days to keep imported rows (browser history, files, mail, and so on),
@@ -1390,6 +1393,7 @@ impl Default for Config {
             idle_fps: 0.2,
             dedupe_threshold: 5,
             forced_capture_interval: 60,
+            memory_review_enabled: true,
             retention_days: 7,
             import_retention_days: default_import_retention_days(),
             blocklist: vec![
@@ -1532,11 +1536,11 @@ impl Config {
     /// Save configuration to file
     pub fn save(&self) -> Result<(), Box<dyn std::error::Error>> {
         let config_path = Self::config_path()?;
-        if let Some(parent) = config_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
+        use std::io::Write;
         let content = toml::to_string_pretty(self)?;
-        std::fs::write(&config_path, content)?;
+        atomic_save_with(&config_path, content.as_bytes(), |file, bytes| {
+            file.write_all(bytes)
+        })?;
         Ok(())
     }
 
@@ -1545,6 +1549,43 @@ impl Config {
             .ok_or("Could not determine config directory")?;
         Ok(dirs.config_dir().join("config.toml"))
     }
+}
+
+/// Commit only after a complete, synced temporary file exists on the same
+/// filesystem. Errors before rename leave the previous configuration intact.
+/// Nothing fallible follows rename: callers can then commit the live config.
+fn atomic_save_with(
+    path: &std::path::Path,
+    bytes: &[u8],
+    write: impl FnOnce(&mut std::fs::File, &[u8]) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let destination = match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_symlink() => std::fs::canonicalize(path)?,
+        Ok(_) => path.to_path_buf(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => path.to_path_buf(),
+        Err(error) => return Err(error),
+    };
+    let parent = destination.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Config has no parent directory",
+        )
+    })?;
+    std::fs::create_dir_all(parent)?;
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+    match std::fs::metadata(&destination) {
+        Ok(metadata) => temporary
+            .as_file()
+            .set_permissions(metadata.permissions())?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    write(temporary.as_file_mut(), bytes)?;
+    temporary.as_file().sync_all()?;
+    temporary
+        .persist(&destination)
+        .map_err(|error| error.error)?;
+    Ok(())
 }
 
 fn dedupe_trimmed(values: Vec<String>) -> Vec<String> {
@@ -1591,6 +1632,112 @@ pub fn fndr_app_data_dir<R: tauri::Runtime>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn atomic_save_failure_keeps_disk_live_config_and_policy() {
+        use std::io::Write;
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("config.toml");
+        let original = Config::default();
+        let bytes = toml::to_string_pretty(&original).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        let live = parking_lot::RwLock::new(original);
+        let policy = crate::privacy::policy::PolicyRuntime::default();
+        let stamp = policy.snapshot().unwrap();
+        let result = crate::privacy::update_policy_config(
+            &live,
+            &policy,
+            |next| {
+                next.verbatim.enabled = false;
+                true
+            },
+            |next| {
+                atomic_save_with(
+                    &path,
+                    toml::to_string_pretty(next).unwrap().as_bytes(),
+                    |file, data| {
+                        file.write_all(&data[..data.len() / 2])?;
+                        Err(std::io::Error::other("injected partial write"))
+                    },
+                )
+                .map_err(|error| error.to_string())
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), bytes);
+        assert!(live.read().verbatim.enabled);
+        assert!(policy.is_current(&stamp));
+        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn atomic_save_replaces_complete_config_and_preserves_permissions() {
+        use std::io::Write;
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("config.toml");
+        std::fs::write(&path, "old").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        }
+        let mut next = Config::default();
+        next.memory_review_enabled = false;
+        let bytes = toml::to_string_pretty(&next).unwrap();
+        atomic_save_with(&path, bytes.as_bytes(), |file, data| file.write_all(data)).unwrap();
+        let saved: Config = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(!saved.memory_review_enabled);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o640
+            );
+        }
+        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_save_preserves_existing_symlink_and_fails_for_dangling_link() {
+        use std::io::Write;
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("actual.toml");
+        let link = temp.path().join("config.toml");
+        std::fs::write(&target, "old").unwrap();
+        symlink(&target, &link).unwrap();
+        atomic_save_with(&link, b"complete", |file, data| file.write_all(data)).unwrap();
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert_eq!(std::fs::read(&target).unwrap(), b"complete");
+        std::fs::remove_file(&target).unwrap();
+        assert!(atomic_save_with(&link, b"no", |file, data| file.write_all(data)).is_err());
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn memory_review_preference_defaults_on_and_round_trips_off() {
+        let mut config = Config::default();
+        let old = toml::to_string(&config)
+            .unwrap()
+            .lines()
+            .filter(|line| !line.starts_with("memory_review_enabled"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            toml::from_str::<Config>(&old)
+                .unwrap()
+                .memory_review_enabled
+        );
+        config.memory_review_enabled = false;
+        let saved = toml::to_string(&config).unwrap();
+        assert!(
+            !toml::from_str::<Config>(&saved)
+                .unwrap()
+                .memory_review_enabled
+        );
+    }
 
     #[test]
     fn default_config_validates() {

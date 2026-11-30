@@ -765,7 +765,7 @@ function App() {
                                 }}
                                 evalUi={EVAL_UI}
                             />
-                            {!EVAL_UI && <FilesResults query={query} opened={filesOpened} />}
+                            {!EVAL_UI && <FilesResults query={query} opened={filesOpened} timeFilter={timeFilter} appFilter={appFilter} />}
                         </section>
                     </div>
                 )}

@@ -168,6 +168,12 @@ describe("Timeline", () => {
         expect(screen.getByRole("button", { name: "Open source" })).toBeInTheDocument();
     });
 
+    it("labels an old file target as the current file", () => {
+        render(<Timeline results={[{ ...sample, reopen_target: "file:///synthetic/paper.pdf" }]} isLoading={false} query="paper" selectedResultId={null} onSelectResult={vi.fn()} />);
+        expect(screen.getByRole("button", { name: "Open current file" })).toBeInTheDocument();
+        expect(screen.getByText("The current file may differ from the captured source.")).toBeInTheDocument();
+    });
+
     it("uses a real, named button to select a result instead of nesting controls in a button", () => {
         const onSelectResult = vi.fn();
         render(

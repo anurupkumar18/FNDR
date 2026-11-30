@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
-import { filesClip, filesPassage, filesPreview, filesReveal, type FileHit } from "@/shared/ipc/files";
+import { filesClip, filesPassage, filesPreview, filesReveal, type FileHit, type FilesPolicyStamp } from "@/shared/ipc/files";
+import { listen } from "@tauri-apps/api/event";
 import {
     clock,
     excerptParts,
@@ -35,6 +36,8 @@ interface FileResultProps {
 /** One found file: its name, kind and place, the words that matched, where it lives. */
 export function FileResult({ hit, id, selected, weaker, thumbnail, onSelect, onOpen, className }: FileResultProps) {
     const place = hitPlace(hit);
+    const [failedThumbnail, setFailedThumbnail] = useState<string | null>(null);
+    const usableThumbnail = thumbnail && thumbnail !== failedThumbnail ? thumbnail : undefined;
     return (
         <button
             id={id}
@@ -44,13 +47,13 @@ export function FileResult({ hit, id, selected, weaker, thumbnail, onSelect, onO
             data-selected={selected}
             data-weaker={weaker || undefined}
             className={`file-result ${className ?? ""}`}
-            data-thumbnail={thumbnail !== undefined || undefined}
+            data-thumbnail={usableThumbnail !== undefined || undefined}
             onMouseEnter={onSelect}
             onClick={onOpen}
-            {...dragOutHandlers(hit.path, thumbnail)}
+            {...dragOutHandlers(hit.path, usableThumbnail)}
         >
-            {thumbnail !== undefined && (
-                <img className="file-result-thumbnail" src={thumbnail} alt="" aria-hidden draggable={false} />
+            {usableThumbnail !== undefined && (
+                <img className="file-result-thumbnail" src={usableThumbnail} alt="" aria-hidden draggable={false} onError={() => setFailedThumbnail(usableThumbnail)} />
             )}
             <span className="file-result-title">
                 <span className="file-result-kind" data-kind={hit.kind}>
@@ -60,12 +63,13 @@ export function FileResult({ hit, id, selected, weaker, thumbnail, onSelect, onO
                 {place && <span className="file-result-place">{place}</span>}
             </span>
             {hit.excerpt && (
-                <span className="file-result-excerpt">
+                <span className="file-result-excerpt">Indexed passage:{" "}
                     {excerptParts(hit.excerpt).map((part, index) =>
                         part.marked ? <mark key={index}>{part.text}</mark> : <span key={index}>{part.text}</span>,
                     )}
                 </span>
             )}
+            {hit.observed_path_at_ms != null && <span className="file-result-folder">Indexed file result. This path was observed {new Date(hit.observed_path_at_ms).toLocaleDateString()}; the file may have changed.</span>}
             <span className="file-result-folder">{fileFolder(hit.path)}</span>
         </button>
     );
@@ -85,34 +89,77 @@ function marked(text: string, words: string[]) {
  * Finder) and why it is here.
  */
 export function FilePreview({ hit, query = "", onClose }: { hit: FileHit; query?: string; onClose: () => void }) {
-    const [image, setImage] = useState<string | null>(null);
+    const [imageResult, setImageResult] = useState<{ hit: FileHit; value: string } | null>(null);
+    const image = imageResult?.hit === hit ? imageResult.value : null;
     const [failed, setFailed] = useState(false);
-    const [passage, setPassage] = useState<string | null>(null);
-    const [clip, setClip] = useState<string | null>(null);
+    const [passageResult, setPassageResult] = useState<{ hit: FileHit; text: string } | null>(null);
+    const passage = passageResult?.hit === hit ? passageResult.text : null;
+    const [passageUnavailable, setPassageUnavailable] = useState(false);
+    const [clipResult, setClipResult] = useState<{ hit: FileHit; value: string } | null>(null);
+    const clip = clipResult?.hit === hit ? clipResult.value : null;
     const [clipState, setClipState] = useState<"idle" | "loading" | "failed">("idle");
+    const [policyReadyFor, setPolicyReadyFor] = useState<FileHit | null>(null);
+    const policyReady = policyReadyFor === hit;
+    const policySerial = useRef(0);
+    const policyWatermark = useRef<FilesPolicyStamp | null>(null);
     const moment = hitMoment(hit);
     const playable = (hit.kind === "audio" || hit.kind === "video") && moment !== undefined;
     const textual = hit.kind === "code" || hit.kind === "doc" || hit.kind === "pdf";
 
     useEffect(() => {
         let live = true;
-        setImage(null);
+        let unlisteners: (() => void)[] = [];
+        policyWatermark.current = null;
+        const serial = ++policySerial.current;
+        const valid = (stamp?: FilesPolicyStamp) => {
+            const newest = policyWatermark.current;
+            if (!live || policySerial.current !== serial || !stamp || (newest && (stamp.session !== newest.session || stamp.generation < newest.generation))) return false;
+            policyWatermark.current = stamp;
+            return true;
+        };
+        setImageResult(null);
         setFailed(false);
-        setClip(null);
+        setClipResult(null);
         setClipState("idle");
-        setPassage(null);
-        if (hasPreview(hit.kind)) {
-            filesPreview(hit.path, hit.kind, hitPage(hit), moment)
-                .then((url) => live && setImage(url))
-                .catch(() => live && setFailed(true));
-        }
-        if (textual) {
-            filesPassage(hit.path, hit.segment_id)
-                .then((text) => live && setPassage(text))
-                .catch(() => undefined);
-        }
+        setPassageResult(null);
+        setPassageUnavailable(false);
+        setPolicyReadyFor(null);
+        const clearSource = () => {
+            ++policySerial.current;
+            setImageResult(null);
+            setClipResult(null);
+            setPassageResult(null);
+            setPassageUnavailable(true);
+            setPolicyReadyFor(null);
+        };
+        void Promise.resolve().then(() => Promise.all([listen<FilesPolicyStamp>("privacy-policy-changed", (event) => {
+            const previous = policyWatermark.current;
+            if (previous && previous.session === event.payload.session && event.payload.generation <= previous.generation) return;
+            policyWatermark.current = event.payload;
+            clearSource();
+        }), listen("files://source-changed", clearSource)])).then((unsubscribes) => {
+            if (!live) { unsubscribes.forEach((unsubscribe) => unsubscribe()); return; }
+            unlisteners = unsubscribes;
+            if (policySerial.current !== serial) return;
+            setPolicyReadyFor(hit);
+            if (hasPreview(hit.kind)) {
+                void filesPreview(hit.path, hit.kind, hitPage(hit), moment)
+                    .then((result) => { if (valid(result.policy_stamp)) setImageResult({ hit, value: result.value }); })
+                    .catch(() => { if (live) setFailed(true); });
+            }
+            if (textual) {
+                void filesPassage(hit.path, hit.segment_id, hit.provenance)
+                    .then((result) => {
+                        if (!valid(result.policy_stamp)) return;
+                        setPassageResult(result.text === null ? null : { hit, text: result.text });
+                        setPassageUnavailable(result.text === null);
+                    }).catch(() => { if (live) setPassageUnavailable(true); });
+            }
+        }).catch(() => { if (live) { setFailed(true); setPassageUnavailable(true); } });
         return () => {
             live = false;
+            ++policySerial.current;
+            unlisteners.forEach((unsubscribe) => unsubscribe());
         };
     }, [hit]);
 
@@ -120,13 +167,17 @@ export function FilePreview({ hit, query = "", onClose }: { hit: FileHit; query?
     const shown = useRef(hit);
     shown.current = hit;
     const play = () => {
-        if (moment === undefined) return;
+        if (moment === undefined || !policyReady) return;
         const asked = hit;
+        const serial = policySerial.current;
         setClipState("loading");
         filesClip(hit.path, hit.kind, moment)
-            .then((url) => {
-                if (shown.current !== asked) return;
-                setClip(url);
+            .then((result) => {
+                const stamp = result.policy_stamp;
+                const newest = policyWatermark.current;
+                if (shown.current !== asked || policySerial.current !== serial || !stamp || (newest && (stamp.session !== newest.session || stamp.generation < newest.generation))) return;
+                policyWatermark.current = stamp;
+                setClipResult({ hit: asked, value: result.value });
                 setClipState("idle");
             })
             .catch(() => shown.current === asked && setClipState("failed"));
@@ -161,7 +212,7 @@ export function FilePreview({ hit, query = "", onClose }: { hit: FileHit; query?
                             <audio className="file-preview-media" src={clip} controls autoPlay />
                         )
                     ) : (
-                        <button type="button" className="file-preview-button" onClick={play} disabled={clipState === "loading"}>
+                        <button type="button" className="file-preview-button" onClick={play} disabled={clipState === "loading" || !policyReady}>
                             {clipState === "loading" ? "Getting it ready…" : `Play from ${clock(moment)}`}
                         </button>
                     )}
@@ -169,6 +220,7 @@ export function FilePreview({ hit, query = "", onClose }: { hit: FileHit; query?
                     {clipState === "failed" && <span className="file-preview-span">It won’t play here. Open the file instead.</span>}
                 </div>
             )}
+            {passage && <span className="file-preview-span">Indexed passage</span>}
             {passage && firstLine !== null ? (
                 <pre className="file-preview-code" aria-label="The lines that matched">
                     {passage.split("\n").map((line, index) => (
@@ -182,7 +234,10 @@ export function FilePreview({ hit, query = "", onClose }: { hit: FileHit; query?
             ) : passage ? (
                 <p className="file-preview-text">{marked(passage, words)}</p>
             ) : null}
-            {failed && !passage && !playable && (
+            {textual && passageUnavailable && (
+                <p className="file-preview-text">This passage is no longer available. Search again for the current file.</p>
+            )}
+            {failed && !passage && !playable && !textual && (
                 <p className="file-preview-text">
                     {hit.excerpt ? excerptParts(hit.excerpt).map((part) => part.text).join("") : "No preview for this file."}
                 </p>
@@ -198,7 +253,7 @@ export function FilePreview({ hit, query = "", onClose }: { hit: FileHit; query?
                 </button>
                 <span>{fileDetails(hit)}</span>
                 <span className="file-preview-why">{matchReason(hit)}</span>
-                {hit.excerpt && hit.kind !== "code" && !passage && (
+                {hit.excerpt && !textual && !passage && (
                     <span className="file-preview-excerpt">
                         {excerptParts(hit.excerpt).map((part, index) =>
                             part.marked ? <mark key={index}>{part.text}</mark> : <span key={index}>{part.text}</span>,

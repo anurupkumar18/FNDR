@@ -40,11 +40,11 @@ pub async fn control(
             app_state
                 .set_user_capture_paused(false)
                 .map_err(CompanionError::Internal)?;
-            app_state.is_incognito.store(false, Ordering::SeqCst);
+            app_state.set_incognito(false);
             tracing::info!(reason, "Mobile companion resumed capture");
         }
         CaptureAction::Incognito => {
-            app_state.is_incognito.store(true, Ordering::SeqCst);
+            app_state.set_incognito(true);
             if let Some(app_handle) = app_state.app_handle.read().clone() {
                 crate::ipc::commands::cancel_screen_guide_for_private_mode(&app_handle);
                 crate::voice::cancel_for_private_mode(&app_handle);

@@ -189,6 +189,7 @@ export function Timeline({
                                     {result.reopen_target ? (
                                         <OpenSourceButton
                                             memoryId={result.id}
+                                            label={result.reopen_target.startsWith("file://") ? "Open current file" : "Open source"}
                                             className="timeline-open-source"
                                         />
                                     ) : null}
@@ -229,6 +230,9 @@ export function Timeline({
                                 </h3>
                             )}
                             {showPrimaryText && <p className="result-primary">{primaryText}</p>}
+                            {result.reopen_target?.startsWith("file://") && (
+                                <p className="result-primary">The current file may differ from the captured source.</p>
+                            )}
                             <InsightLayers card={result} evalUi={evalUi} />
                             <div
                                 className="result-context-chips"

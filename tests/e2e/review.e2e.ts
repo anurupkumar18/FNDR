@@ -7,7 +7,7 @@ test("reviews a day, week, and month from one destination", async ({ page }, inf
     for (const period of ["day", "week", "month"]) {
         await page.getByRole("button", { name: period[0].toUpperCase() + period.slice(1), exact: true }).click();
         await page.getByRole("button", { name: `Generate ${period} review` }).click();
-        if (period === "day") await expect(page.getByRole("heading", { name: /Summary for/ })).toBeVisible();
+        if (period === "day") await expect(page.getByRole("region", { name: "Your day", exact: true })).toBeVisible();
         else await expect(page.getByText(`${period.toUpperCase()} OVERVIEW`).first()).toBeVisible();
         await page.screenshot({ path: info.outputPath(`${period}.png`), fullPage: true });
         await page.getByRole("button", { name: /Back to review selection/ }).click();

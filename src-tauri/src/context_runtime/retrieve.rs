@@ -6,7 +6,7 @@
 use crate::context_runtime::query_filters::parse_query_filters;
 use crate::context_runtime::query_plan::Route;
 use crate::context_runtime::retrieval_routes::memory_record_to_search_result;
-use crate::context_runtime::{retrieve_fused, FusedRetrieval};
+use crate::context_runtime::FusedRetrieval;
 use crate::search::memory_cards::{build_fallback_card, MemoryCard};
 use crate::search::{normalize_text, QueryContext};
 use crate::storage::{MemoryRecord, SearchResult, Store};
@@ -105,6 +105,18 @@ pub(crate) fn memory_is_visible(record: &MemoryRecord, blocklist: &[String]) -> 
 }
 
 /// Current access policy, without quality gating, for explicit diagnostics.
+fn targets_are_permitted(
+    projection: &crate::storage::schema::TargetPolicyProjection,
+    blocklist: &[String],
+) -> bool {
+    let Some(Ok(targets)) = &projection.0 else {
+        return false;
+    };
+    targets
+        .iter()
+        .all(|target| crate::capture::observed_targets::observation_permitted(target, blocklist))
+}
+
 pub(crate) fn memory_is_permitted(record: &MemoryRecord, blocklist: &[String]) -> bool {
     // Notes are admitted against title, body and project; later rules must
     // apply to those same retained fields when following their links.
@@ -116,7 +128,10 @@ pub(crate) fn memory_is_permitted(record: &MemoryRecord, blocklist: &[String]) -
     } else {
         record.window_title.clone()
     };
-    !record.is_soft_deleted
+    targets_are_permitted(
+        &crate::storage::schema::TargetPolicyProjection::from_raw(&record.raw_evidence),
+        blocklist,
+    ) && !record.is_soft_deleted
         && !crate::privacy::Blocklist::is_internal_app(
             &record.app_name,
             record.bundle_id.as_deref(),
@@ -141,7 +156,8 @@ pub(crate) fn result_is_permitted(result: &SearchResult, blocklist: &[String]) -
     } else {
         result.window_title.clone()
     };
-    !result.is_soft_deleted
+    targets_are_permitted(&result.target_policy, blocklist)
+        && !result.is_soft_deleted
         && !crate::privacy::Blocklist::is_internal_app(
             &result.app_name,
             result.bundle_id.as_deref(),
@@ -167,10 +183,10 @@ pub async fn memory_source_statements(
         return Ok(Vec::new());
     };
     let blocklist = state.config.read().blocklist.clone();
-    if !memory_is_visible(&record, &blocklist) {
+    if record.id != memory_id || !memory_is_visible(&record, &blocklist) {
         return Ok(Vec::new());
     }
-    Ok(crate::context_runtime::evidence_pack::source_statements_for_record(&record))
+    Ok(crate::context_runtime::evidence_pack::source_statements_for_record(&record, &blocklist))
 }
 
 /// Resolve persisted peer links before considering similar context. Links are
@@ -422,37 +438,26 @@ pub(crate) async fn retrieve_with_fused(
     state: &AppState,
     request: &RetrieveRequest,
 ) -> (RetrieveResult, FusedRetrieval) {
+    retrieve_with_fused_controlled(state, request, None).await
+}
+
+pub(crate) async fn retrieve_with_fused_controlled(
+    state: &AppState,
+    request: &RetrieveRequest,
+    control: Option<&crate::inference::InferenceRunControl>,
+) -> (RetrieveResult, FusedRetrieval) {
     let limit = request.limit.max(1);
     let (filters, words_without_phrases) = read_filters(state, request).await;
-    let mut retrieval = retrieve_fused(
+    let retrieval = super::retrieve_fused_controlled(
         state,
         &filters.query,
         limit,
         filters.time.as_deref(),
         filters.app.as_deref(),
+        control,
     )
     .await;
-    let parsed_filter = (request.time.is_none() && filters.time.is_some())
-        || (request.app.is_none() && filters.app.is_some());
-    let filters = if retrieval.fused.is_empty() && parsed_filter {
-        // A phrase we read as a filter matched nothing: search everything
-        // with the words as typed rather than show an empty page.
-        retrieval = retrieve_fused(
-            state,
-            &request.query,
-            limit,
-            request.time.as_deref(),
-            request.app.as_deref(),
-        )
-        .await;
-        RetrieveFilters {
-            query: request.query.clone(),
-            time: request.time.clone(),
-            app: request.app.clone(),
-        }
-    } else {
-        filters
-    };
+
     let keyword_texts = retrieval
         .route_hits
         .iter()
@@ -655,6 +660,80 @@ mod tests {
     }
 
     #[test]
+    fn empty_time_filter_does_not_return_a_matching_older_memory() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let state = source_statement_test_state(dir.path());
+        let mut record = source_statement_record("older-release");
+        record.timestamp = chrono::Utc::now().timestamp_millis() - 7 * 24 * 60 * 60 * 1000;
+        runtime
+            .block_on(state.store.add_batch_preserving_ids(&[record]))
+            .unwrap();
+        let unfiltered = runtime
+            .block_on(retrieve(
+                &state,
+                &RetrieveRequest {
+                    query: "deployment checklist".into(),
+                    limit: 10,
+                    ..Default::default()
+                },
+            ))
+            .unwrap();
+        assert!(unfiltered
+            .hits
+            .iter()
+            .any(|hit| hit.memory_id == "older-release"));
+        let yesterday = runtime
+            .block_on(retrieve(
+                &state,
+                &RetrieveRequest {
+                    query: "deployment checklist I saw yesterday".into(),
+                    limit: 10,
+                    ..Default::default()
+                },
+            ))
+            .unwrap();
+        assert!(yesterday.filters.time.is_some());
+        assert!(
+            yesterday.hits.is_empty(),
+            "an empty time window must not broaden to older memories"
+        );
+    }
+
+    #[test]
+    fn parsed_app_filter_never_broadens_to_another_app() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let state = source_statement_test_state(dir.path());
+        let editor = source_statement_record("editor-release");
+        let mut browser = source_statement_record("browser-unrelated");
+        browser.app_name = "Chrome".into();
+        browser.window_title = "Grocery shopping".into();
+        browser.clean_text = "Vegetables and bread for dinner.".into();
+        browser.text = browser.clean_text.clone();
+        browser.snippet = browser.clean_text.clone();
+        browser.memory_context = browser.clean_text.clone();
+        runtime
+            .block_on(state.store.add_batch_preserving_ids(&[editor, browser]))
+            .unwrap();
+        let filtered = runtime
+            .block_on(retrieve(
+                &state,
+                &RetrieveRequest {
+                    query: "deployment checklist in Chrome".into(),
+                    limit: 10,
+                    ..Default::default()
+                },
+            ))
+            .unwrap();
+        assert_eq!(filtered.filters.app.as_deref(), Some("Chrome"));
+        assert!(filtered
+            .hits
+            .iter()
+            .all(|hit| hit.memory_id != "editor-release"));
+    }
+
+    #[test]
     fn search_rows_authorize_nested_links_without_changing_rank_or_storage() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let dir = tempfile::tempdir().unwrap();
@@ -771,30 +850,31 @@ mod tests {
     }
 
     #[test]
-    fn selected_source_statements_resolve_aliases_and_preserve_snapshot_citations() {
+    fn selected_source_statements_reject_unbound_merged_aliases() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let state = source_statement_test_state(dir.path());
-        let mut record = source_statement_record("survivor");
-        record.consolidated_from = vec!["earlier-frame".into()];
+        let mut merged = source_statement_record("survivor");
+        merged.consolidated_from = vec!["earlier-frame".into()];
+        let mut standalone = source_statement_record("standalone");
+        let mut raw: serde_json::Value = serde_json::from_str(&standalone.raw_evidence).unwrap();
+        raw.as_object_mut()
+            .unwrap()
+            .remove("source_evidence_history");
+        standalone.raw_evidence = raw.to_string();
         runtime
-            .block_on(state.store.add_batch_preserving_ids(&[record]))
+            .block_on(state.store.add_batch_preserving_ids(&[merged, standalone]))
             .unwrap();
-        let statements = runtime
+        assert!(runtime
             .block_on(memory_source_statements(&state, "earlier-frame"))
+            .unwrap()
+            .is_empty());
+        let statements = runtime
+            .block_on(memory_source_statements(&state, "standalone"))
             .unwrap();
-        assert_eq!(statements.len(), 2);
-        assert!(statements.iter().all(|s| s.memory_ids == ["survivor"]));
-        assert!(statements
-            .iter()
-            .any(|s| s.quote == "Check the release evidence."
-                && s.line == 3
-                && s.source_sha256 == "a".repeat(64)));
-        assert!(statements
-            .iter()
-            .any(|s| s.quote == "We discussed a possible rollback."
-                && s.line == 1
-                && s.source_sha256 == "b".repeat(64)));
+        assert_eq!(statements.len(), 1);
+        assert_eq!(statements[0].quote, "Check the release evidence.");
+        assert_eq!(statements[0].source_sha256, "a".repeat(64));
     }
 
     #[test]
@@ -962,6 +1042,7 @@ mod tests {
             app_name: app.to_string(),
             window_title: title.to_string(),
             url: url.map(str::to_string),
+            target_policy: crate::storage::schema::TargetPolicyProjection::from_raw("{}"),
             ..Default::default()
         };
         let blocklist = ["Messages".to_string(), "bank.example.com".to_string()];
@@ -983,6 +1064,32 @@ mod tests {
     }
 
     #[test]
+    fn observed_targets_are_checked_without_serializing_private_paths() {
+        let raw = serde_json::json!({"observed_targets": [{"version":1,"observation_id":"00000000-0000-4000-8000-000000000001","observed_at_ms":100,"acquisition":"ax_document","app_name":"Preview","target":{"kind":"file_path","value":"/private/project/paper.pdf","policy_path":"/private/project/paper.pdf"}}]}).to_string();
+        let record = MemoryRecord {
+            app_name: "Preview".into(),
+            window_title: "Paper".into(),
+            raw_evidence: raw,
+            ..Default::default()
+        };
+        let result = memory_record_to_search_result(&record, 1.0);
+        assert!(memory_is_permitted(&record, &[]));
+        assert!(!memory_is_permitted(&record, &["private/project".into()]));
+        assert!(!result_is_permitted(&result, &["private/project".into()]));
+        assert!(!serde_json::to_string(&result)
+            .unwrap()
+            .contains("/private/project/paper.pdf"));
+        let decoded: SearchResult =
+            serde_json::from_str(&serde_json::to_string(&result).unwrap()).unwrap();
+        assert!(!result_is_permitted(&decoded, &[]));
+        let malformed = MemoryRecord {
+            raw_evidence: r#"{"observed_targets":[{"version":99}]}"#.into(),
+            ..record
+        };
+        assert!(!memory_is_permitted(&malformed, &[]));
+    }
+
+    #[test]
     fn imported_leaf_body_is_checked_against_the_current_blocklist() {
         let blocklist = ["private project".to_string()];
         let record = MemoryRecord {
@@ -997,6 +1104,9 @@ mod tests {
             app_name: record.app_name.clone(),
             window_title: record.window_title.clone(),
             clean_text: record.clean_text.clone(),
+            target_policy: crate::storage::schema::TargetPolicyProjection::from_raw(
+                &record.raw_evidence,
+            ),
             ..Default::default()
         };
         assert!(!memory_is_permitted(&record, &blocklist));

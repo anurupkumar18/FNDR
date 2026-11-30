@@ -265,6 +265,7 @@ fn main() {
                             continue;
                         };
 
+                        let mutation = retention_state.begin_privacy_mutation();
                         let mut failed = false;
                         if config.retention_days > 0 {
                             match retention_state
@@ -308,6 +309,7 @@ fn main() {
                                 tracing::warn!("Periodic Lance compaction failed: {err}");
                             }
                         }
+                        mutation.finish();
                         drop(frame_guard);
                         tokio::time::sleep(if failed {
                             RETENTION_RETRY_INTERVAL
@@ -842,6 +844,9 @@ fn main() {
             // FNDR agentic-graph-rag namespace (Phase 4)
             ipc::commands::retrieval::fndr_search,
             ipc::commands::retrieval::fndr_answer,
+            ipc::commands::retrieval::fndr_answer_register,
+            ipc::commands::retrieval::fndr_answer_run,
+            ipc::commands::retrieval::fndr_answer_stop,
             ipc::commands::retrieval::fndr_build_context_pack,
             ipc::commands::retrieval::fndr_get_related_memories,
             ipc::commands::retrieval::fndr_get_memory_source_statements,
@@ -851,6 +856,8 @@ fn main() {
             ipc::commands::get_fun_greeting,
             ipc::commands::get_status,
             ipc::commands::get_memory_review_status,
+            ipc::commands::set_memory_review_enabled,
+            ipc::commands::retry_memory_reviews,
             ipc::commands::run_daily_memory_review_cmd,
             ipc::commands::backfill_memory_review,
             // MCP
@@ -1185,6 +1192,11 @@ fn main() {
         .build(tauri::generate_context!())
         .expect("error while running tauri application");
     app.run(|app_handle, event| {
+        // ExitRequested may be prevented. Only final exit closes model admission
+        // permanently and joins every live owner before native process teardown.
+        if matches!(event, tauri::RunEvent::Exit) {
+            fndr_lib::inference::shutdown_local_models();
+        }
         if matches!(
             event,
             tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit

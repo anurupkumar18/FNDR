@@ -36,6 +36,7 @@ pub mod memory_insight;
 pub mod memory_journey;
 pub mod memory_quality;
 pub mod memory_review;
+pub(crate) mod model_admission;
 pub mod models;
 pub mod notify;
 pub mod ocr;
@@ -396,6 +397,7 @@ pub struct AppState {
     #[cfg(debug_assertions)]
     pub memory_journey: Arc<memory_journey::MemoryJourneyRecorder>,
     pub config: RwLock<Config>,
+    pub privacy_policy: privacy::policy::PolicyRuntime,
     pub store: Arc<Store>,
     pub state_store: Arc<StateStore>,
     pub graph: GraphStore,
@@ -500,6 +502,7 @@ impl AppState {
             #[cfg(debug_assertions)]
             memory_journey,
             config: RwLock::new(config),
+            privacy_policy: privacy::policy::PolicyRuntime::default(),
             store,
             state_store,
             graph,
@@ -532,6 +535,48 @@ impl AppState {
             pending_memory_reviews: memory_review::MemoryReviewQueue::new(),
             low_confidence_graph_candidates: Mutex::new(Vec::new()),
             graph_governor_battery_saver: AtomicBool::new(false),
+        }
+    }
+
+    pub(crate) fn update_privacy_config(
+        &self,
+        update: impl FnOnce(&mut Config) -> bool,
+    ) -> Result<(), String> {
+        let changed =
+            privacy::update_policy_config(&self.config, &self.privacy_policy, update, |next| {
+                next.save().map_err(|error| error.to_string())
+            })?;
+        if let Some(stamp) = changed {
+            self.emit_privacy_policy_changed(stamp);
+        }
+        Ok(())
+    }
+
+    /// All production private-mode transitions use the publication gate.
+    pub fn set_incognito(&self, enabled: bool) -> bool {
+        let changed = self
+            .privacy_policy
+            .commit(|| self.is_incognito.swap(enabled, Ordering::SeqCst) != enabled);
+        if let Some(stamp) = changed {
+            self.emit_privacy_policy_changed(stamp);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn emit_privacy_policy_changed(&self, stamp: privacy::policy::PolicyStamp) {
+        if let Some(handle) = self.app_handle.read().clone() {
+            let _ = tauri::Emitter::emit(&handle, "privacy-policy-changed", stamp);
+        }
+    }
+
+    pub fn begin_privacy_mutation(&self) -> PrivacyMutation<'_> {
+        let guard = self.privacy_policy.begin_destructive();
+        self.emit_privacy_policy_changed(self.privacy_policy.current_stamp());
+        PrivacyMutation {
+            state: self,
+            guard: Some(guard),
         }
     }
 
@@ -623,6 +668,7 @@ impl AppState {
     /// relaunch preference.
     pub fn pause(&self) {
         self.is_paused.store(true, Ordering::SeqCst);
+        self.pending_memory_reviews.cancel_active();
         tracing::info!("Capture paused");
     }
 
@@ -647,6 +693,7 @@ impl AppState {
         if paused {
             self.user_capture_paused.store(true, Ordering::SeqCst);
             self.is_paused.store(true, Ordering::SeqCst);
+            self.pending_memory_reviews.cancel_active();
         }
 
         self.state_store
@@ -756,6 +803,35 @@ impl AppState {
         let engine = Arc::new(engine);
         *self.inference.write() = Some(engine.clone());
         Ok(Some(engine))
+    }
+}
+
+/// Owns a destructive operation's privacy fence without holding a lock.
+/// Call finish after the operation settles, including an ordinary error.
+/// Cancellation/panic leaves the session fail-closed because store I/O may live on.
+#[must_use]
+pub struct PrivacyMutation<'a> {
+    state: &'a AppState,
+    guard: Option<privacy::policy::DestructiveMutation<'a>>,
+}
+
+impl PrivacyMutation<'_> {
+    pub fn finish(mut self) {
+        if let Some(guard) = self.guard.take() {
+            guard.finish();
+            self.state
+                .emit_privacy_policy_changed(self.state.privacy_policy.current_stamp());
+        }
+    }
+}
+
+impl Drop for PrivacyMutation<'_> {
+    fn drop(&mut self) {
+        if let Some(guard) = self.guard.take() {
+            drop(guard);
+            self.state
+                .emit_privacy_policy_changed(self.state.privacy_policy.current_stamp());
+        }
     }
 }
 

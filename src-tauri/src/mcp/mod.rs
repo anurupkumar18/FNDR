@@ -1983,7 +1983,7 @@ fn tools_list_result() -> Value {
             },
             {
                 "name": "memory.graph_context",
-                "description": "Insight Lance graph context: top project nodes, high-confidence edges, conflicts, optional wiki stub, and optional BFS neighborhood from `start_node_id` (UUID). For current memory-backed legacy nodes, use `memory.graph_query`.",
+                "description": "Return a neighborhood of currently permitted native Memory, URL, and Session associations from `start_node_id` (UUID). Semantic graph coverage is incomplete; project-scoped associations are unavailable. For current memory-backed legacy nodes, use `memory.graph_query`.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -3193,10 +3193,13 @@ async fn run_memory_source_evidence(
             "added_by": memory.added_by(),
         });
         if args.include_raw {
+            let raw_evidence = crate::memory_review::redact_review_history(&memory.raw_evidence)
+                .map(|value| value.to_string())
+                .unwrap_or_default();
             row["raw"] = json!({
                 "text": trim_chars(&memory.text, 1200),
                 "clean_text": trim_chars(&memory.clean_text, 1200),
-                "raw_evidence": trim_chars(&memory.raw_evidence, 1500),
+                "raw_evidence": trim_chars(&raw_evidence, 1500),
             });
         }
         memories.push(row);
@@ -3468,21 +3471,31 @@ async fn run_memory_graph_query(
     app_state: Arc<AppState>,
     args: GraphQueryArgs,
 ) -> Result<Value, JsonRpcError> {
+    let stamp = app_state
+        .privacy_policy
+        .snapshot()
+        .map_err(internal_tool_error)?;
+    if app_state
+        .is_incognito
+        .load(std::sync::atomic::Ordering::SeqCst)
+    {
+        return Err(internal_tool_error("Graph unavailable during private mode"));
+    }
     let index_status = inspect_memory_index_status(&app_state).await?;
     let query = args.query.trim().to_ascii_lowercase();
     if query.is_empty() {
         return Err(JsonRpcError {
             code: -32602,
-            message: "query is required".to_string(),
+            message: "query is required".into(),
         });
     }
-    let limit = args.limit.clamp(1, 200);
+    let _source = app_state.store.source_projection_guard().await;
     let legacy_nodes = app_state
         .store
-        .get_all_nodes()
+        .bounded_legacy_nodes(1500)
         .await
         .map_err(internal_tool_error)?;
-    let source_ids = legacy_nodes
+    let mut ids = legacy_nodes
         .iter()
         .filter_map(|node| {
             (node.node_type == crate::storage::NodeType::Memory)
@@ -3491,154 +3504,112 @@ async fn run_memory_graph_query(
                 .map(str::to_string)
         })
         .collect::<Vec<_>>();
-    let visible = context_runtime::context_source_memories(&app_state, &source_ids)
-        .await
-        .map_err(internal_tool_error)?;
-    let mut nodes = legacy_nodes
-        .into_iter()
-        .filter_map(|node| {
-            if node.node_type != crate::storage::NodeType::Memory {
-                return None;
+    ids.sort();
+    ids.dedup();
+    let blocklist = app_state.config.read().blocklist.clone();
+    let mut visible = std::collections::HashMap::new();
+    for chunk in ids.chunks(64) {
+        for (id, row) in app_state
+            .store
+            .get_memories_by_ids(chunk)
+            .await
+            .map_err(internal_tool_error)?
+        {
+            if context_runtime::context_memory_is_visible(&row, &blocklist)
+                && !crate::memory_review::source::record_has_merged_source(&row)
+            {
+                visible.insert(id, row);
             }
-            let memory_id = node.id.strip_prefix("memory:")?;
-            let current = visible.get(memory_id)?;
-            let narrative = if current.memory_context.trim().is_empty() {
-                current.snippet.clone()
-            } else {
-                current.memory_context.clone()
-            };
-            Some(crate::graph::graph_node_for_memory_record(
-                current, node.id, narrative,
-            ))
-        })
-        .filter(|node| {
-            node.id.to_ascii_lowercase().contains(&query)
-                || node.label.to_ascii_lowercase().contains(&query)
-                || node
-                    .metadata
-                    .to_string()
-                    .to_ascii_lowercase()
-                    .contains(&query)
-        })
-        .collect::<Vec<_>>();
+        }
+    }
+    let mut nodes = legacy_nodes.into_iter().filter_map(|node| {
+        if node.node_type != crate::storage::NodeType::Memory { return None; }
+        let id = node.id.strip_prefix("memory:")?;
+        let record = visible.get(id)?;
+        Some(crate::storage::GraphNode { id: node.id, node_type: crate::storage::NodeType::Memory,
+            label: record.window_title.clone(), created_at: record.timestamp,
+            metadata: json!({"app_name": record.app_name, "window_title": record.window_title, "url": record.url}) })
+    }).filter(|node| node.id.to_ascii_lowercase().contains(&query) || node.label.to_ascii_lowercase().contains(&query) || node.metadata.to_string().to_ascii_lowercase().contains(&query)).collect::<Vec<_>>();
     nodes.sort_by_key(|node| std::cmp::Reverse(node.created_at));
-    nodes.truncate(limit);
-    let node_ids = nodes
-        .iter()
-        .map(|node| node.id.clone())
-        .collect::<HashSet<_>>();
-    let edges = app_state
-        .store
-        .get_all_edges()
-        .await
-        .map_err(internal_tool_error)?
-        .into_iter()
-        .filter(|edge| {
-            node_ids.contains(&edge.source)
-                && node_ids.contains(&edge.target)
-                && (edge.metadata.is_null()
-                    || edge
-                        .metadata
-                        .as_object()
-                        .is_some_and(serde_json::Map::is_empty))
-        })
-        .take(limit.saturating_mul(2))
-        .collect::<Vec<_>>();
-
-    Ok(tool_success(json!({
-        "query": args.query,
-        "index_status": index_status,
-        "nodes": nodes,
-        "edges": edges
-    })))
+    nodes.truncate(args.limit.clamp(1, 200));
+    if app_state
+        .is_incognito
+        .load(std::sync::atomic::Ordering::SeqCst)
+    {
+        return Err(internal_tool_error("Graph unavailable during private mode"));
+    }
+    let result = tool_success(
+        json!({"query": args.query, "index_status": index_status, "nodes": nodes, "edges": [], "coverage": "incomplete"}),
+    );
+    app_state
+        .privacy_policy
+        .publish_if_current(&stamp, || result)
+        .map_err(internal_tool_error)
 }
 
 async fn run_memory_graph_context(
     app_state: Arc<AppState>,
     args: GraphContextArgs,
 ) -> Result<Value, JsonRpcError> {
+    let stamp = app_state
+        .privacy_policy
+        .snapshot()
+        .map_err(internal_tool_error)?;
+    if app_state
+        .is_incognito
+        .load(std::sync::atomic::Ordering::SeqCst)
+    {
+        return Err(internal_tool_error("Graph unavailable during private mode"));
+    }
     let index_status = inspect_memory_index_status(&app_state).await?;
-    let proj = args
-        .project
-        .as_deref()
-        .map(str::trim)
-        .filter(|p| !p.is_empty());
-
-    if let Some(start) = args
+    let start = args
         .start_node_id
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-    {
-        let id = uuid::Uuid::parse_str(start).map_err(|_| JsonRpcError {
-            code: -32602,
-            message: "start_node_id must be a UUID for the insight graph".to_string(),
-        })?;
-        let depth = args.depth.clamp(1, 3);
-        let gs = crate::graph::graph_store::GraphStore::new(app_state.store.clone());
-        let nodes = gs.all_nodes().await.map_err(internal_tool_error)?;
-        let edges = gs.all_edges().await.map_err(internal_tool_error)?;
-        let source_ids = nodes
-            .iter()
-            .flat_map(|node| node.source_memory_ids.iter().cloned())
-            .chain(edges.iter().flat_map(|edge| {
-                context_runtime::graph_memory_references(&edge.metadata).unwrap_or_default()
-            }))
-            .collect::<Vec<_>>();
-        let visible = context_runtime::context_source_memories(&app_state, &source_ids)
+        .map(|s| {
+            uuid::Uuid::parse_str(s).map_err(|_| JsonRpcError {
+                code: -32602,
+                message: "start_node_id must be a UUID for the insight graph".into(),
+            })
+        })
+        .transpose()?;
+    let _source = app_state.store.source_projection_guard().await;
+    let project_requested = args
+        .project
+        .as_deref()
+        .is_some_and(|project| !project.trim().is_empty());
+    let (neighborhood, reason) = if project_requested {
+        (
+            Some(crate::graph::schema::GraphSubgraph::default()),
+            Some("Project associations are unavailable for this graph."),
+        )
+    } else {
+        let (graph, _) = crate::ipc::commands::graph::authorized_graph_admitted(&app_state, true)
             .await
             .map_err(internal_tool_error)?;
-        let nodes = nodes
-            .into_iter()
-            .filter(|node| {
-                !node.source_memory_ids.is_empty()
-                    && node
-                        .source_memory_ids
-                        .iter()
-                        .all(|source| visible.contains_key(source))
-            })
-            .collect::<Vec<_>>();
-        let node_ids = nodes.iter().map(|node| node.id).collect::<HashSet<_>>();
-        let edges = edges
-            .into_iter()
-            .filter(|edge| {
-                node_ids.contains(&edge.source_id)
-                    && node_ids.contains(&edge.target_id)
-                    && (edge.metadata.is_null()
-                        || edge
-                            .metadata
-                            .as_object()
-                            .is_some_and(serde_json::Map::is_empty)
-                        || context_runtime::graph_memory_references(&edge.metadata).is_some_and(
-                            |ids| {
-                                !ids.is_empty()
-                                    && ids.iter().all(|source| visible.contains_key(source))
-                            },
-                        ))
-            })
-            .collect::<Vec<_>>();
-        let neighborhood = crate::graph::traversal::bfs_neighborhood(
-            &crate::graph::schema::GraphSubgraph {
-                nodes,
-                edges,
-                ..Default::default()
-            },
-            id,
-            depth,
-        );
-        let insight = context_runtime::insight_graph_context_mcp(app_state.as_ref(), proj).await;
-        return Ok(tool_success(json!({
-            "index_status": index_status,
-            "neighborhood": neighborhood,
-            "insight": insight,
-        })));
+        (
+            start.map(|id| {
+                crate::graph::traversal::bfs_neighborhood(&graph, id, args.depth.clamp(1, 3))
+            }),
+            None,
+        )
+    };
+    let insight =
+        json!({"top_project_nodes": [], "top_edges": [], "conflicts": [], "wiki_summary": ""});
+    if app_state
+        .is_incognito
+        .load(std::sync::atomic::Ordering::SeqCst)
+    {
+        return Err(internal_tool_error("Graph unavailable during private mode"));
     }
-
-    let insight = context_runtime::insight_graph_context_mcp(app_state.as_ref(), proj).await;
-    Ok(tool_success(json!({
-        "index_status": index_status,
-        "insight": insight,
-    })))
+    let result = tool_success(
+        json!({"index_status": index_status, "neighborhood": neighborhood, "insight": insight, "coverage": "incomplete", "coverage_reason": reason, "policy_stamp": stamp}),
+    );
+    app_state
+        .privacy_policy
+        .publish_if_current(&stamp, || result)
+        .map_err(internal_tool_error)
 }
 
 async fn run_memory_recent_changes(
@@ -4426,6 +4397,45 @@ mod tests {
     }
 
     #[test]
+    fn mcp_raw_evidence_withholds_unauthorized_prior_descriptions() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let dir = tempdir().unwrap();
+        let state = related_test_state(dir.path());
+        let mut visible = related_test_record("visible-raw");
+        visible.raw_evidence = json!({"current_marker":"CURRENT_SOURCE",
+            "review_history":[{"previous":{"memory_context":"BLOCKED_NEIGHBOR"}}]})
+        .to_string();
+        runtime
+            .block_on(state.store.add_batch_preserving_ids(&[visible]))
+            .unwrap();
+        let response = runtime
+            .block_on(run_memory_source_evidence(
+                state.clone(),
+                SourceEvidenceArgs {
+                    memory_id: Some("visible-raw".into()),
+                    page_id: None,
+                    limit: 12,
+                    include_raw: true,
+                },
+            ))
+            .unwrap();
+        let rows = response["structuredContent"]["evidence"]
+            .as_array()
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0]["raw"]["raw_evidence"]
+            .as_str()
+            .unwrap()
+            .contains("CURRENT_SOURCE"));
+        assert!(!response.to_string().contains("BLOCKED_NEIGHBOR"));
+        let stored = runtime
+            .block_on(state.store.get_memory_by_id("visible-raw"))
+            .unwrap()
+            .unwrap();
+        assert!(stored.raw_evidence.contains("BLOCKED_NEIGHBOR"));
+    }
+
+    #[test]
     fn mcp_visibility_source_evidence_checks_records_and_all_page_supports() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let dir = tempdir().unwrap();
@@ -4791,98 +4801,138 @@ mod tests {
 
     #[test]
     fn mcp_graph_neighborhood_omits_hidden_sources_and_hidden_seeds() {
-        use crate::graph::schema::{GraphEdge, GraphEdgeType, GraphNode, GraphNodeType};
+        use crate::graph::schema::{GraphEdge, GraphEdgeType, GraphNodeType};
 
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let dir = tempdir().unwrap();
         let state = related_test_state(dir.path());
-        let visible = related_test_record("visible");
+        let mut visible = related_test_record("visible");
+        visible.session_id = "visible-session".into();
+        visible.url = Some("https://example.test/visible".into());
+        visible.confidence_score = 1.0;
+        visible.insight_card_confidence = 1.0;
         let mut blocked = related_test_record("blocked");
         blocked.app_name = "PrivateWorkspace".into();
+        blocked.url = Some("https://example.test/PRIVATE_NODE".into());
+        blocked.confidence_score = 1.0;
+        blocked.insight_card_confidence = 1.0;
         runtime
-            .block_on(state.store.add_batch_preserving_ids(&[visible, blocked]))
+            .block_on(
+                state
+                    .store
+                    .add_batch_preserving_ids(&[visible.clone(), blocked.clone()]),
+            )
             .unwrap();
         let graph = crate::graph::graph_store::GraphStore::new(state.store.clone());
-        let now = chrono::Utc::now();
-        let node = |id: u128, label: &str, source: &str| GraphNode {
-            id: uuid::Uuid::from_u128(id),
-            node_type: GraphNodeType::Concept,
-            label: label.into(),
-            confidence: 0.9,
-            source_memory_ids: vec![source.into()],
-            embedding: None,
-            created_at: now,
-            updated_at: now,
-            stale: false,
-            metadata: json!({}),
-        };
-        for graph_node in [
-            node(1, "Visible seed", "visible"),
-            node(2, "Visible neighbor", "visible"),
-            node(3, "PRIVATE_NODE", "blocked"),
-            node(4, "Visible behind hidden bridge", "visible"),
-            node(5, "Visible with private edge", "visible"),
-            node(6, "Visible with unbacked edge", "visible"),
-        ] {
-            runtime.block_on(graph.upsert_node(&graph_node)).unwrap();
+        let visible_graph = crate::capture::entity_extractor::extract(&visible);
+        let hidden_graph = crate::capture::entity_extractor::extract(&blocked);
+        let visible_seed = visible_graph
+            .nodes
+            .iter()
+            .find(|node| node.node_type == GraphNodeType::Memory)
+            .unwrap()
+            .id;
+        let visible_url = visible_graph
+            .nodes
+            .iter()
+            .find(|node| node.node_type == GraphNodeType::Url)
+            .unwrap()
+            .id;
+        let hidden_seed = hidden_graph
+            .nodes
+            .iter()
+            .find(|node| node.node_type == GraphNodeType::Memory)
+            .unwrap()
+            .id;
+        for node in visible_graph.nodes.iter().chain(hidden_graph.nodes.iter()) {
+            runtime.block_on(graph.upsert_node(node)).unwrap();
         }
-        let edge = |id: u128, target: u128| GraphEdge {
-            id: uuid::Uuid::from_u128(id),
-            source_id: uuid::Uuid::from_u128(1),
-            target_id: uuid::Uuid::from_u128(target),
-            edge_type: GraphEdgeType::SimilarTo,
-            confidence: 0.9,
-            conflict_flag: false,
-            created_at: now,
-            metadata: Value::Null,
-        };
-        runtime.block_on(graph.upsert_edge(&edge(4, 2))).unwrap();
-        runtime.block_on(graph.upsert_edge(&edge(5, 3))).unwrap();
-        let mut hidden_bridge = edge(6, 4);
-        hidden_bridge.source_id = uuid::Uuid::from_u128(3);
-        runtime.block_on(graph.upsert_edge(&hidden_bridge)).unwrap();
-        let mut private_edge = edge(7, 5);
-        private_edge.metadata = json!({"source_memory_ids": ["blocked"]});
-        runtime.block_on(graph.upsert_edge(&private_edge)).unwrap();
-        let mut unbacked_edge = edge(8, 6);
-        unbacked_edge.metadata = json!({"note": "PRIVATE_UNBACKED"});
-        runtime.block_on(graph.upsert_edge(&unbacked_edge)).unwrap();
+        for edge in visible_graph.edges.iter().chain(hidden_graph.edges.iter()) {
+            runtime.block_on(graph.upsert_edge(edge)).unwrap();
+        }
+        for (id, target, marker) in [
+            (11, hidden_seed, "PRIVATE_EDGE"),
+            (12, visible_url, "PRIVATE_UNBACKED"),
+        ] {
+            runtime
+                .block_on(graph.upsert_edge(&GraphEdge {
+                    id: uuid::Uuid::from_u128(id),
+                    source_id: visible_seed,
+                    target_id: target,
+                    edge_type: GraphEdgeType::SimilarTo,
+                    confidence: 0.9,
+                    conflict_flag: false,
+                    created_at: chrono::Utc::now(),
+                    metadata: json!({"marker": marker}),
+                }))
+                .unwrap();
+        }
         state.config.write().blocklist = vec!["privateworkspace".into()];
-
+        let args = |project: Option<&str>, seed: uuid::Uuid| GraphContextArgs {
+            project: project.map(str::to_string),
+            start_node_id: Some(seed.to_string()),
+            depth: 2,
+        };
         let response = runtime
             .block_on(run_memory_graph_context(
                 state.clone(),
-                GraphContextArgs {
-                    project: None,
-                    start_node_id: Some(uuid::Uuid::from_u128(1).to_string()),
-                    depth: 2,
-                },
+                args(None, visible_seed),
             ))
             .unwrap();
         let neighborhood = &response["structuredContent"]["neighborhood"];
-        assert_eq!(neighborhood["nodes"].as_array().unwrap().len(), 2);
-        assert_eq!(neighborhood["edges"].as_array().unwrap().len(), 1);
-        assert!(!response.to_string().contains("PRIVATE_NODE"));
-        assert!(!response
-            .to_string()
-            .contains("Visible behind hidden bridge"));
-        assert!(!response.to_string().contains("Visible with private edge"));
-        assert!(!response.to_string().contains("PRIVATE_UNBACKED"));
-        assert!(!response.to_string().contains("Visible with unbacked edge"));
+        assert!(neighborhood["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|node| node["id"] == visible_seed.to_string()));
+        assert!(neighborhood["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|node| node["id"] == visible_url.to_string()));
+        assert!(neighborhood["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|edge| edge["source_id"] == visible_seed.to_string()
+                && edge["target_id"] == visible_url.to_string()));
+        assert!(!response.to_string().contains("PRIVATE_"));
+        assert!(!response.to_string().contains("SimilarTo"));
+        assert_eq!(response["structuredContent"]["coverage"], "incomplete");
+        assert!(response["structuredContent"]["policy_stamp"].is_object());
 
-        let hidden_seed = runtime
+        let scoped = runtime
             .block_on(run_memory_graph_context(
-                state,
-                GraphContextArgs {
-                    project: None,
-                    start_node_id: Some(uuid::Uuid::from_u128(3).to_string()),
-                    depth: 2,
-                },
+                state.clone(),
+                args(Some("Other project"), visible_seed),
             ))
             .unwrap();
-        let neighborhood = &hidden_seed["structuredContent"]["neighborhood"];
-        assert!(neighborhood["nodes"].as_array().unwrap().is_empty());
-        assert!(neighborhood["edges"].as_array().unwrap().is_empty());
+        assert!(scoped["structuredContent"]["neighborhood"]["nodes"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+        assert!(scoped["structuredContent"]["neighborhood"]["edges"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+        assert_eq!(scoped["structuredContent"]["coverage"], "incomplete");
+        assert_eq!(
+            scoped["structuredContent"]["coverage_reason"],
+            "Project associations are unavailable for this graph."
+        );
+        assert!(scoped["structuredContent"]["policy_stamp"].is_object());
+
+        let hidden = runtime
+            .block_on(run_memory_graph_context(state, args(None, hidden_seed)))
+            .unwrap();
+        assert!(hidden["structuredContent"]["neighborhood"]["nodes"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+        assert!(hidden["structuredContent"]["neighborhood"]["edges"]
+            .as_array()
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
@@ -5438,6 +5488,41 @@ mod tests {
             .block_on(app_state.store.add_batch(&records))
             .expect("add records");
         app_state
+    }
+
+    #[test]
+    fn real_store_recall_projection_keeps_legacy_visible_and_blocks_target_dependency() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let state = build_seeded_search_state(&runtime);
+        let raw = serde_json::json!({"observed_targets":[{"version":1,"observation_id":"00000000-0000-4000-8000-000000000001","observed_at_ms":100,"acquisition":"ax_document","app_name":"Preview","target":{"kind":"file_path","value":"/synthetic/secret-plan.pdf","policy_path":"/synthetic/secret-plan.pdf"}}]}).to_string();
+        let record = MemoryRecord {
+            id: "blocked-target".into(),
+            timestamp: chrono::Utc::now().timestamp_millis() - 500,
+            app_name: "Preview".into(),
+            window_title: "Public title".into(),
+            clean_text: "Public looking contents".into(),
+            raw_evidence: raw,
+            ..Default::default()
+        };
+        runtime
+            .block_on(state.store.add_batch_preserving_ids(&[record]))
+            .unwrap();
+        let rows = runtime
+            .block_on(state.store.get_search_results_in_range(0, i64::MAX))
+            .unwrap();
+        let ordinary = rows.iter().find(|row| row.id == "vendor").unwrap();
+        let blocked = rows.iter().find(|row| row.id == "blocked-target").unwrap();
+        assert_eq!(
+            provenance::gate(ordinary, &["secret-plan".into()], false),
+            provenance::Gate::Open
+        );
+        assert_eq!(
+            provenance::gate(blocked, &["secret-plan".into()], false),
+            provenance::Gate::Hidden
+        );
+        assert!(!serde_json::to_string(blocked)
+            .unwrap()
+            .contains("secret-plan.pdf"));
     }
 
     #[test]

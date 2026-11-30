@@ -31,6 +31,9 @@ use std::time::{Duration, Instant};
 
 /// Files read per batch before the worker looks at holds and settings again.
 const BATCH: usize = 4;
+/// Pinned model and preprocessing space for Files, not the memory vector space.
+const VECTOR_CONTRACT: &str =
+    "embeddinggemma2-bfcd298-q8-text2188ac1d-media-c4a8a526-vector1-dim768-l2-prompts1";
 /// A sync this long after the last change the watcher saw.
 const QUIET: Duration = Duration::from_secs(3);
 /// How often an idle worker looks around anyway.
@@ -55,6 +58,7 @@ pub struct Hooks {
     pub minute: Box<dyn Fn() -> u16 + Send + Sync>,
     pub power: Box<dyn Fn() -> Power + Send + Sync>,
     pub emit: Box<dyn Fn(&FilesStatus) + Send + Sync>,
+    pub source_changed: Box<dyn Fn() + Send + Sync>,
 }
 
 /// The Mac's power, for DigUp's power policy: a big catch-up waits in Low
@@ -143,6 +147,20 @@ pub struct FilesSearch {
     pub strong: usize,
     /// False when the search used words only (no model yet, or it would not start).
     pub meaning: bool,
+    pub semantic_status: SemanticStatus,
+    pub observation_coverage_incomplete: bool,
+    pub policy_stamp: Option<crate::privacy::policy::PolicyStamp>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SemanticStatus {
+    WordsOnly,
+    Ready,
+    IndexContractUnknown,
+    HelperContractMismatch,
+    HelperUnavailable,
+    ObservationFilterUnsupported,
 }
 
 #[derive(Default)]
@@ -164,6 +182,12 @@ struct IndexSide {
 struct SearchSide {
     /// The Files index, then the code index.
     indexes: [IndexSide; 2],
+    last_used: Option<Instant>,
+}
+
+/// Query inference never holds the index/search snapshot lock.
+#[derive(Default)]
+struct QuerySide {
     helper: Option<FilesHelper>,
     last_used: Option<Instant>,
 }
@@ -177,11 +201,29 @@ pub struct FilesService {
     /// Bumped whenever the index changes, so search reloads its vectors.
     generation: AtomicU64,
     search_side: Mutex<SearchSide>,
+    query_side: Mutex<QuerySide>,
     /// Serializes worker writes, settings changes and index deletion.
     worker: Mutex<()>,
     watcher: Mutex<Option<(Vec<PathBuf>, notify::RecommendedWatcher)>>,
     programs: Programs,
     hooks: Hooks,
+}
+
+fn known_vector_contract(path: &Path) -> bool {
+    use rusqlite::OptionalExtension;
+    rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .and_then(|db| {
+            db.query_row(
+                "SELECT value FROM meta WHERE key = 'vector_contract'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+        })
+        .ok()
+        .flatten()
+        .as_deref()
+        == Some(VECTOR_CONTRACT)
 }
 
 impl FilesService {
@@ -218,6 +260,7 @@ impl FilesService {
             wakeup: Condvar::new(),
             generation: AtomicU64::new(0),
             search_side: Mutex::new(SearchSide::default()),
+            query_side: Mutex::new(QuerySide::default()),
             worker: Mutex::new(()),
             watcher: Mutex::new(None),
             programs,
@@ -327,8 +370,15 @@ impl FilesService {
             }
         }
         self.generation.fetch_add(1, Ordering::SeqCst);
+        // Never wait for an in-flight helper while holding the index lock.
+        drop(side);
+        *self.query_side.lock() = QuerySide::default();
         self.poke(true);
         Ok(())
+    }
+
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.signal.lock().stop
     }
 
     pub fn stop(&self) {
@@ -402,7 +452,7 @@ impl FilesService {
                 [path],
                 |row| {
                     Ok(row.get::<_, i64>(0)? == current.size
-                        && (row.get::<_, f64>(1)? - current.mtime).abs() < 1e-3
+                        && row.get::<_, f64>(1)? == current.mtime
                         && row.get::<_, i64>(2)? == current.inode as i64
                         && row.get::<_, i64>(3)? == current.device as i64)
                 },
@@ -459,7 +509,15 @@ impl FilesService {
 
     /// The text a hit matched in (a page, a stretch of a document, the lines
     /// of code), when segment `segment` is the file at `path`'s.
-    pub fn passage(&self, path: &str, segment: i64) -> Option<String> {
+    pub fn passage(
+        &self,
+        path: &str,
+        segment: i64,
+        provenance: Option<&crate::storage::schema::EvidenceProvenance>,
+    ) -> Option<String> {
+        let provenance =
+            provenance.filter(|p| p.contract_version == 1 && p.dependencies.is_empty())?;
+        let revision = serde_json::to_string(&provenance.revision).ok()?;
         [self.index_file(), self.code_index_file()]
             .iter()
             .enumerate()
@@ -467,19 +525,28 @@ impl FilesService {
             .filter_map(|(side, file)| FilesStore::open(file).ok().map(|store| (side, store)))
             .find_map(|(side, store)| {
                 if !self.source_is_current(&store, path, side == 1) { return None; }
-                let owner: Option<String> = store
-                    .db
-                    .query_row(
-                        "SELECT f.path FROM segments s JOIN files f ON f.id = s.file WHERE s.id = ?",
-                        [segment],
-                        |row| row.get(0),
-                    )
-                    .ok();
-                if owner.as_deref() != Some(path) {
-                    return None;
-                }
-                let text = searcher::segment_text(&store, segment).ok().flatten();
-                self.source_is_current(&store, path, side == 1).then_some(text).flatten()
+                let found: Option<(String, String, Option<f64>, Option<f64>)> = store.db.query_row(
+                    "SELECT coalesce(fts.original, fts.body), s.kind, s.loc, s.loc_end
+                     FROM segments s JOIN fts ON fts.rowid = s.id
+                     JOIN files f ON f.id = s.file
+                     JOIN observations o ON o.id = s.observation_id AND o.file = f.id
+                     JOIN meta m ON m.key = 'index_namespace'
+                     WHERE s.id = ? AND f.path = ? AND f.resource_uuid = ? AND m.value = ?
+                       AND o.id = ? AND o.revision_json = ? AND o.observed_at_ms = ? AND o.acquisition = ?",
+                    rusqlite::params![segment, path, provenance.resource_id, provenance.source_namespace,
+                        provenance.observation_id, revision, provenance.observed_at_ms, provenance.acquisition],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                ).ok();
+                let (text, kind, start, end) = found?;
+                let expected = crate::storage::schema::EvidenceAnchor::FileSegment {
+                    version: 1,
+                    coordinate_basis: searcher::segment_coordinate_basis(&kind).into(),
+                    segment_kind: kind,
+                    start: start.map(|value| value.to_string()),
+                    end: end.map(|value| value.to_string()),
+                };
+                if provenance.anchor != expected { return None; }
+                self.source_is_current(&store, path, side == 1).then_some(text)
             })
     }
 
@@ -509,6 +576,9 @@ impl FilesService {
             hits: Vec::new(),
             strong: 0,
             meaning: false,
+            semantic_status: SemanticStatus::WordsOnly,
+            observation_coverage_incomplete: false,
+            policy_stamp: None,
         };
         if !self.settings.read().enabled {
             return Ok(nothing());
@@ -527,7 +597,27 @@ impl FilesService {
         if text.is_empty() || !file.exists() {
             return Ok(nothing());
         }
+        // A model startup or query may take seconds. Words-only requests
+        // must still reach the index while the helper is busy.
+        let (mut vector, mut semantic_status) = if words_only {
+            (None, SemanticStatus::WordsOnly)
+        } else if !known_vector_contract(&file) {
+            (None, SemanticStatus::IndexContractUnknown)
+        } else {
+            match self.query_vector(text, code) {
+                Ok(vector) => (Some(vector), SemanticStatus::Ready),
+                Err(error) if error.contains("vector contract") => {
+                    (None, SemanticStatus::HelperContractMismatch)
+                }
+                Err(_) => (None, SemanticStatus::HelperUnavailable),
+            }
+        };
         let mut side = self.search_side.lock();
+        // Consent or the index may have changed while inference was waiting.
+        // Read the generation only now, so a stale vector snapshot is reloaded.
+        if !self.settings.read().enabled || !file.exists() {
+            return Ok(nothing());
+        }
         side.last_used = Some(Instant::now());
         let generation = self.generation.load(Ordering::SeqCst);
         {
@@ -547,11 +637,6 @@ impl FilesService {
                 ));
             }
         }
-        let vector = if words_only {
-            None
-        } else {
-            self.query_vector(&mut side, text, code)
-        };
         let options = SearchOptions {
             kinds,
             limit,
@@ -565,6 +650,17 @@ impl FilesService {
             ..SearchOptions::default()
         };
         let index = &side.indexes[usize::from(code)];
+        let store = index.store.as_ref().expect("opened above");
+        if vector.is_some()
+            && store
+                .meta("vector_contract")
+                .map_err(|error| error.to_string())?
+                .as_deref()
+                != Some(VECTOR_CONTRACT)
+        {
+            vector = None;
+            semantic_status = SemanticStatus::IndexContractUnknown;
+        }
         let (searcher, _) = index.searcher.as_ref().expect("loaded above");
         let store = index.store.as_ref().expect("opened above");
         let mut hits = searcher
@@ -576,43 +672,78 @@ impl FilesService {
             hits,
             strong,
             meaning: vector.is_some(),
+            semantic_status,
+            observation_coverage_incomplete: false,
+            policy_stamp: None,
         })
     }
 
     /// The query's vector from a text-only helper, started on first use. `None`
     /// (words only) when the model or the helper is missing or fails.
-    fn query_vector(&self, side: &mut SearchSide, text: &str, code: bool) -> Option<Vec<f32>> {
+    fn query_vector(&self, text: &str, code: bool) -> Result<Vec<f32>, String> {
+        let mut side = self.query_side.lock();
+        if !self.settings.read().enabled {
+            return Err("Files disabled".into());
+        }
+        side.last_used = Some(Instant::now());
         if side.helper.is_none() {
-            let program = self.programs.helper.as_ref()?;
+            let program = self
+                .programs
+                .helper
+                .as_ref()
+                .ok_or("Files helper unavailable")?;
             let text_model = self.model_dir().join(model::TEXT.name);
             if !text_model.is_file() {
-                return None;
+                return Err("Files model unavailable".into());
             }
             match FilesHelper::start(program, &text_model, None) {
                 Ok(helper) => side.helper = Some(helper),
                 Err(error) => {
                     tracing::warn!("Files search runs on words only: {error}");
-                    return None;
+                    return Err(error);
                 }
             }
         }
-        match side.helper.as_mut()?.embed_query(text, code) {
-            Ok(vector) => Some(vector),
+        // Helper startup can outlive a settings change too.
+        if !self.settings.read().enabled {
+            side.helper = None;
+            return Err("Files disabled".into());
+        }
+        let vector = match side
+            .helper
+            .as_mut()
+            .expect("started above")
+            .embed_query(text, code)
+        {
+            Ok(vector) => Ok(vector),
             Err(error) => {
                 tracing::warn!("Files search query embedding failed: {error}");
                 side.helper = None; // started again next time
-                None
+                Err(error)
             }
-        }
+        };
+        side.last_used = Some(Instant::now());
+        vector
     }
 
     fn release_idle_search(&self) {
-        let mut side = self.search_side.lock();
-        if side
-            .last_used
-            .is_some_and(|used| used.elapsed() > SEARCH_IDLE)
         {
-            *side = SearchSide::default();
+            let mut side = self.search_side.lock();
+            if side
+                .last_used
+                .is_some_and(|used| used.elapsed() > SEARCH_IDLE)
+            {
+                *side = SearchSide::default();
+            }
+        }
+        // A busy model must not stall the worker or keep the index lock held.
+        if let Some(mut side) = self.query_side.try_lock() {
+            if side
+                .last_used
+                .is_some_and(|used| used.elapsed() > SEARCH_IDLE)
+            {
+                *side = QuerySide::default();
+            }
         }
     }
 
@@ -765,6 +896,21 @@ impl FilesService {
             };
             *tools = Some((helper, reader));
         }
+        let contract = store
+            .meta("vector_contract")
+            .map_err(|error| error.to_string())?;
+        if contract.as_deref() != Some(VECTOR_CONTRACT) {
+            if counts.vectors > 0 || contract.is_some() {
+                self.set_status(
+                    FilesState::Error,
+                    Some("Files index needs a rebuild for its vector contract".into()),
+                );
+                return Ok(false);
+            }
+            store
+                .set_meta("vector_contract", VECTOR_CONTRACT)
+                .map_err(|error| error.to_string())?;
+        }
         self.set_status(FilesState::Indexing, None);
         // Recheck the next batch after helper startup, which can take seconds.
         let pending = if counts.pending > 0 {
@@ -801,7 +947,12 @@ impl FilesService {
         self.generation.fetch_add(1, Ordering::SeqCst);
         // Kinds no reader here can open stay queued; when that is all that is left, stop.
         let progressed = run.done + run.partial + run.skipped + run.failed > 0;
-        if !progressed {
+        if !progressed && run.retry > 0 {
+            self.set_status(
+                FilesState::Held,
+                Some("a file changed while reading; retrying".into()),
+            );
+        } else if !progressed {
             self.set_status(
                 FilesState::Idle,
                 Some("some files need macOS's readers".into()),
@@ -848,6 +999,8 @@ impl FilesService {
             signal.wake = true;
             signal.changed_at = Some(Instant::now());
             service.wakeup.notify_all();
+            drop(signal);
+            (service.hooks.source_changed)();
         };
         let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
             let Ok(event) = event else { return };
@@ -973,6 +1126,7 @@ mod tests {
             minute: Box::new(move || minute),
             power: Box::new(move || power),
             emit: Box::new(move |status| log.lock().push(status.state)),
+            source_changed: Box::new(|| {}),
         };
         if !FilesSettings::path(dir).exists() {
             FilesSettings::default().save(dir).unwrap();
@@ -1005,6 +1159,307 @@ mod tests {
         .unwrap();
         std::fs::write(folder.join("notes.md"), "Planning notes for the offsite.").unwrap();
         folder
+    }
+
+    #[test]
+    fn observed_path_join_uses_current_files_and_original_time_and_app() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = documents(dir.path());
+        std::fs::write(folder.join("other.md"), "Invoice K7Q2LM unrelated.").unwrap();
+        let (service, _) = service(dir.path(), None);
+        service
+            .set_settings(FilesSettings {
+                enabled: true,
+                folders: vec![folder.to_string_lossy().into()],
+                ..FilesSettings::default()
+            })
+            .unwrap();
+        wait_for(&service, FilesState::Idle);
+        let path = folder.join("invoice.md").canonicalize().unwrap();
+        let app_data = dir.path().join("memory");
+        std::fs::create_dir_all(&app_data).unwrap();
+        let store = Arc::new(crate::storage::Store::new(&app_data).unwrap());
+        let raw = serde_json::json!({"observed_targets":[{"version":1,"observation_id":"00000000-0000-4000-8000-000000000001","observed_at_ms":100,"acquisition":"ax_document","app_name":"Preview","target":{"kind":"file_path","value":path.to_string_lossy(),"policy_path":path.to_string_lossy()}}]}).to_string();
+        let parent = crate::storage::MemoryRecord {
+            id: "capture".into(),
+            app_name: "Preview".into(),
+            raw_evidence: raw,
+            ..Default::default()
+        };
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            store
+                .add_batch_preserving_ids(&[parent.clone()])
+                .await
+                .unwrap();
+            store
+                .index_observations_after_commit(&parent)
+                .await
+                .unwrap();
+            let query = || service.search("K7Q2LM", None, 20, true).unwrap();
+            assert!(query().hits.len() >= 2);
+            let window = Some(crate::context_runtime::query_filters::TimeRange {
+                start_ms: 100,
+                end_ms: 101,
+            });
+            let join = |range, app, blocked| {
+                crate::ipc::commands::files::join_observed_file_results(
+                    &store,
+                    Arc::clone(&service),
+                    query(),
+                    range,
+                    app,
+                    blocked,
+                    20,
+                    false,
+                    Ok,
+                )
+            };
+            let found = join(window, Some("Preview"), vec![]).await.unwrap();
+            assert!(found.observation_coverage_incomplete);
+            assert_eq!(found.hits.len(), 1);
+            assert_eq!(Path::new(&found.hits[0].path).canonicalize().unwrap(), path);
+            assert_eq!(found.hits[0].observed_path_at_ms, Some(100));
+            let completed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let marker = Arc::clone(&completed);
+            let writer_store = Arc::clone(&store);
+            let parent_id = parent.id.clone();
+            let search = query();
+            let guarded = crate::ipc::commands::files::join_observed_file_results(
+                &store,
+                Arc::clone(&service),
+                search,
+                window,
+                Some("Preview"),
+                vec![],
+                20,
+                false,
+                |result| {
+                    tokio::spawn(async move {
+                        writer_store.delete_memory_by_id(&parent_id).await.unwrap();
+                        marker.store(true, Ordering::SeqCst);
+                    });
+                    std::thread::sleep(Duration::from_millis(100));
+                    assert!(
+                        !completed.load(Ordering::SeqCst),
+                        "source writer entered before publication"
+                    );
+                    Ok(result)
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(guarded.hits.len(), 1);
+            for _ in 0..50 {
+                if completed.load(Ordering::SeqCst) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(completed.load(Ordering::SeqCst));
+            store
+                .add_batch_preserving_ids(&[parent.clone()])
+                .await
+                .unwrap();
+            store
+                .index_observations_after_commit(&parent)
+                .await
+                .unwrap();
+            assert!(join(
+                Some(crate::context_runtime::query_filters::TimeRange {
+                    start_ms: 101,
+                    end_ms: 102
+                }),
+                None,
+                vec![]
+            )
+            .await
+            .unwrap()
+            .hits
+            .is_empty());
+            assert!(join(window, Some("Chrome"), vec![])
+                .await
+                .unwrap()
+                .hits
+                .is_empty());
+            assert!(join(window, None, vec!["invoice.md".into()])
+                .await
+                .unwrap()
+                .hits
+                .is_empty());
+            store.delete_memory_by_id(&parent.id).await.unwrap();
+            assert!(join(window, None, vec![]).await.unwrap().hits.is_empty());
+        });
+        service.stop();
+    }
+
+    #[test]
+    #[ignore = "requires pinned Files models, helpers, and frozen testbed"]
+    fn real_helper_observed_join_preserves_frozen_file_ranks() {
+        fn find(root: &Path, name: &str) -> Option<PathBuf> {
+            for entry in std::fs::read_dir(root).ok()? {
+                let path = entry.ok()?.path();
+                if path.is_dir() {
+                    if let Some(found) = find(&path, name) {
+                        return Some(found);
+                    }
+                } else if path.file_name().is_some_and(|item| item == name) {
+                    return path.canonicalize().ok();
+                }
+            }
+            None
+        }
+        let root =
+            PathBuf::from(std::env::var("FNDR_FILES_EVAL_ROOT").expect("FNDR_FILES_EVAL_ROOT"));
+        let models =
+            PathBuf::from(std::env::var("FNDR_FILES_EVAL_MODELS").expect("FNDR_FILES_EVAL_MODELS"));
+        let fixture: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../evals/files/queries.json"
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        let queries = fixture["queries"].as_array().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(model::dir(dir.path())).unwrap();
+        for file in model::ALL {
+            crate::models::verify_file_sha256(&models.join(file.name), file.sha256).unwrap();
+            std::os::unix::fs::symlink(
+                models.join(file.name),
+                model::dir(dir.path()).join(file.name),
+            )
+            .unwrap();
+        }
+        let programs = Programs::locate();
+        assert!(programs.helper.is_some() && programs.reader.is_some());
+        let hooks = Hooks {
+            path_allowed: Box::new(|_| true),
+            hold: Box::new(|| None),
+            minute: Box::new(|| 720),
+            power: Box::new(Power::default),
+            emit: Box::new(|_| {}),
+            source_changed: Box::new(|| {}),
+        };
+        let service = FilesService::start(dir.path().to_path_buf(), programs, hooks);
+        service
+            .set_settings(FilesSettings {
+                enabled: true,
+                folders: vec![root.to_string_lossy().into()],
+                index_on_battery: true,
+                ..FilesSettings::default()
+            })
+            .unwrap();
+        let started = Instant::now();
+        loop {
+            let status = service.status();
+            if status.state == FilesState::Idle {
+                assert_eq!(status.counts.failed, 0);
+                break;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(300),
+                "index timed out: {:?}",
+                status
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let memory_dir = dir.path().join("memory");
+        std::fs::create_dir_all(&memory_dir).unwrap();
+        let store = crate::storage::Store::new(&memory_dir).unwrap();
+        let mut records = Vec::new();
+        let mut paths = std::collections::HashSet::new();
+        for case in queries {
+            let expected = case["expect"].as_str().unwrap();
+            let path = find(&root, expected).unwrap_or_else(|| panic!("missing {expected}"));
+            if !paths.insert(path.clone()) {
+                continue;
+            }
+            let id = uuid::Uuid::new_v4().to_string();
+            let raw = serde_json::json!({"observed_targets":[{"version":1,"observation_id":uuid::Uuid::new_v4().to_string(),"observed_at_ms":100,"acquisition":"ax_document","app_name":"Preview","target":{"kind":"file_path","value":path.to_string_lossy(),"policy_path":path.to_string_lossy()}}]}).to_string();
+            records.push(crate::storage::MemoryRecord {
+                id,
+                app_name: "Preview".into(),
+                raw_evidence: raw,
+                ..Default::default()
+            });
+        }
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            store.add_batch_preserving_ids(&records).await.unwrap();
+            for parent in &records { store.index_observations_after_commit(parent).await.unwrap(); }
+            let range = Some(crate::context_runtime::query_filters::TimeRange { start_ms: 100, end_ms: 101 });
+            let mut baseline_at_1 = 0; let mut joined_at_1 = 0; let mut joined_at_5 = 0;
+            for case in queries {
+                let query = case["query"].as_str().unwrap(); let expected = case["expect"].as_str().unwrap();
+                let before = service.search(query, None, 100, false).unwrap();
+                let rank_before = before.hits.iter().position(|hit| Path::new(&hit.path).file_name().is_some_and(|name| name == expected));
+                let after = crate::ipc::commands::files::join_observed_file_results(&store, Arc::clone(&service), before, range, Some("Preview"), vec![], 100, false, Ok).await.unwrap();
+                let rank_after = after.hits.iter().position(|hit| Path::new(&hit.path).file_name().is_some_and(|name| name == expected));
+                assert!(after.observation_coverage_incomplete);
+                assert!(rank_after.zip(rank_before).is_none_or(|(a,b)| a <= b), "{query} rank regressed");
+                baseline_at_1 += usize::from(rank_before == Some(0)); joined_at_1 += usize::from(rank_after == Some(0)); joined_at_5 += usize::from(rank_after.is_some_and(|r| r < 5));
+                println!("{query}: baseline={rank_before:?} joined={rank_after:?}");
+            }
+            println!("baseline top1 {baseline_at_1}/{}; joined top1 {joined_at_1}/{} top5 {joined_at_5}/{}", queries.len(), queries.len(), queries.len());
+            assert!(joined_at_1 >= baseline_at_1 && joined_at_1 * 100 >= queries.len() * 80 && joined_at_5 * 100 >= queries.len() * 95);
+            let search = service.search(queries[0]["query"].as_str().unwrap(), None, 100, false).unwrap();
+            let wrong = crate::ipc::commands::files::join_observed_file_results(&store, Arc::clone(&service), search, range, Some("WrongApp"), vec![], 100, false, Ok).await.unwrap();
+            assert!(wrong.hits.is_empty());
+            let search = service.search(queries[0]["query"].as_str().unwrap(), None, 100, false).unwrap();
+            let wrong_time = Some(crate::context_runtime::query_filters::TimeRange { start_ms: 101, end_ms: 102 });
+            let wrong = crate::ipc::commands::files::join_observed_file_results(&store, Arc::clone(&service), search, wrong_time, None, vec![], 100, false, Ok).await.unwrap();
+            assert!(wrong.hits.is_empty());
+        });
+        service.stop();
+    }
+
+    #[test]
+    fn file_watcher_notifies_source_change_before_reindex() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = documents(dir.path());
+        let model_dir = model::dir(dir.path());
+        std::fs::create_dir_all(&model_dir).unwrap();
+        for file in model::ALL {
+            std::fs::write(model_dir.join(file.name), b"stand-in").unwrap();
+        }
+        let changes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let observed = Arc::clone(&changes);
+        let hooks = Hooks {
+            path_allowed: Box::new(|_| true),
+            hold: Box::new(|| None),
+            minute: Box::new(|| 720),
+            power: Box::new(Power::default),
+            emit: Box::new(|_| {}),
+            source_changed: Box::new(move || {
+                observed.fetch_add(1, Ordering::SeqCst);
+            }),
+        };
+        let programs = Programs {
+            helper: Some(fake(dir.path(), "helper", HELPER_READY, HELPER_ANSWER)),
+            reader: None,
+        };
+        let service = FilesService::start(dir.path().to_path_buf(), programs, hooks);
+        service
+            .set_settings(FilesSettings {
+                enabled: true,
+                folders: vec![folder.to_string_lossy().into()],
+                ..FilesSettings::default()
+            })
+            .unwrap();
+        wait_for(&service, FilesState::Idle);
+        let before = changes.load(Ordering::SeqCst);
+        std::fs::write(folder.join("invoice.md"), "replacement content").unwrap();
+        let start = Instant::now();
+        while changes.load(Ordering::SeqCst) == before {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "watcher did not publish change"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        service.stop();
     }
 
     #[test]
@@ -1142,6 +1597,159 @@ mod tests {
         service.stop();
     }
 
+    /// Uses the real JSON-line protocol. Only query embedding waits for a
+    /// release byte; indexing still uses the fast synthetic vector fixture.
+    fn block_query_helper(dir: &Path) -> std::os::unix::net::UnixListener {
+        let socket = dir.join("query-helper.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let socket_path = serde_json::to_string(&socket.to_string_lossy()).unwrap();
+        let answer = format!(
+            "(lambda sock: (sock.connect({socket_path}), sock.sendall(b'1'), sock.recv(1), sock.close(), {HELPER_ANSWER})[-1])(__import__('socket').socket(__import__('socket').AF_UNIX, __import__('socket').SOCK_STREAM)) if request.get('texts', [''])[0].startswith('task:') else {HELPER_ANSWER}"
+        );
+        fake(dir, "helper", HELPER_READY, &answer);
+        listener
+    }
+
+    fn accepted_query(
+        listener: &std::os::unix::net::UnixListener,
+    ) -> std::os::unix::net::UnixStream {
+        use std::io::Read;
+
+        let started = Instant::now();
+        loop {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(5)))
+                        .unwrap();
+                    let mut accepted = [0];
+                    stream.read_exact(&mut accepted).unwrap();
+                    assert_eq!(accepted, [b'1']);
+                    return stream;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(
+                        started.elapsed() < Duration::from_secs(5),
+                        "query helper never accepted an embedding"
+                    );
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("query barrier failed: {error}"),
+            }
+        }
+    }
+
+    #[test]
+    fn words_and_code_search_finish_while_query_embedding_is_blocked() {
+        use std::io::Write;
+        use std::sync::mpsc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let folder = documents(dir.path());
+        let repo = dir.path().join("app");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(repo.join("package.json"), "{}").unwrap();
+        std::fs::write(
+            repo.join("auth.ts"),
+            "export function refreshAccessToken(user) { return user; }\n",
+        )
+        .unwrap();
+        let (service, _) = service(dir.path(), None);
+        service
+            .set_settings(FilesSettings {
+                enabled: true,
+                folders: vec![folder.to_string_lossy().into_owned()],
+                code_folders: vec![repo.to_string_lossy().into_owned()],
+                ..FilesSettings::default()
+            })
+            .unwrap();
+        wait_for(&service, FilesState::Idle);
+        let listener = block_query_helper(dir.path());
+        let semantic_service = Arc::clone(&service);
+        let semantic =
+            std::thread::spawn(move || semantic_service.search("K7Q2LM", None, 10, false));
+        let mut release = accepted_query(&listener);
+        let (words_tx, words_rx) = mpsc::channel();
+        let words_service = Arc::clone(&service);
+        let words = std::thread::spawn(move || {
+            let found = vec![
+                words_service.search(
+                    "file: invoi",
+                    Some(HashSet::from([FileKind::Doc])),
+                    10,
+                    true,
+                ),
+                words_service.search("code: refreshAccessToken", None, 10, true),
+                words_service.search("refreshAccessToken", None, 10, true),
+            ];
+            words_tx.send(found).unwrap();
+        });
+        let before_release = words_rx.recv_timeout(Duration::from_secs(2));
+        // Release and join before asserting, so a regression cannot leave a
+        // fake helper or blocked Rust search behind after a failed test.
+        release.write_all(b"1").unwrap();
+        let semantic = semantic.join().unwrap().unwrap();
+        words.join().unwrap();
+        let found = before_release.expect("words search waited for the model");
+        assert!(semantic.meaning);
+        let ordinary = found[0].as_ref().unwrap();
+        assert!(!ordinary.meaning);
+        assert!(ordinary.hits[0].path.ends_with("invoice.md"));
+        assert!(found[1].as_ref().unwrap().hits[0].path.ends_with("auth.ts"));
+        assert!(
+            found[2].as_ref().unwrap().hits.is_empty(),
+            "code leaked into ordinary files"
+        );
+        service.stop();
+    }
+
+    #[test]
+    fn revocation_and_forget_during_embedding_cannot_reopen_the_index() {
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().unwrap();
+        let folder = documents(dir.path());
+        let (service, _) = service(dir.path(), None);
+        let mut settings = FilesSettings {
+            enabled: true,
+            folders: vec![folder.to_string_lossy().into_owned()],
+            ..FilesSettings::default()
+        };
+        service.set_settings(settings.clone()).unwrap();
+        wait_for(&service, FilesState::Idle);
+        let listener = block_query_helper(dir.path());
+        let semantic_service = Arc::clone(&service);
+        let semantic =
+            std::thread::spawn(move || semantic_service.search("K7Q2LM", None, 10, false));
+        let mut release = accepted_query(&listener);
+        settings.enabled = false;
+        service.set_settings(settings).unwrap();
+        let forget_service = Arc::clone(&service);
+        let forget = std::thread::spawn(move || forget_service.forget());
+        let started = Instant::now();
+        while service.index_file().exists() && started.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let removed_before_release = !service.index_file().exists();
+        release.write_all(b"1").unwrap();
+        let found = semantic.join().unwrap().unwrap();
+        forget.join().unwrap().unwrap();
+        assert!(
+            removed_before_release,
+            "forget held the index behind inference"
+        );
+        assert!(found.hits.is_empty());
+        assert!(!found.meaning);
+        assert!(
+            !service.index_file().exists(),
+            "the late query recreated a forgotten index"
+        );
+        assert!(!service.code_index_file().exists());
+        assert!(service.query_side.lock().helper.is_none());
+        service.stop();
+    }
+
     #[test]
     fn a_hold_or_a_pause_keeps_files_queued() {
         let dir = tempfile::tempdir().unwrap();
@@ -1186,12 +1794,106 @@ mod tests {
             .unwrap();
         wait_for(&service, FilesState::Idle);
         let hit = service.search("K7Q2LM", None, 10, false).unwrap().hits[0].clone();
-        let text = service.passage(&hit.path, hit.segment_id).unwrap();
+        let text = service
+            .passage(&hit.path, hit.segment_id, hit.provenance.as_ref())
+            .unwrap();
         assert!(text.contains("K7Q2LM"), "{text}");
         assert_eq!(
-            service.passage("/elsewhere/invoice.md", hit.segment_id),
+            service.passage(
+                "/elsewhere/invoice.md",
+                hit.segment_id,
+                hit.provenance.as_ref()
+            ),
             None
         );
+        service.stop();
+    }
+
+    #[test]
+    fn reused_segment_id_never_resolves_a_stale_passage() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = documents(dir.path());
+        let (service, _) = service(dir.path(), None);
+        service
+            .set_settings(FilesSettings {
+                enabled: true,
+                folders: vec![folder.to_string_lossy().into()],
+                ..FilesSettings::default()
+            })
+            .unwrap();
+        wait_for(&service, FilesState::Idle);
+        let hit = service.search("K7Q2LM", None, 10, true).unwrap().hits[0].clone();
+        let provenance = hit.provenance.as_ref().expect("indexed observation");
+        assert!(service
+            .passage(&hit.path, hit.segment_id, Some(provenance))
+            .is_some());
+        let store = FilesStore::open(&service.index_file()).unwrap();
+        let file: i64 = store
+            .db
+            .query_row("SELECT id FROM files WHERE path = ?", [&hit.path], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        store.clear_segments(file).unwrap();
+        store
+            .db
+            .execute(
+                "UPDATE files SET resource_uuid = ? WHERE id = ?",
+                rusqlite::params![uuid::Uuid::new_v4().to_string(), file],
+            )
+            .unwrap();
+        store.db.execute("INSERT INTO segments(id, file, kind, modality, loc) VALUES(?, ?, 'chunk', 'none', 1)", rusqlite::params![hit.segment_id, file]).unwrap();
+        store
+            .db
+            .execute(
+                "INSERT INTO fts(rowid, name, body) VALUES(?, '', 'unrelated replacement')",
+                [hit.segment_id],
+            )
+            .unwrap();
+        assert!(service
+            .passage(&hit.path, hit.segment_id, Some(provenance))
+            .is_none());
+        assert!(service.passage(&hit.path, hit.segment_id, None).is_none());
+        service.stop();
+    }
+
+    #[test]
+    fn unknown_index_contract_and_wrong_helper_fall_back_to_words() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = documents(dir.path());
+        let (service, _) = service(dir.path(), None);
+        service
+            .set_settings(FilesSettings {
+                enabled: true,
+                folders: vec![folder.to_string_lossy().into()],
+                ..FilesSettings::default()
+            })
+            .unwrap();
+        wait_for(&service, FilesState::Idle);
+        let store = FilesStore::open(&service.index_file()).unwrap();
+        store
+            .db
+            .execute("DELETE FROM meta WHERE key = 'vector_contract'", [])
+            .unwrap();
+        let found = service.search("K7Q2LM", None, 10, false).unwrap();
+        assert_eq!(found.semantic_status, SemanticStatus::IndexContractUnknown);
+        assert!(!found.meaning);
+        assert!(found.hits[0].path.ends_with("invoice.md"));
+        assert!(service.query_side.lock().helper.is_none());
+        store.set_meta("vector_contract", VECTOR_CONTRACT).unwrap();
+        fake(
+            dir.path(),
+            "helper",
+            &HELPER_READY.replace("version\": 1", "version\": 2"),
+            HELPER_ANSWER,
+        );
+        let found = service.search("K7Q2LM", None, 10, false).unwrap();
+        assert_eq!(
+            found.semantic_status,
+            SemanticStatus::HelperContractMismatch
+        );
+        assert!(!found.meaning);
+        assert!(found.hits[0].path.ends_with("invoice.md"));
         service.stop();
     }
 
@@ -1285,7 +1987,9 @@ mod tests {
         settings.enabled = false;
         service.set_settings(settings.clone()).unwrap();
         assert!(!service.is_indexed(&hit.path));
-        assert!(service.passage(&hit.path, hit.segment_id).is_none());
+        assert!(service
+            .passage(&hit.path, hit.segment_id, hit.provenance.as_ref())
+            .is_none());
         settings.enabled = true;
         settings.paused = true;
         settings.excluded_types = "md".into();
@@ -1300,7 +2004,9 @@ mod tests {
         service.set_settings(settings).unwrap();
         std::fs::remove_file(&hit.path).unwrap();
         assert!(!service.is_indexed(&hit.path));
-        assert!(service.passage(&hit.path, hit.segment_id).is_none());
+        assert!(service
+            .passage(&hit.path, hit.segment_id, hit.provenance.as_ref())
+            .is_none());
         service.stop();
     }
 

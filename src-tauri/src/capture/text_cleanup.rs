@@ -41,33 +41,16 @@ const GENERIC_BROWSER_LABELS: &[&str] = &[
     "untitled",
 ];
 
-/// Lines with several middots and short segments are almost always Safari/Chrome tab rows.
-fn looks_like_tab_strip_line(line: &str) -> bool {
-    let dots = line.matches('·').count();
-    if dots < 2 {
-        return false;
-    }
-    let segments: Vec<usize> = line.split('·').map(|s| s.trim().len()).collect();
-    if segments.is_empty() {
-        return false;
-    }
-    let max_seg = *segments.iter().max().unwrap_or(&0);
-    max_seg <= 42 && line.len() <= 220
-}
-
-/// Same idea for toolbars that OCR as "A | B | C" with short labels.
-fn looks_like_pipe_tab_row(line: &str) -> bool {
-    let pipes = line.matches('|').count();
-    if pipes < 2 {
-        return false;
-    }
-    let segments: Vec<usize> = line.split('|').map(|s| s.trim().len()).collect();
-    if segments.len() < 3 {
-        return false;
-    }
-    let max_seg = *segments.iter().max().unwrap_or(&0);
-    max_seg <= 36 && line.len() <= 220
-}
+const BROWSER_CHROME_LABELS: &[&str] = &[
+    "bookmarks",
+    "profiles",
+    "history",
+    "forward",
+    "close tab",
+    "new chat",
+    "clear conversations",
+    "log out",
+];
 
 /// Very short lines that are almost always window or browser chrome (conservative).
 fn is_compact_chrome_caption(line: &str) -> bool {
@@ -159,11 +142,6 @@ fn looks_like_feed_fragment(line: &str) -> bool {
         return false;
     }
 
-    let words = line.split_whitespace().count();
-    if words <= 2 {
-        return true;
-    }
-
     let lower = line.to_lowercase();
     lower.starts_with("sponsored")
         || lower == "watch now"
@@ -252,9 +230,7 @@ fn looks_like_url_line(line: &str) -> bool {
 
 fn is_generic_browser_label(line: &str) -> bool {
     let lower = line.to_lowercase();
-    GENERIC_BROWSER_LABELS
-        .iter()
-        .any(|label| lower == *label || lower.starts_with(&format!("{} ", label)))
+    GENERIC_BROWSER_LABELS.iter().any(|label| lower == *label)
 }
 
 fn should_drop_line(app_name: &str, line: &str) -> bool {
@@ -266,14 +242,16 @@ fn should_drop_line(app_name: &str, line: &str) -> bool {
         return true;
     }
 
-    if looks_like_tab_strip_line(line)
-        || looks_like_pipe_tab_row(line)
-        || is_compact_chrome_caption(line)
-    {
+    if is_compact_chrome_caption(line) {
         return true;
     }
 
-    if browser_app && is_generic_browser_label(line) {
+    if browser_app
+        && (is_generic_browser_label(line)
+            || BROWSER_CHROME_LABELS
+                .iter()
+                .any(|label| line.eq_ignore_ascii_case(label)))
+    {
         return true;
     }
 
@@ -756,13 +734,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn drops_tab_strip_middots() {
+    fn preserves_ambiguous_middot_rows() {
         let raw = "Project roadmap for Q2\nGmail · Calendar · Drive · GitHub\nActual paragraph content here";
         let cleaned = reduce_chrome_noise_for_app("Safari", raw);
         assert!(cleaned.contains("Project roadmap"));
         assert!(cleaned.contains("Actual paragraph"));
-        assert!(!cleaned.contains("Gmail"));
-        assert!(!cleaned.contains("Calendar"));
+        assert!(cleaned.contains("Gmail · Calendar · Drive · GitHub"));
     }
 
     #[test]
@@ -772,6 +749,23 @@ mod tests {
         assert!(!cleaned.to_lowercase().contains("new tab"));
         assert!(!cleaned.to_lowercase().contains("home"));
         assert!(cleaned.contains("Preparing launch checklist"));
+    }
+
+    #[test]
+    fn removes_exact_browser_chrome_labels_without_dropping_content() {
+        let raw = "Bookmarks\nProfiles\nHistory\nForward\nClose Tab\nNew Chat\nClear Conversations\nLog out\nBookmarks identify the rollout plan\nHistory shows the change was reverted\nMetric | 12 ms | 240 ms";
+        let cleaned = reduce_chrome_noise_for_app("Chrome", raw);
+        assert_eq!(cleaned, "Bookmarks identify the rollout plan\nHistory shows the change was reverted\nMetric | 12 ms | 240 ms");
+        assert!(reduce_chrome_noise_for_app("Editor", "Bookmarks\nProfiles").contains("Bookmarks"));
+    }
+
+    #[test]
+    fn preserves_short_status_and_content_starting_with_navigation_words() {
+        let raw = "Access denied\nHome service is not ready\nSettings changes require approval";
+        let cleaned = build_high_signal_text_for_app("Chrome", raw).text;
+        assert!(cleaned.contains("Access denied"));
+        assert!(cleaned.contains("Home service is not ready"));
+        assert!(cleaned.contains("Settings changes require approval"));
     }
 
     #[test]

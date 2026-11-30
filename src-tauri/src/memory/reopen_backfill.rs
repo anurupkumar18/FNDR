@@ -137,23 +137,27 @@ pub async fn run_reopen_backfill(
             .get_memories_by_ids(batch)
             .await
             .map_err(|e| e.to_string())?;
-        let upgraded = batch
-            .iter()
-            .filter_map(|id| current.get(id))
-            .filter_map(|record| {
-                let target = upgraded_reopen_target(record)?;
-                let mut record = record.clone();
-                record.apply_reopen_target(target);
-                Some(record)
-            })
-            .collect::<Vec<_>>();
-        store
-            .replace_memories_preserving_chunks(&upgraded)
-            .await
-            .map_err(|e| e.to_string())?;
+        let mut upgraded = 0;
+        for id in batch {
+            let Some(before) = current.get(id) else {
+                continue;
+            };
+            let Some(target) = upgraded_reopen_target(before) else {
+                continue;
+            };
+            let mut after = before.clone();
+            after.apply_reopen_target(target);
+            if store
+                .replace_review_if_unchanged(before, &after)
+                .await
+                .map_err(|e| e.to_string())?
+            {
+                upgraded += 1;
+            }
+        }
 
         checkpoint.last_id = Some(last_in_batch.clone());
-        checkpoint.upgraded += upgraded.len();
+        checkpoint.upgraded += upgraded;
         write_json_atomically(&checkpoint_path, &checkpoint);
         progress.phase = "running".into();
         progress.processed = processed_before(&checkpoint);

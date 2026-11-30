@@ -68,6 +68,10 @@ Seeded on 2026-10-04 from decisions already recorded in the repo as accepted or 
 
 | 2026-11-25 | Automatic repair preserves each stored observation and its timestamp and conditionally refreshes low-signal embeddings without deleting linked evidence. Defer the unsafe full-table reclaim and screenshot deletion until concurrent edits and file references can be protected. | Merge same-source observations; merge only within a chosen time window; introduce a new historical snapshot table | Owner requested that Investigate preserve history and delegated the fix | `src-tauri/src/ipc/commands/maintenance.rs`, `docs/evidence/W06/investigate-native-2026-11-25.md` |
 
+| 2026-11-29 | Reuse foreground/background admission across local embedding and text inference, with independent backend queues, existing cancellation budgets and content-free queue/service metrics. Preserve model and evidence contracts while removing measured MiniLM padding work. | Mutex-only scheduling; one global backend gate; parallel GGUF contexts; per-feature task runners; universal unmeasured generation deadlines | Kunj requested app-wide AI improvements directly; implementation choices delegated. Team review not recorded. | [ADR 042](../decisions/042-shared-local-model-admission.md) |
+
+| 2026-11-30 | Fence evidence publication with a session generation and short mutation gate; serialize config persistence separately and fail closed on abandoned erasure. | Fingerprint-only checks; statistics-cache invalidation; holding a lock across I/O; reopening publication when a cancelled erasure may still run | Kunj delegated implementation choices; team review not recorded | [ADR 043](../decisions/043-privacy-publication-generations.md) |
+
 ## Earlier accepted ADRs (background, before this log)
 
 These carry an "Accepted" status line and still shape the code. They predate the team process above, so they have no "who agreed".
@@ -80,6 +84,10 @@ These carry an "Accepted" status line and still shape the code. They predate the
 | [011](../decisions/011-event-driven-ui-status.md) Event-driven UI status | Accepted | |
 | [012](../decisions/012-required-model-gating.md) Required-model gating | Accepted (Gate 0) | |
 | [013](../decisions/013-release-channel-and-auto-update.md) Release channel and auto-update | Accepted (Gate 0) | |
+
+| 2026-11-30 | Memory maintenance conditionally updates the observed source row, keeps prior derived history, and uses only same-record source grounding. | Upsert, read-check-write, global store lock, cross-memory synthesis and silently pruned history (rejected) | Kunj delegated engineering choices; team review not recorded | [ADR 046](../decisions/046-conditional-memory-review.md) |
+
+| 2026-11-30 | Pixel models and MTMD contexts have a lexical native owner; global close covers loading/live text and pixel owners, and explicit installs use a pinned matching 2B bundle while main-only text remains usable. | Leaked static native state; unsafe reclamation or exit bypass; mixing smaller context into ownership; forcing projector installation for text inference | Kunj delegated engineering choices; team review not recorded | [ADR 052](../decisions/052-owned-pixel-runtime.md) |
 
 ## Open: not decided, do not treat as agreed
 

@@ -246,7 +246,7 @@ fn periodic_retention_removes_old_rows_and_compacts_child_chunks() {
     use fndr_lib::storage::{EdgeType, GraphEdge, GraphNode, MemoryChunkRecord, NodeType};
 
     let dir = tempfile::tempdir().expect("tempdir");
-    let store = Store::new(dir.path()).expect("store");
+    let store = std::sync::Arc::new(Store::new(dir.path()).expect("store"));
     let runtime = tokio::runtime::Runtime::new().expect("runtime");
     let now_ms = chrono::Utc::now().timestamp_millis();
     let mut old = synthetic_record(0, now_ms);
@@ -332,9 +332,30 @@ fn periodic_retention_removes_old_rows_and_compacts_child_chunks() {
         5
     );
     let nodes = runtime.block_on(store.get_all_nodes()).unwrap();
-    assert!(!nodes.iter().any(|node| node.id == old_node_id));
-    assert!(nodes.iter().any(|node| node.id == current_node_id));
+    assert!(nodes.is_empty(), "unattributed legacy graph cache is reset");
     assert!(runtime.block_on(store.get_all_edges()).unwrap().is_empty());
+    let retained = runtime
+        .block_on(store.get_memory_by_id(&current.id))
+        .unwrap()
+        .unwrap();
+    let state = std::sync::Arc::new(fndr_lib::AppState::new(
+        dir.path().to_path_buf(),
+        fndr_lib::config::Config::default(),
+        store.clone(),
+        std::sync::Arc::new(fndr_lib::storage::StateStore::new(dir.path()).unwrap()),
+        fndr_lib::graph::GraphStore::new(store.clone()),
+        None,
+    ));
+    runtime
+        .block_on(fndr_lib::context_runtime::sync_memory_record(
+            state.as_ref(),
+            &retained,
+            Some("screen"),
+        ))
+        .unwrap();
+    let rebuilt = runtime.block_on(store.get_all_nodes()).unwrap();
+    assert!(rebuilt.iter().any(|node| node.id == current_node_id));
+    assert!(!rebuilt.iter().any(|node| node.id == old_node_id));
     let versions_after = runtime
         .block_on(store.memory_chunks_table_scale_stats())
         .expect("chunk versions after")

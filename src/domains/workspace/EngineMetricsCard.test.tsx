@@ -236,9 +236,7 @@ describe("EngineMetricsCard", () => {
 
         render(<EngineMetricsCard enabled />);
 
-        expect(await screen.findByText("unavailable")).toHaveAccessibleDescription(
-            "Memory review status is unavailable.",
-        );
+        expect(await screen.findByRole("alert")).toHaveTextContent("Memory review status is unavailable.");
         expect(screen.queryByText("worker status unavailable")).not.toBeInTheDocument();
     });
 });

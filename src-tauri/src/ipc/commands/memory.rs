@@ -20,7 +20,7 @@ use tauri::State;
 /// leave graph nodes orphaned).
 pub(crate) async fn delete_memory_logic(
     store: &Store,
-    graph: &GraphStore,
+    _graph: &GraphStore,
     memory_id: &str,
 ) -> Result<bool, String> {
     let existing = store
@@ -50,10 +50,6 @@ pub(crate) async fn delete_memory_logic(
         }
     }
 
-    if let Err(err) = graph.delete_memory_node(memory_id).await {
-        cleanup_errors.push(format!("graph cleanup: {err}"));
-    }
-
     if !cleanup_errors.is_empty() {
         return Err(cleanup_errors.join("; "));
     }
@@ -81,8 +77,10 @@ pub async fn delete_memory(
     state: State<'_, Arc<AppState>>,
     memory_id: String,
 ) -> Result<bool, String> {
-    let deleted =
-        delete_memory_logic(&state.inner().store, &state.inner().graph, &memory_id).await?;
+    let mutation = state.begin_privacy_mutation();
+    let result = delete_memory_logic(&state.inner().store, &state.inner().graph, &memory_id).await;
+    mutation.finish();
+    let deleted = result?;
     if deleted {
         state.invalidate_memory_derived_caches();
     }
@@ -579,11 +577,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn delete_memory_logic_removes_the_memory_graph_node_but_keeps_the_shared_session_node() {
-        // MEM-07 invariant 10: deleting a memory must not leave its own
-        // graph node and edges behind. A session node it shares with other
-        // memories is left alone, since deleting one memory should not sever
-        // another memory's graph connectivity.
+    async fn delete_memory_logic_removes_source_and_unattributed_shared_graph_cache() {
+        // Legacy shared nodes omit ownership. Erasure resets that derived
+        // cache; retained source cards can safely rebuild it (ADR 051).
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().to_path_buf();
         let store = tokio::task::spawn_blocking(move || Store::new(&path).unwrap())
@@ -630,8 +626,8 @@ mod tests {
             "memory:mem-1 node should be gone, got {nodes_after:?}"
         );
         assert!(
-            nodes_after.iter().any(|n| n.id == session_node_id),
-            "shared session node {session_node_id} should survive, got {nodes_after:?}"
+            !nodes_after.iter().any(|n| n.id == session_node_id),
+            "unattributed session cache {session_node_id} must be removed, got {nodes_after:?}"
         );
 
         let edges_after = store.get_all_edges().await.expect("edges after");

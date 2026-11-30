@@ -7,9 +7,9 @@
 //! transformation of one `MemoryRecord`.
 //!
 //! ## Validation contract
-//! 1. **Grounding** — every entity / project / file-path / URL surfaced by
-//!    the reviewer must appear in the bounded evidence we passed in, or in
-//!    the same-day candidate id set. Hallucinated identifiers are rejected.
+//! 1. **Structural grounding** — URLs, file paths and qualified identifiers
+//!    must appear in retained source fields. This does not verify natural-language
+//!    claims; reviewed descriptions remain derived interpretations.
 //! 2. **Meta-narration** — `memory_context` and `display_summary` are routed
 //!    through [`narration_filter::clean_or_fallback_display_summary`]. If
 //!    scrubbing fails we fall back to a deterministic non-narrated summary.
@@ -20,12 +20,22 @@
 //!    V5 BGE 1024 chunks are not touched here; that surface is owned by the
 //!    explicit `reindex_memories_v5` path.
 
+use super::jobs::{self, WorkOutcome};
 use crate::embedding::Embedder;
 use crate::inference::extraction_evidence::has_source_evidence;
+use crate::inference::InferenceRunControl;
 use crate::memory_insight::derive_insight_for_record;
+use crate::privacy::policy::PolicyStamp;
 use crate::storage::{MemoryRecord, Store};
 use crate::summariser::narration_filter::clean_or_fallback_display_summary;
-use futures::future::BoxFuture;
+use crate::AppState;
+use futures::future::{BoxFuture, FutureExt};
+use sha2::{Digest, Sha256};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+use std::time::{Duration, Instant};
 
 use super::queue::MemoryReviewJob;
 use super::{
@@ -33,8 +43,6 @@ use super::{
     STATUS_PENDING_VISUAL_SEMANTICS, STATUS_REVIEWED_DAILY, STATUS_REVIEWED_LOCAL,
     STATUS_REVIEW_FAILED, SYNTHESIS_BRANCH_REVIEWED_DAILY, SYNTHESIS_BRANCH_REVIEWED_LOCAL,
 };
-
-const MAX_CLEAN_TEXT_CHARS: usize = 4000;
 
 /// Bounded evidence handed to the reviewer.
 #[derive(Debug, Clone)]
@@ -64,7 +72,11 @@ impl ReviewInput {
         if candidates.len() > MAX_SAME_DAY_CANDIDATES {
             candidates.truncate(MAX_SAME_DAY_CANDIDATES);
         }
-        let clean_text = clip_chars(&record.clean_text, MAX_CLEAN_TEXT_CHARS);
+        let clean_text = super::source::host_source(record)
+            .ok()
+            .flatten()
+            .map(|source| source.text)
+            .unwrap_or_default();
         Self {
             memory_id: record.id.clone(),
             app_name: record.app_name.clone(),
@@ -76,6 +88,19 @@ impl ReviewInput {
             synthesis_branch: record.synthesis_branch.clone(),
             same_day_candidates: candidates,
         }
+    }
+
+    fn from_source(
+        record: &MemoryRecord,
+        candidates: Vec<SameDayCandidate>,
+        source: &super::source::SourceInput,
+    ) -> Self {
+        let mut input = Self::from_record(record, candidates);
+        input.clean_text = source.text.clone();
+        input.current_memory_context.clear();
+        input.current_display_summary.clear();
+        input.synthesis_branch.clear();
+        input
     }
 
     pub fn candidate_ids(&self) -> Vec<String> {
@@ -105,6 +130,19 @@ pub trait ReviewProvider: Send + Sync {
         &'a self,
         input: &'a ReviewInput,
     ) -> BoxFuture<'a, Result<ReviewedMemory, String>>;
+
+    fn review_controlled<'a>(
+        &'a self,
+        input: &'a ReviewInput,
+        cancelled: Arc<AtomicBool>,
+        deadline: Instant,
+    ) -> BoxFuture<'a, Result<ReviewedMemory, String>> {
+        async move {
+            let _ = (cancelled, deadline);
+            self.review(input).await
+        }
+        .boxed()
+    }
 }
 
 /// How a successful review pass should be persisted. Selecting `ReviewedLocal`
@@ -222,21 +260,90 @@ pub async fn review_one_memory_with_mode(
     now_ms: i64,
     mode: ReviewWriteMode,
 ) -> Result<MemoryReviewOutcome, String> {
-    let Some(mut record) = store
-        .get_memory_by_id(&job.memory_id)
+    review_one_memory_inner(store, provider, embedder, job, now_ms, mode, None).await
+}
+
+pub(crate) async fn review_one_memory_for_state(
+    state: &AppState,
+    store: &Store,
+    provider: &dyn ReviewProvider,
+    embedder: Option<&Embedder>,
+    job: &MemoryReviewJob,
+    now_ms: i64,
+    mode: ReviewWriteMode,
+) -> Result<MemoryReviewOutcome, String> {
+    crate::system_resources::prepare_review_resources(
+        state,
+        mode != ReviewWriteMode::ReviewedLocal,
+    )
+    .await;
+    let stamp = state.privacy_policy.snapshot()?;
+    review_one_memory_inner(
+        store,
+        provider,
+        embedder,
+        job,
+        now_ms,
+        mode,
+        Some((state, &stamp)),
+    )
+    .await
+}
+
+fn allowed(
+    record: &MemoryRecord,
+    control: Option<(&AppState, &PolicyStamp)>,
+    mode: ReviewWriteMode,
+) -> bool {
+    control.is_none_or(|(state, stamp)| {
+        !state.is_paused.load(Ordering::SeqCst)
+            && !state.is_incognito.load(std::sync::atomic::Ordering::SeqCst)
+            && crate::context_runtime::retrieve::memory_is_permitted(
+                record,
+                &state.config.read().blocklist,
+            )
+            && state.privacy_policy.is_current(stamp)
+            && crate::system_resources::review_denial(state, mode != ReviewWriteMode::ReviewedLocal)
+                .is_none()
+    })
+}
+
+fn skipped(job: &MemoryReviewJob, reason: &str) -> MemoryReviewOutcome {
+    MemoryReviewOutcome::Skipped {
+        memory_id: job.memory_id.clone(),
+        reason: reason.into(),
+    }
+}
+
+async fn review_one_memory_inner(
+    store: &Store,
+    provider: &dyn ReviewProvider,
+    embedder: Option<&Embedder>,
+    job: &MemoryReviewJob,
+    now_ms: i64,
+    mode: ReviewWriteMode,
+    control: Option<(&AppState, &PolicyStamp)>,
+) -> Result<MemoryReviewOutcome, String> {
+    let mut rows = store
+        .get_memories_by_ids(&[job.memory_id.clone()])
         .await
-        .map_err(|err| err.to_string())?
-    else {
+        .map_err(|err| err.to_string())?;
+    let Some(mut record) = rows.remove(&job.memory_id) else {
         return Ok(MemoryReviewOutcome::Skipped {
             memory_id: job.memory_id.clone(),
             reason: "memory_not_found".to_string(),
         });
     };
 
+    let mut before = record.clone();
+    if !allowed(&before, control, mode) {
+        return Ok(skipped(job, "policy_changed"));
+    }
+
     if let Some(reason) = review_skip_reason(&record) {
         if mode.persists() && repair_skipped_visual_fallback(&mut record, reason) {
             store
-                .replace_memory_preserving_chunks(&record)
+                .replace_review_if_unchanged(&before, &record)
                 .await
                 .map_err(|err| err.to_string())?;
         }
@@ -246,15 +353,127 @@ pub async fn review_one_memory_with_mode(
         });
     }
 
-    let candidates = same_day_candidates(store, &record).await;
-    let input = ReviewInput::from_record(&record, candidates);
+    let resolved = if let Some((state, stamp)) = control {
+        super::source::resolve_state(
+            state,
+            &job.memory_id,
+            stamp,
+            chrono::Utc::now().timestamp_millis(),
+        )
+        .await?
+    } else {
+        super::source::host_source(&record)
+            .ok()
+            .flatten()
+            .map(|source| (record.clone(), source))
+    };
+    let Some((current, source)) = resolved else {
+        return Ok(skipped(job, "source_text_unavailable"));
+    };
+    if !allowed(&current, control, mode) {
+        return Ok(skipped(job, "policy_changed"));
+    }
+    record = current;
+    before = record.clone();
+    #[cfg(not(test))]
+    let mut budget = if control.is_some() && mode == ReviewWriteMode::ReviewedLocal {
+        let Some(permit) = crate::system_resources::reserve_review_budget() else {
+            return Ok(skipped(job, "review_time_budget"));
+        };
+        Some(permit)
+    } else {
+        None
+    };
+    let started = Instant::now();
+    let completed_at = || now_ms.saturating_add(started.elapsed().as_millis() as i64);
+    let native = InferenceRunControl {
+        cancelled: Arc::new(AtomicBool::new(false)),
+        deadline: started + Duration::from_secs(60),
+    };
+    struct CancelOnDrop(Arc<AtomicBool>);
+    impl Drop for CancelOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+    let _cancel = CancelOnDrop(native.cancelled.clone());
+    if let Some((state, stamp)) = control {
+        // Registration and the Off save/commit share the config writer ordering.
+        let config = state.config.read();
+        if mode == ReviewWriteMode::ReviewedLocal && !config.memory_review_enabled {
+            return Ok(skipped(job, "review_disabled"));
+        }
+        state.pending_memory_reviews.bind_cancel(&native.cancelled);
+        state.privacy_policy.bind_cancel(stamp, &native.cancelled)?;
+    }
+    if mode.persists() {
+        let Some(claimed) = jobs::try_claim_for_source(store, &before, now_ms, &source).await?
+        else {
+            return Ok(skipped(job, "work_not_due"));
+        };
+        before = claimed;
+        record = before.clone();
+    }
 
-    let reviewed = match provider.review(&input).await {
+    // Cross-record review requires dependency-aware readers before it can be safe.
+    let input = ReviewInput::from_source(&record, Vec::new(), &source);
+    let mut timed_out = false;
+    let result = tokio::select! {
+        value = provider.review_controlled(&input, native.cancelled.clone(), native.deadline) => {
+            #[cfg(not(test))]
+            if value.is_ok() {
+                if let Some(permit) = budget.as_mut() {
+                    permit.provider_completed();
+                }
+            }
+            value
+        },
+        _ = async {
+            loop {
+                if native.check().is_err() || !allowed(&before, control, mode) { break; }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        } => {
+            timed_out = Instant::now() >= native.deadline && !native.cancelled.load(Ordering::SeqCst);
+            native.cancelled.store(true, Ordering::SeqCst);
+            Err("Review stopped or timed out".into())
+        }
+    };
+    if native.check().is_err() || !allowed(&before, control, mode) {
+        timed_out |= Instant::now() >= native.deadline && !native.cancelled.load(Ordering::SeqCst);
+        if mode.persists() {
+            jobs::finish_claim(
+                store,
+                &before,
+                before.clone(),
+                if timed_out {
+                    WorkOutcome::Failed
+                } else {
+                    WorkOutcome::Cancelled
+                },
+                completed_at(),
+            )
+            .await?;
+        }
+        return Ok(skipped(
+            job,
+            if timed_out {
+                "review_timeout"
+            } else {
+                "policy_changed"
+            },
+        ));
+    }
+    let reviewed = match result {
         Ok(reviewed) => reviewed,
         Err(err) => {
             if mode.persists() {
                 mark_failed(&mut record, now_ms);
-                persist_failure(store, &record).await?;
+                if !jobs::finish_claim(store, &before, record, WorkOutcome::Failed, completed_at())
+                    .await?
+                {
+                    return Ok(skipped(job, "source_changed"));
+                }
             }
             return Ok(MemoryReviewOutcome::Failed {
                 memory_id: job.memory_id.clone(),
@@ -262,13 +481,16 @@ pub async fn review_one_memory_with_mode(
             });
         }
     };
-
     let validated = match validate_review(&reviewed, &input) {
         Ok(validated) => validated,
         Err(err) => {
             if mode.persists() {
                 mark_failed(&mut record, now_ms);
-                persist_failure(store, &record).await?;
+                if !jobs::finish_claim(store, &before, record, WorkOutcome::Failed, completed_at())
+                    .await?
+                {
+                    return Ok(skipped(job, "source_changed"));
+                }
             }
             return Ok(MemoryReviewOutcome::Failed {
                 memory_id: job.memory_id.clone(),
@@ -279,7 +501,7 @@ pub async fn review_one_memory_with_mode(
 
     let (merged_display_summary, narration_fallback_used) = {
         let url_ref = record.url.as_deref();
-        let candidate = summary_candidate(&validated, &record.display_summary);
+        let candidate = summary_candidate(&validated, "");
         clean_or_fallback_display_summary(
             &candidate,
             &record.app_name,
@@ -298,22 +520,92 @@ pub async fn review_one_memory_with_mode(
         mode.success_branch(),
     );
 
-    derive_insight_for_record(&mut record);
+    derive_source_insight(&mut record, &source);
 
-    if !crate::memory_embedding_document::refresh_text_vectors(&mut record, embedder)
-        && embedder.is_some()
-    {
-        tracing::warn!(
-            memory_id = %record.id,
-            "memory_review: embedder failed or returned another dimension; keeping prior vectors"
-        );
+    if !refresh_review_vectors(&mut record, embedder) && embedder.is_some() {
+        if mode.persists() {
+            jobs::finish_claim(
+                store,
+                &before,
+                before.clone(),
+                WorkOutcome::Failed,
+                completed_at(),
+            )
+            .await?;
+        }
+        return Ok(skipped(job, "embedding_unavailable"));
     }
-
+    if native.check().is_err() || !allowed(&before, control, mode) {
+        if mode.persists() {
+            jobs::finish_claim(
+                store,
+                &before,
+                before.clone(),
+                WorkOutcome::Cancelled,
+                completed_at(),
+            )
+            .await?;
+        }
+        return Ok(skipped(job, "policy_changed"));
+    }
+    if derivative_payload(&before) == derivative_payload(&record) {
+        if mode.persists() {
+            if !finish_content(
+                store,
+                &before,
+                before.clone(),
+                WorkOutcome::NoChange,
+                completed_at(),
+                control,
+                mode,
+                &source,
+            )
+            .await?
+            {
+                return Ok(skipped(job, "source_changed"));
+            }
+        }
+        return Ok(skipped(job, "no_content_change"));
+    }
     if mode.persists() {
-        store
-            .replace_memory_preserving_chunks(&record)
-            .await
-            .map_err(|err| err.to_string())?;
+        if append_review_history_from_source(
+            &before,
+            &mut record,
+            now_ms,
+            jobs::PIPELINE_VERSION,
+            &source,
+        )
+        .is_err()
+        {
+            jobs::finish_claim(
+                store,
+                &before,
+                before.clone(),
+                WorkOutcome::Quarantined,
+                completed_at(),
+            )
+            .await?;
+            return Ok(skipped(job, "history_capacity"));
+        }
+        let generation = record.reviewer_generation;
+        if !finish_content(
+            store,
+            &before,
+            record,
+            WorkOutcome::Completed,
+            completed_at(),
+            control,
+            mode,
+            &source,
+        )
+        .await?
+        {
+            return Ok(skipped(job, "source_changed"));
+        }
+        return Ok(MemoryReviewOutcome::Reviewed {
+            memory_id: before.id,
+            reviewer_generation: generation,
+        });
     }
 
     if narration_fallback_used {
@@ -329,6 +621,53 @@ pub async fn review_one_memory_with_mode(
         memory_id: record.id.clone(),
         reviewer_generation: record.reviewer_generation,
     })
+}
+
+async fn finish_content(
+    store: &Store,
+    before: &MemoryRecord,
+    after: MemoryRecord,
+    outcome: WorkOutcome,
+    now_ms: i64,
+    control: Option<(&AppState, &PolicyStamp)>,
+    mode: ReviewWriteMode,
+    expected: &super::source::SourceInput,
+) -> Result<bool, String> {
+    let _guard = store.source_projection_guard().await;
+    let resolved = if let Some((state, stamp)) = control {
+        super::source::resolve_admitted(
+            state,
+            &before.id,
+            stamp,
+            chrono::Utc::now().timestamp_millis(),
+        )
+        .await?
+    } else {
+        let mut rows = store
+            .get_memories_by_ids(&[before.id.clone()])
+            .await
+            .map_err(|e| e.to_string())?;
+        rows.remove(&before.id).and_then(|record| {
+            super::source::host_source(&record)
+                .ok()
+                .flatten()
+                .map(|source| (record, source))
+        })
+    };
+    let permitted = resolved
+        .is_some_and(|(current, source)| &source == expected && allowed(&current, control, mode));
+    if !permitted {
+        let _ = jobs::finish_claim_admitted(
+            store,
+            before,
+            before.clone(),
+            WorkOutcome::Cancelled,
+            now_ms,
+        )
+        .await?;
+        return Ok(false);
+    }
+    jobs::finish_claim_admitted(store, before, after, outcome, now_ms).await
 }
 
 /// The line to show on the card after a review. The reviewer's own line
@@ -381,8 +720,6 @@ fn apply_reviewed_to_record(
         record.next_steps.clear();
         record.todos.clear();
         record.action_items.clear();
-    } else if !reviewed.user_intent.trim().is_empty() {
-        record.user_intent = reviewed.user_intent.trim().to_string();
     }
     if !reviewed.activity_type.trim().is_empty() {
         record.activity_type = reviewed.activity_type.trim().to_string();
@@ -404,9 +741,31 @@ fn apply_reviewed_to_record(
     record.reviewed_at_ms = now_ms;
     record.reviewer_generation = record.reviewer_generation.saturating_add(1);
     record.synthesis_branch = success_branch.to_string();
-    if reviewed.confidence > 0.0 {
-        record.evidence_confidence = record.evidence_confidence.max(reviewed.confidence);
-    }
+    // Model confidence is not new source evidence and cannot raise its confidence.
+}
+
+pub(crate) fn derive_source_insight(
+    record: &mut MemoryRecord,
+    source: &super::source::SourceInput,
+) {
+    let mut input = MemoryRecord {
+        app_name: record.app_name.clone(),
+        window_title: record.window_title.clone(),
+        timestamp: record.timestamp,
+        clean_text: source.text.clone(),
+        display_summary: source.text.clone(),
+        snippet: source.text.clone(),
+        memory_context: source.text.clone(),
+        ocr_confidence: record.ocr_confidence,
+        ..Default::default()
+    };
+    derive_insight_for_record(&mut input);
+    record.insight_what_happened = input.insight_what_happened;
+    record.insight_why_mattered = input.insight_why_mattered;
+    record.insight_what_changed = input.insight_what_changed;
+    record.insight_context_thread = input.insight_context_thread;
+    record.insight_spans_json = input.insight_spans_json;
+    record.insight_card_confidence = input.insight_card_confidence;
 }
 
 fn mark_failed(record: &mut MemoryRecord, now_ms: i64) {
@@ -415,13 +774,6 @@ fn mark_failed(record: &mut MemoryRecord, now_ms: i64) {
     // capture wrote. We do not bump `reviewer_generation` on failure; that
     // counter is reserved for successful upgrades.
     let _ = now_ms;
-}
-
-async fn persist_failure(store: &Store, record: &MemoryRecord) -> Result<(), String> {
-    store
-        .replace_memory_preserving_chunks(record)
-        .await
-        .map_err(|err| err.to_string())
 }
 
 fn repair_skipped_visual_fallback(record: &mut MemoryRecord, reason: &str) -> bool {
@@ -501,21 +853,7 @@ fn validate_review(
 }
 
 fn build_evidence_blob(input: &ReviewInput) -> String {
-    let mut blob = String::new();
-    blob.push_str(&input.clean_text);
-    blob.push('\n');
-    blob.push_str(&input.window_title);
-    blob.push('\n');
-    if let Some(url) = &input.url {
-        blob.push_str(url);
-        blob.push('\n');
-    }
-    blob.push_str(&input.current_memory_context);
-    blob.push('\n');
-    blob.push_str(&input.current_display_summary);
-    blob.push('\n');
-    blob.push_str(&input.app_name);
-    blob
+    input.clean_text.clone()
 }
 
 fn first_ungrounded_structural_token(field: &str, evidence: &str) -> Option<String> {
@@ -541,56 +879,176 @@ fn narration_hits(value: &str) -> bool {
     crate::summariser::narration_filter::narration_filter_hits(value)
 }
 
-async fn same_day_candidates(store: &Store, record: &MemoryRecord) -> Vec<SameDayCandidate> {
-    let day_start = if record.timestamp > 0 {
-        record.timestamp - 24 * 60 * 60 * 1000
-    } else {
-        0
-    };
-    let day_end = if record.timestamp > 0 {
-        record.timestamp + 24 * 60 * 60 * 1000
-    } else {
-        i64::MAX
-    };
-    match store.get_memories_in_range(day_start, day_end).await {
-        Ok(records) => records
-            .into_iter()
-            // A leaf must not influence another memory's review through
-            // neighboring evidence, even though the leaf itself is skipped.
-            .filter(|r| r.id != record.id && !r.is_leaf_row())
-            .take(MAX_SAME_DAY_CANDIDATES * 2)
-            .map(|r| SameDayCandidate {
-                display_title: pick_candidate_title(&r),
-                id: r.id,
-            })
-            .collect(),
-        Err(err) => {
-            tracing::warn!(
-                memory_id = %record.id,
-                err = %err,
-                "memory_review: could not load same-day candidates"
-            );
-            Vec::new()
+/// Keep provenance aligned with the two vectors this maintenance path refreshes.
+/// Support and image vectors retain their old hashes; changed support text is stale.
+pub(crate) fn refresh_review_vectors(
+    record: &mut MemoryRecord,
+    embedder: Option<&Embedder>,
+) -> bool {
+    use crate::memory_embedding_document::*;
+    let refreshed = refresh_text_vectors(record, embedder);
+    let document = compose_memory_embedding_document(record, None);
+    let mut manifest = read_embedding_manifest(&record.raw_evidence).unwrap_or_else(|| {
+        build_embedding_manifest(
+            &document,
+            EmbeddingStatus::LegacyUnverified,
+            EmbeddingStatus::LegacyUnverified,
+            VisualSemanticSource::Unknown,
+        )
+    });
+    for hash in document.source_hashes() {
+        if !matches!(
+            hash.role,
+            EmbeddingRole::Primary | EmbeddingRole::Snippet | EmbeddingRole::Support
+        ) {
+            continue;
+        }
+        let previous = manifest
+            .source_hashes
+            .iter()
+            .find(|old| old.role == hash.role && old.ordinal == hash.ordinal);
+        let changed = previous != Some(&hash);
+        let updated =
+            refreshed && matches!(hash.role, EmbeddingRole::Primary | EmbeddingRole::Snippet);
+        if updated {
+            manifest
+                .source_hashes
+                .retain(|old| old.role != hash.role || old.ordinal != hash.ordinal);
+            manifest.source_hashes.push(hash.clone());
+        }
+        if updated || changed {
+            manifest.statuses.retain(|status| status.role != hash.role);
+            manifest.statuses.push(EmbeddingRoleStatus {
+                role: hash.role,
+                status: if updated {
+                    EmbeddingStatus::Ready
+                } else {
+                    EmbeddingStatus::StaleSourceText
+                },
+                reason: if updated {
+                    None
+                } else {
+                    Some("Review changed text without refreshing this vector".into())
+                },
+            });
         }
     }
+    record.raw_evidence = upsert_embedding_manifest(&record.raw_evidence, &manifest);
+    refreshed
 }
 
-fn pick_candidate_title(record: &MemoryRecord) -> String {
-    if !record.display_summary.trim().is_empty() {
-        record.display_summary.trim().chars().take(80).collect()
-    } else if !record.window_title.trim().is_empty() {
-        record.window_title.trim().chars().take(80).collect()
-    } else {
-        record.snippet.trim().chars().take(80).collect()
+/// Prior interpretations are inspectable in the existing raw-evidence inspector.
+/// A full history is retained up to the budget; at capacity we stop rewriting.
+pub(crate) fn append_review_history(
+    before: &MemoryRecord,
+    after: &mut MemoryRecord,
+    now_ms: i64,
+    contract: &str,
+) -> Result<(), String> {
+    let mut raw = serde_json::from_str::<serde_json::Value>(&after.raw_evidence)
+        .unwrap_or_else(|_| serde_json::json!({"legacy_raw_evidence": before.raw_evidence}));
+    if !raw.is_object() {
+        raw = serde_json::json!({"legacy_raw_evidence": raw});
     }
+    let input_sha256 = format!("{:x}", Sha256::digest(before.clean_text.as_bytes()));
+    let history = raw
+        .as_object_mut()
+        .unwrap()
+        .entry("review_history")
+        .or_insert_with(|| serde_json::json!([]))
+        .as_array_mut()
+        .ok_or("Invalid review history; original row retained")?;
+    if history.len() >= 32 {
+        return Err("Review history full; original row retained".into());
+    }
+    history.push(serde_json::json!({
+        "contract": contract, "at_ms": now_ms, "source_memory_id": before.id,
+        "input_scope": "stored_fields_unverified", "input_sha256": input_sha256,
+        "previous_generation": before.reviewer_generation,
+        "previous_status": before.enrichment_status, "previous_reviewed_at_ms": before.reviewed_at_ms,
+        "previous_synthesis_branch": before.synthesis_branch,
+        "previous_embedding_manifest": crate::memory_embedding_document::read_embedding_manifest(&before.raw_evidence),
+        "interpretation": "derived_unverified", "previous": derivative_payload(before)
+    }));
+    if serde_json::to_vec(history)
+        .map_err(|e| e.to_string())?
+        .len()
+        > 512 * 1024
+    {
+        return Err("Review history budget exceeded; original row retained".into());
+    }
+    after.raw_evidence = raw.to_string();
+    Ok(())
 }
 
-fn clip_chars(text: &str, max: usize) -> String {
-    if text.chars().count() <= max {
-        text.to_string()
-    } else {
-        text.chars().take(max).collect()
+pub(crate) fn append_review_history_from_source(
+    before: &MemoryRecord,
+    after: &mut MemoryRecord,
+    now_ms: i64,
+    contract: &str,
+    source: &super::source::SourceInput,
+) -> Result<(), String> {
+    append_review_history(before, after, now_ms, contract)?;
+    let mut raw: serde_json::Value =
+        serde_json::from_str(&after.raw_evidence).map_err(|e| e.to_string())?;
+    let entry = raw
+        .get_mut("review_history")
+        .and_then(serde_json::Value::as_array_mut)
+        .and_then(|history| history.last_mut())
+        .and_then(serde_json::Value::as_object_mut)
+        .ok_or("Review history missing")?;
+    entry.insert(
+        "input_scope".into(),
+        serde_json::json!("grounding_source_only_v1"),
+    );
+    entry.insert("source_kind".into(), serde_json::json!(source.kind));
+    entry.remove("input_sha256");
+    entry.insert("source_digest".into(), serde_json::json!(source.digest));
+    entry.insert(
+        "source_captured_at".into(),
+        serde_json::json!(source.captured_at),
+    );
+    if serde_json::to_vec(&raw["review_history"])
+        .map_err(|e| e.to_string())?
+        .len()
+        > 512 * 1024
+    {
+        return Err("Review history budget exceeded; original row retained".into());
     }
+    after.raw_evidence = raw.to_string();
+    Ok(())
+}
+
+fn derivative_payload(record: &MemoryRecord) -> serde_json::Value {
+    let value = serde_json::to_value(record).expect("MemoryRecord is serializable");
+    let fields = [
+        "memory_context",
+        "display_summary",
+        "topic",
+        "user_intent",
+        "intent_analysis",
+        "intent_score",
+        "next_steps",
+        "todos",
+        "action_items",
+        "activity_type",
+        "related_memory_ids",
+        "insight_what_happened",
+        "insight_why_mattered",
+        "insight_what_changed",
+        "insight_context_thread",
+        "snippet",
+        "summary_source",
+        "embedding_text",
+        "lexical_shadow",
+        "search_aliases",
+    ];
+    serde_json::Value::Object(
+        fields
+            .into_iter()
+            .map(|key| (key.into(), value[key].clone()))
+            .collect(),
+    )
 }
 
 // Compile-time check that the lifecycle constants stay stable across the
@@ -603,6 +1061,511 @@ mod tests {
     use super::*;
     use futures::future::FutureExt;
     use std::sync::Arc;
+
+    async fn race_fixture() -> (tempfile::TempDir, Arc<AppState>, MemoryReviewJob) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_path_buf();
+        let root = path.clone();
+        let store = tokio::task::spawn_blocking(move || Arc::new(Store::new(&root).unwrap()))
+            .await
+            .unwrap();
+        let root = path.clone();
+        let state_store = tokio::task::spawn_blocking(move || {
+            Arc::new(crate::storage::StateStore::new(&root).unwrap())
+        })
+        .await
+        .unwrap();
+        let graph = crate::graph::GraphStore::new(store.clone());
+        let state = Arc::new(AppState::new(
+            path,
+            crate::config::Config::default(),
+            store.clone(),
+            state_store,
+            graph,
+            None,
+        ));
+        let mut record = MemoryRecord {
+            id: "review-race".into(),
+            app_name: "Notes".into(),
+            window_title: "Parser tests".into(),
+            clean_text: "Keep the parser regression tests.".into(),
+            memory_context: "Prior derived description".into(),
+            display_summary: "Prior parser notes".into(),
+            raw_evidence: r#"{"source_kind":"ax"}"#.into(),
+            enrichment_status: STATUS_PENDING.into(),
+            ..Default::default()
+        };
+        super::super::source::seed_test_source(&mut record);
+        store.add_batch_preserving_ids(&[record]).await.unwrap();
+        let job = MemoryReviewJob {
+            memory_id: "review-race".into(),
+            day_bucket: String::new(),
+            enqueued_at_ms: 1,
+        };
+        (dir, state, job)
+    }
+
+    fn revised_description() -> ReviewedMemory {
+        ReviewedMemory {
+            memory_context: "Keep the parser regression tests.".into(),
+            display_summary: "Kept parser regression tests".into(),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn deletion_during_model_call_cannot_resurrect_source() {
+        struct DeletingProvider(Arc<Store>);
+        impl ReviewProvider for DeletingProvider {
+            fn review<'a>(
+                &'a self,
+                input: &'a ReviewInput,
+            ) -> BoxFuture<'a, Result<ReviewedMemory, String>> {
+                async move {
+                    self.0
+                        .delete_memory_by_id(&input.memory_id)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    Ok(revised_description())
+                }
+                .boxed()
+            }
+        }
+        let (_dir, state, job) = race_fixture().await;
+        let outcome = review_one_memory(
+            &state.store,
+            &DeletingProvider(state.store.clone()),
+            None,
+            &job,
+            2,
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(outcome, MemoryReviewOutcome::Skipped { reason, .. } if reason == "source_changed")
+        );
+        assert!(state
+            .store
+            .get_memory_by_id(&job.memory_id)
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn transient_private_mode_during_model_call_rejects_review() {
+        struct RevokingProvider(Arc<AppState>);
+        impl ReviewProvider for RevokingProvider {
+            fn review<'a>(
+                &'a self,
+                _: &'a ReviewInput,
+            ) -> BoxFuture<'a, Result<ReviewedMemory, String>> {
+                async move {
+                    self.0.set_incognito(true);
+                    self.0.set_incognito(false);
+                    Ok(revised_description())
+                }
+                .boxed()
+            }
+        }
+        let (_dir, state, job) = race_fixture().await;
+        let outcome = review_one_memory_for_state(
+            &state,
+            &state.store,
+            &RevokingProvider(state.clone()),
+            None,
+            &job,
+            2,
+            ReviewWriteMode::ReviewedLocal,
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(outcome, MemoryReviewOutcome::Skipped { reason, .. } if reason == "policy_changed")
+        );
+        let row = state
+            .store
+            .get_memory_by_id(&job.memory_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.memory_context, "Prior derived description");
+        assert_eq!(row.reviewer_generation, 0);
+    }
+
+    #[tokio::test]
+    async fn history_retains_prior_interpretation_and_identical_second_pass_is_not_change() {
+        let (_dir, state, job) = race_fixture().await;
+        let provider = StubProvider {
+            result: Ok(revised_description()),
+        };
+        let first = review_one_memory(&state.store, &provider, None, &job, 2)
+            .await
+            .unwrap();
+        assert!(matches!(first, MemoryReviewOutcome::Reviewed { .. }));
+        let row = state
+            .store
+            .get_memory_by_id(&job.memory_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let raw: serde_json::Value = serde_json::from_str(&row.raw_evidence).unwrap();
+        assert_eq!(raw["source_kind"], "ax");
+        assert_eq!(
+            raw["review_history"][0]["previous"]["memory_context"],
+            "Prior derived description"
+        );
+        let second = review_one_memory(&state.store, &provider, None, &job, 3)
+            .await
+            .unwrap();
+        assert!(
+            matches!(second, MemoryReviewOutcome::Skipped { reason, .. } if reason == "work_not_due")
+        );
+        let after = state
+            .store
+            .get_memory_by_id(&job.memory_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.raw_evidence, row.raw_evidence);
+        assert_eq!(after.reviewer_generation, row.reviewer_generation);
+    }
+
+    #[tokio::test]
+    async fn completed_source_is_not_recomputed_and_noop_has_terminal_checkpoint() {
+        use std::sync::atomic::AtomicUsize;
+        struct CountingProvider(AtomicUsize);
+        impl ReviewProvider for CountingProvider {
+            fn review<'a>(
+                &'a self,
+                _: &'a ReviewInput,
+            ) -> BoxFuture<'a, Result<ReviewedMemory, String>> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                async { Ok(revised_description()) }.boxed()
+            }
+        }
+        let (_dir, state, job) = race_fixture().await;
+        let provider = CountingProvider(AtomicUsize::new(0));
+        review_one_memory(&state.store, &provider, None, &job, 10)
+            .await
+            .unwrap();
+        review_one_memory(&state.store, &provider, None, &job, 11)
+            .await
+            .unwrap();
+        assert_eq!(provider.0.load(Ordering::SeqCst), 1);
+        let before = state
+            .store
+            .get_memory_by_id(&job.memory_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut after = before.clone();
+        let mut raw: serde_json::Value = serde_json::from_str(&after.raw_evidence).unwrap();
+        raw.as_object_mut().unwrap().remove("review_work");
+        after.raw_evidence = raw.to_string();
+        assert!(state
+            .store
+            .replace_review_if_unchanged(&before, &after)
+            .await
+            .unwrap());
+        let outcome = review_one_memory(&state.store, &provider, None, &job, 12)
+            .await
+            .unwrap();
+        assert!(
+            matches!(outcome, MemoryReviewOutcome::Skipped { reason, .. } if reason == "no_content_change")
+        );
+        let row = state
+            .store
+            .get_memory_by_id(&job.memory_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            jobs::read_work(&row).unwrap().state,
+            jobs::WorkState::NoChange
+        );
+        assert_eq!(row.reviewer_generation, before.reviewer_generation);
+        review_one_memory(&state.store, &provider, None, &job, 13)
+            .await
+            .unwrap();
+        assert_eq!(provider.0.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn background_off_then_on_during_provider_keeps_original_description() {
+        struct TogglingProvider(Arc<AppState>);
+        impl ReviewProvider for TogglingProvider {
+            fn review<'a>(
+                &'a self,
+                _: &'a ReviewInput,
+            ) -> BoxFuture<'a, Result<ReviewedMemory, String>> {
+                async move {
+                    super::super::settings::set_enabled_with_save(&self.0, false, |_| Ok(()))
+                        .unwrap();
+                    super::super::settings::set_enabled_with_save(&self.0, true, |_| Ok(()))
+                        .unwrap();
+                    Ok(revised_description())
+                }
+                .boxed()
+            }
+        }
+        let (_dir, state, job) = race_fixture().await;
+        let result = review_one_memory_for_state(
+            &state,
+            &state.store,
+            &TogglingProvider(state.clone()),
+            None,
+            &job,
+            2,
+            ReviewWriteMode::ReviewedLocal,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(result, MemoryReviewOutcome::Skipped { .. }));
+        let row = state
+            .store
+            .get_memory_by_id(&job.memory_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.memory_context, "Prior derived description");
+        let work = jobs::read_work(&row).unwrap();
+        assert_eq!(work.state, jobs::WorkState::Retry);
+        assert_eq!(work.attempts, 0);
+    }
+
+    #[tokio::test]
+    async fn provider_receives_host_quotes_instead_of_compacted_generated_text() {
+        struct Provider(std::sync::Mutex<Vec<ReviewInput>>);
+        impl ReviewProvider for Provider {
+            fn review<'a>(
+                &'a self,
+                input: &'a ReviewInput,
+            ) -> BoxFuture<'a, Result<ReviewedMemory, String>> {
+                self.0.lock().unwrap().push(input.clone());
+                async { Ok(revised_description()) }.boxed()
+            }
+        }
+        let (_dir, state, job) = race_fixture().await;
+        let before = state
+            .store
+            .get_memory_by_id(&job.memory_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut compacted = before.clone();
+        compacted.clean_text = "False generated summary: delete all parser tests.".into();
+        compacted.memory_context = compacted.clean_text.clone();
+        compacted.display_summary = compacted.clean_text.clone();
+        assert!(state
+            .store
+            .replace_review_if_unchanged(&before, &compacted)
+            .await
+            .unwrap());
+        let provider = Provider(std::sync::Mutex::new(Vec::new()));
+        let result = review_one_memory(&state.store, &provider, None, &job, 2)
+            .await
+            .unwrap();
+        assert!(matches!(result, MemoryReviewOutcome::Reviewed { .. }));
+        let inputs = provider.0.lock().unwrap();
+        assert_eq!(inputs[0].clean_text, "Keep the parser regression tests.");
+        assert!(
+            inputs[0].current_memory_context.is_empty()
+                && inputs[0].current_display_summary.is_empty()
+        );
+        drop(inputs);
+        let current = state
+            .store
+            .get_memory_by_id(&job.memory_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(current.clean_text, compacted.clean_text);
+    }
+
+    #[tokio::test]
+    async fn review_revalidates_verbatim_before_publishing() {
+        struct RecordingProvider {
+            state: Arc<AppState>,
+            action: &'static str,
+            captured_at: i64,
+            inputs: std::sync::Mutex<Vec<ReviewInput>>,
+        }
+        impl ReviewProvider for RecordingProvider {
+            fn review<'a>(
+                &'a self,
+                input: &'a ReviewInput,
+            ) -> BoxFuture<'a, Result<ReviewedMemory, String>> {
+                self.inputs.lock().unwrap().push(input.clone());
+                async move {
+                    match self.action {
+                        "sweep" => self
+                            .state
+                            .store
+                            .delete_all_verbatim()
+                            .await
+                            .map_err(|e| e.to_string())?,
+                        "changed" | "expired" => self
+                            .state
+                            .store
+                            .put_verbatim(&[crate::storage::VerbatimEntry {
+                                memory_id: input.memory_id.clone(),
+                                text: if self.action == "changed" {
+                                    "A different source says ship."
+                                } else {
+                                    "The retained source says do not ship."
+                                }
+                                .into(),
+                                captured_at: if self.action == "expired" {
+                                    self.captured_at - 8 * 86_400_000
+                                } else {
+                                    self.captured_at
+                                },
+                            }])
+                            .await
+                            .map_err(|e| e.to_string())?,
+                        "off" => self.state.config.write().verbatim.enabled = false,
+                        _ => {}
+                    }
+                    Ok(ReviewedMemory {
+                        memory_context: "The retained source says do not ship.".into(),
+                        display_summary: "Release remains blocked".into(),
+                        ..Default::default()
+                    })
+                }
+                .boxed()
+            }
+        }
+        for action in ["unchanged", "sweep", "changed", "expired", "off"] {
+            let (_dir, state, job) = race_fixture().await;
+            let before = state
+                .store
+                .get_memory_by_id(&job.memory_id)
+                .await
+                .unwrap()
+                .unwrap();
+            let mut altered = before.clone();
+            altered.raw_evidence = r#"{"source_kind":"ax"}"#.into();
+            altered.clean_text = "Generated snippet says ship the release.".into();
+            altered.memory_context = "False old claim: release shipped.".into();
+            altered.display_summary = "False old claim: release shipped.".into();
+            assert!(state
+                .store
+                .replace_review_if_unchanged(&before, &altered)
+                .await
+                .unwrap());
+            let at = chrono::Utc::now().timestamp_millis();
+            state
+                .store
+                .put_verbatim(&[crate::storage::VerbatimEntry {
+                    memory_id: job.memory_id.clone(),
+                    text: "The retained source says do not ship.".into(),
+                    captured_at: at,
+                }])
+                .await
+                .unwrap();
+            let provider = RecordingProvider {
+                state: state.clone(),
+                action,
+                captured_at: at,
+                inputs: std::sync::Mutex::new(Vec::new()),
+            };
+            let outcome = review_one_memory_for_state(
+                &state,
+                &state.store,
+                &provider,
+                None,
+                &job,
+                at,
+                ReviewWriteMode::ReviewedLocal,
+            )
+            .await
+            .unwrap();
+            let inputs = provider.inputs.lock().unwrap();
+            assert_eq!(inputs.len(), 1, "{action}");
+            assert_eq!(
+                inputs[0].clean_text,
+                "The retained source says do not ship."
+            );
+            assert!(
+                inputs[0].current_memory_context.is_empty()
+                    && inputs[0].current_display_summary.is_empty()
+            );
+            drop(inputs);
+            let after = state
+                .store
+                .get_memory_by_id(&job.memory_id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(after.clean_text, altered.clean_text);
+            if action != "unchanged" {
+                assert!(
+                    matches!(outcome, MemoryReviewOutcome::Skipped { .. }),
+                    "{action}"
+                );
+                assert_eq!(after.memory_context, altered.memory_context);
+                let work = jobs::read_work(&after).unwrap();
+                assert_eq!(work.state, jobs::WorkState::Retry);
+                assert_eq!(work.attempts, 0);
+            } else {
+                assert!(matches!(outcome, MemoryReviewOutcome::Reviewed { .. }));
+                let raw: serde_json::Value = serde_json::from_str(&after.raw_evidence).unwrap();
+                assert_eq!(raw["review_history"][0]["source_kind"], "verbatim_v1");
+                assert_eq!(
+                    raw["review_history"][0]["input_scope"],
+                    "grounding_source_only_v1"
+                );
+                assert!(raw["review_history"][0]["source_digest"].is_string());
+                let stamp = state.privacy_policy.snapshot().unwrap();
+                let (_, same_source) =
+                    super::super::source::resolve_state(&state, &job.memory_id, &stamp, at)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                assert!(!jobs::ready_for_source(&after, at + 1, &same_source));
+                state
+                    .store
+                    .put_verbatim(&[crate::storage::VerbatimEntry {
+                        memory_id: job.memory_id.clone(),
+                        text: "The retained source now says the release is approved.".into(),
+                        captured_at: at,
+                    }])
+                    .await
+                    .unwrap();
+                let (_, changed_source) =
+                    super::super::source::resolve_state(&state, &job.memory_id, &stamp, at)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                assert!(jobs::ready_for_source(&after, at + 2, &changed_source));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn absent_or_unsupported_source_never_calls_provider() {
+        let (_dir, state, job) = race_fixture().await;
+        let before = state
+            .store
+            .get_memory_by_id(&job.memory_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut invalid = before.clone();
+        invalid.raw_evidence = r#"{"source_evidence":{"version":99}}"#.into();
+        assert!(state
+            .store
+            .replace_review_if_unchanged(&before, &invalid)
+            .await
+            .unwrap());
+        let outcome = review_one_memory(&state.store, &PanicProvider, None, &job, 2)
+            .await
+            .unwrap();
+        assert!(
+            matches!(outcome, MemoryReviewOutcome::Skipped { reason, .. } if reason == "source_text_unavailable")
+        );
+    }
 
     struct StubProvider {
         result: Result<ReviewedMemory, String>,
@@ -756,10 +1719,26 @@ mod tests {
     }
 
     #[test]
+    fn prior_generated_description_cannot_ground_its_own_url() {
+        let mut source = input("mem-1", "Plain source text without any URL.", Vec::new());
+        source.current_memory_context = "Read https://invented.invalid/plan".into();
+        source.current_display_summary = source.current_memory_context.clone();
+        let output = ReviewedMemory {
+            memory_context: source.current_memory_context.clone(),
+            display_summary: source.current_display_summary.clone(),
+            ..Default::default()
+        };
+        assert!(matches!(
+            validate_review(&output, &source),
+            Err(ReviewError::GroundingViolation(_))
+        ));
+    }
+
+    #[test]
     fn grounded_url_in_evidence_passes() {
         let mut i = input(
             "mem-1",
-            "Reviewed the docs at the LanceDB site.",
+            "Reviewed the docs at https://lancedb.com/docs",
             Vec::new(),
         );
         i.url = Some("https://lancedb.com/docs".to_string());
@@ -877,7 +1856,7 @@ mod tests {
                         memory_context: "Reviewed parser behavior with the regression tests."
                             .into(),
                         display_summary: "Reviewed parser regression tests".into(),
-                        related_memory_ids: vec!["observed-neighbor".into()],
+                        related_memory_ids: Vec::new(),
                         ..Default::default()
                     })
                 }
@@ -889,7 +1868,7 @@ mod tests {
         let store = tokio::task::spawn_blocking(move || Store::new(&path).unwrap())
             .await
             .unwrap();
-        let record = MemoryRecord {
+        let mut record = MemoryRecord {
             id: "observed-target".into(),
             timestamp: 1_700_000_000_000,
             app_name: "VS Code".into(),
@@ -899,6 +1878,7 @@ mod tests {
             enrichment_status: STATUS_PENDING.into(),
             ..Default::default()
         };
+        super::super::source::seed_test_source(&mut record);
         let mut neighbor = record.clone();
         neighbor.id = "observed-neighbor".into();
         let mut note = record.clone();
@@ -929,15 +1909,7 @@ mod tests {
         assert!(matches!(outcome, MemoryReviewOutcome::Reviewed { .. }));
         let inputs = provider.0.lock().unwrap();
         assert_eq!(inputs.len(), 1);
-        assert!(inputs[0]
-            .same_day_candidates
-            .iter()
-            .any(|candidate| candidate.id == "observed-neighbor"));
-        assert!(!inputs[0]
-            .same_day_candidates
-            .iter()
-            .any(|candidate| candidate.id == "agent-neighbor"
-                || candidate.display_title.contains("INJECTED_NOTE_MARKER")));
+        assert!(inputs[0].same_day_candidates.is_empty());
     }
 
     #[tokio::test]
@@ -965,6 +1937,7 @@ mod tests {
         record.snippet_embedding = vec![0.0; 384];
         record.support_embedding = vec![0.0; 384];
 
+        super::super::source::seed_test_source(&mut record);
         store
             .add_batch_preserving_ids(&[record.clone()])
             .await
@@ -1048,6 +2021,7 @@ mod tests {
         record.snippet_embedding = vec![0.0; 384];
         record.support_embedding = vec![0.0; 384];
 
+        super::super::source::seed_test_source(&mut record);
         store
             .add_batch_preserving_ids(&[record.clone()])
             .await
@@ -1113,6 +2087,7 @@ mod tests {
         record.snippet_embedding = vec![0.0; 384];
         record.support_embedding = vec![0.0; 384];
 
+        super::super::source::seed_test_source(&mut record);
         store
             .add_batch_preserving_ids(&[record.clone()])
             .await

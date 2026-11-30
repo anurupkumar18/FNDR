@@ -53,6 +53,11 @@ mod macos_idle {
     }
 }
 
+/// Seconds since any keyboard or pointer input.
+pub fn any_input_idle_seconds() -> f64 {
+    macos_idle::get_idle_seconds()
+}
+
 /// Seconds since the last key press, scroll or click.
 pub fn content_input_idle_seconds() -> f64 {
     macos_idle::get_content_input_idle_seconds()

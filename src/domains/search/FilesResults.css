@@ -85,6 +85,10 @@
     cursor: pointer;
 }
 
+.files-results-list .file-result[data-thumbnail] {
+    padding-left: 54px;
+}
+
 .files-results-list .file-result[data-selected="true"] {
     background: var(--bg-2, rgba(127, 127, 127, 0.12));
 }

@@ -89,7 +89,7 @@ pub use investigate::*;
 mod peer;
 pub use peer::*;
 
-mod graph;
+pub(crate) mod graph;
 pub use graph::*;
 
 mod glasses_import;

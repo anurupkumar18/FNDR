@@ -9,7 +9,6 @@
 //! running. The daily command goes a step further and re-checks the pressure
 //! gate inside the pipeline so a long-running batch can abort gracefully.
 
-use crate::embedding::Embedder;
 use crate::memory_review::{
     backfill_memory_review_in_range, parse_day_range_local, run_daily_memory_review,
     BackfillReviewSummary, DailyReviewSummary, InferenceReviewProvider,
@@ -28,16 +27,7 @@ pub async fn run_daily_memory_review_cmd(
     let state = state.inner().clone();
 
     let provider = build_provider(&state)?;
-    let embedder = match Embedder::new() {
-        Ok(e) => Some(e),
-        Err(err) => {
-            tracing::warn!(
-                err = %err,
-                "run_daily_memory_review: embedder unavailable; continuing without re-embed"
-            );
-            None
-        }
-    };
+    let embedder = super::common::shared_embedder()?;
 
     let (start_ms, end_ms) = parse_day_range_local(&date)?;
     let now_ms = chrono::Utc::now().timestamp_millis();
@@ -46,7 +36,7 @@ pub async fn run_daily_memory_review_cmd(
         &state,
         &state.store,
         provider.as_ref(),
-        embedder.as_ref(),
+        Some(embedder),
         &date,
         start_ms,
         end_ms,
@@ -76,6 +66,30 @@ fn build_provider(
         "Inference engine is not loaded; daily review requires a local model".to_string()
     })?;
     Ok(Box::new(InferenceReviewProvider::new(inference)))
+}
+
+#[tauri::command]
+pub async fn set_memory_review_enabled(
+    state: State<'_, Arc<AppState>>,
+    enabled: bool,
+) -> Result<crate::memory_review::MemoryReviewWorkerStatus, String> {
+    let state = state.inner().clone();
+    let owner = state.clone();
+    tokio::task::spawn_blocking(move || {
+        crate::memory_review::settings::set_enabled_with_save(&owner, enabled, |next| {
+            next.save().map_err(|e| e.to_string())
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    Ok(crate::memory_review::worker_status(&state))
+}
+
+#[tauri::command]
+pub async fn retry_memory_reviews(
+    state: State<'_, Arc<AppState>>,
+) -> Result<crate::memory_review::RetryReviewSummary, String> {
+    crate::memory_review::settings::retry_failed_reviews(state.inner()).await
 }
 
 #[cfg(test)]

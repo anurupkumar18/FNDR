@@ -192,6 +192,15 @@ describe("Onboarding model step", () => {
         expect(screen.queryByRole("button", { name: /^Skip for now/ })).toBeNull();
     });
 
+    it("continues with an installed text model whose image support is missing", async () => {
+        listAvailableModels.mockResolvedValue([{ ...qwenInfo(true), pixel_available: false, bundle_download_url: "https://example.test/qwen.gguf" }, minilmInfo(true)]);
+        render(<Onboarding onComplete={() => {}} />);
+        fireEvent.click(await screen.findByLabelText(/natural voice/));
+        fireEvent.click(await screen.findByRole("button", { name: /Use Qwen3-VL · 2B/ }));
+        await waitFor(() => expect(saveOnboardingState).toHaveBeenCalledWith(expect.objectContaining({ step: "permissions", model_downloaded: true, model_id: "qwen3-vl-2b" })));
+        expect(downloadModel).not.toHaveBeenCalled();
+    });
+
     it("uses available Apple text inference without downloading Qwen and still offers Qwen", async () => {
         getAppleModelStatus.mockResolvedValue({ availability: "available", enabled: true });
         listAvailableModels.mockResolvedValue([qwenInfo(), minilmInfo(true)]);

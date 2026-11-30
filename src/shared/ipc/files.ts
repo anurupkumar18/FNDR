@@ -6,6 +6,22 @@ export type FileKind = "screenshot" | "image" | "pdf" | "doc" | "audio" | "video
 export type SegmentKind =
     | "name" | "image" | "ocr" | "page" | "page_image" | "chunk" | "audio" | "frame" | "lines" | "cells";
 
+export interface FilesPolicyStamp { session: string; generation: number }
+export interface FilesStamped<T> { value: T; policy_stamp: FilesPolicyStamp }
+export interface FilesPassage { text: string | null; policy_stamp: FilesPolicyStamp }
+
+export interface FileEvidenceProvenance {
+    contract_version: number;
+    source_namespace: string;
+    resource_id: string;
+    revision: Record<string, unknown>;
+    observation_id: string;
+    observed_at_ms: number;
+    acquisition: string;
+    anchor: Record<string, unknown>;
+    dependencies: unknown[];
+}
+
 export interface FileHit {
     path: string;
     kind: FileKind;
@@ -17,6 +33,9 @@ export interface FileHit {
     keyword_rank: number | null;
     segment: SegmentKind;
     segment_id: number;
+    provenance?: FileEvidenceProvenance | null;
+    evidence_availability?: "unknown_legacy" | "current_only";
+    observed_path_at_ms?: number | null;
     /** PDF page, or seconds into a recording or video. */
     loc: number | null;
     loc_end: number | null;
@@ -29,12 +48,17 @@ export interface FileHit {
     focus: number | null;
 }
 
+export type FilesSemanticStatus = "words_only" | "ready" | "index_contract_unknown" | "helper_contract_mismatch" | "helper_unavailable" | "observation_filter_unsupported";
+
 export interface FilesSearchResult {
     hits: FileHit[];
     /** The first `strong` hits are strong; the rest are weaker matches. */
     strong: number;
     /** False when the search used words only. */
     meaning: boolean;
+    semantic_status?: FilesSemanticStatus;
+    observation_coverage_incomplete?: boolean;
+    policy_stamp?: FilesPolicyStamp;
 }
 
 export type FilesState =
@@ -134,12 +158,15 @@ export function filesSearch(
     kinds?: FileKind[],
     limit?: number,
     wordsOnly?: boolean,
+    observationContext?: string,
+    timeFilter?: string | null,
+    appFilter?: string | null,
 ): Promise<FilesSearchResult> {
-    return invoke("files_search", { query, kinds, limit, wordsOnly });
+    return invoke("files_search", { query, kinds, limit, wordsOnly, observationContext, timeFilter, appFilter });
 }
 
 /** Quick Look's thumbnails as data URLs by path, `pixels` wide at most; a file it can't draw is left out. */
-export function filesThumbnails(paths: string[], pixels?: number): Promise<Record<string, string>> {
+export function filesThumbnails(paths: string[], pixels?: number): Promise<FilesStamped<Record<string, string>>> {
     return invoke("files_thumbnails", { paths, pixels });
 }
 
@@ -191,7 +218,7 @@ export function filesCopy(path: string): Promise<void> {
 }
 
 /** A data URL: the picture, or the matched page or frame. */
-export function filesPreview(path: string, kind: FileKind, page?: number, seconds?: number): Promise<string> {
+export function filesPreview(path: string, kind: FileKind, page?: number, seconds?: number): Promise<FilesStamped<string>> {
     return invoke("files_preview", { path, kind, page, seconds });
 }
 
@@ -243,12 +270,12 @@ export function filesOpenPrivacySettings(): Promise<void> {
 }
 
 /** The text a hit matched in: a page, a stretch of a document, the lines of code. */
-export function filesPassage(path: string, segmentId: number): Promise<string | null> {
-    return invoke("files_passage", { path, segmentId });
+export function filesPassage(path: string, segmentId: number, provenance?: FileEvidenceProvenance | null): Promise<FilesPassage> {
+    return invoke("files_passage", { path, segmentId, provenance: provenance ?? null });
 }
 
 /** A stretch of a recording or video from `seconds`, as a data URL to play. */
-export function filesClip(path: string, kind: FileKind, seconds: number): Promise<string> {
+export function filesClip(path: string, kind: FileKind, seconds: number): Promise<FilesStamped<string>> {
     return invoke("files_clip", { path, kind, seconds });
 }
 

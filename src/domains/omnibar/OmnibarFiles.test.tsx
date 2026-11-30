@@ -1,3 +1,4 @@
+vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn().mockResolvedValue(() => undefined) }));
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 
@@ -72,12 +73,12 @@ describe("Quick Find with Files search", () => {
         ipcMocks.searchMemoryCards.mockResolvedValue([memory]);
         ipcMocks.notchDoSkills.mockResolvedValue([]);
         ipcMocks.dismissOmnibar.mockResolvedValue(undefined);
-        fileMocks.filesSearch.mockResolvedValue({ hits: [leasePage], strong: 1, meaning: true });
+        fileMocks.filesSearch.mockResolvedValue({ hits: [leasePage], strong: 1, meaning: true, policy_stamp: { session: "test", generation: 0 } });
         fileMocks.filesOpen.mockResolvedValue("searching pets");
         fileMocks.filesReveal.mockResolvedValue(undefined);
         fileMocks.filesCopy.mockResolvedValue(undefined);
-        fileMocks.filesPreview.mockResolvedValue("data:image/jpeg;base64,AAAA");
-        fileMocks.filesPassage.mockResolvedValue("Other pets need written consent.");
+        fileMocks.filesPreview.mockResolvedValue({ value: "data:image/jpeg;base64,AAAA", policy_stamp: { session: "test", generation: 0 } });
+        fileMocks.filesPassage.mockResolvedValue({ text: "Other pets need written consent.", policy_stamp: { session: "test", generation: 0 } });
         fileMocks.filesStatus.mockResolvedValue({
             state: "idle",
             detail: null,
@@ -87,7 +88,7 @@ describe("Quick Find with Files search", () => {
             reader_found: true,
         });
         fileMocks.filesSettingsGet.mockResolvedValue({ enabled: true, folders: ["/Users/a"], code_folders: [] });
-        fileMocks.filesThumbnails.mockResolvedValue({ "/Users/a/Documents/lease.pdf": "data:image/png;base64,AAAA" });
+        fileMocks.filesThumbnails.mockResolvedValue({ value: { "/Users/a/Documents/lease.pdf": "data:image/png;base64,AAAA" }, policy_stamp: { session: "test", generation: 0 } });
         fileMocks.filesQuickLook.mockImplementation((path?: string) => Promise.resolve(Boolean(path)));
         fileMocks.filesOpenInWindow.mockResolvedValue(undefined);
         fileMocks.filesEditors.mockResolvedValue([]);
@@ -136,7 +137,7 @@ describe("Quick Find with Files search", () => {
 
         fireEvent.keyDown(box, { key: "y", metaKey: true });
         expect(await screen.findByRole("region", { name: "Preview of lease.pdf" })).toBeInTheDocument();
-        await waitFor(() => expect(fileMocks.filesPassage).toHaveBeenCalledWith("/Users/a/Documents/lease.pdf", 7));
+        await waitFor(() => expect(fileMocks.filesPassage).toHaveBeenCalledWith("/Users/a/Documents/lease.pdf", 7, undefined));
         await waitFor(() => expect(screen.getByRole("region", { name: "Preview of lease.pdf" })).toHaveTextContent("Other pets need written consent."));
         expect(fileMocks.filesPreview).toHaveBeenCalledWith("/Users/a/Documents/lease.pdf", "pdf", 3, undefined);
     });
@@ -160,7 +161,7 @@ describe("Quick Find with Files search", () => {
 
     it("folds weaker matches, previews with Space once arrowed in, and closes the preview before Quick Find", async () => {
         const weaker = { ...leasePage, path: "/Users/a/Documents/old-lease.pdf", segment_id: 8 };
-        fileMocks.filesSearch.mockResolvedValue({ hits: [leasePage, weaker], strong: 1, meaning: true });
+        fileMocks.filesSearch.mockResolvedValue({ hits: [leasePage, weaker], strong: 1, meaning: true, policy_stamp: { session: "test", generation: 0 } });
         render(<OmnibarApp />);
         const box = screen.getByRole("searchbox", { name: "Search your memory" });
         fireEvent.change(box, { target: { value: "file: pets" } });
@@ -186,7 +187,7 @@ describe("Quick Find with Files search", () => {
     });
 
     it("says why a files-only search found nothing", async () => {
-        fileMocks.filesSearch.mockResolvedValue({ hits: [], strong: 0, meaning: true });
+        fileMocks.filesSearch.mockResolvedValue({ hits: [], strong: 0, meaning: true, policy_stamp: { session: "test", generation: 0 } });
         fileMocks.filesSettingsGet.mockResolvedValue({ enabled: true, folders: [], code_folders: [] });
         render(<OmnibarApp />);
         fireEvent.change(screen.getByRole("searchbox", { name: "Search your memory" }), { target: { value: "file: pets" } });

@@ -59,5 +59,11 @@ test("Files search filters PDF and code results and previews the matched passage
     await expect(files.getByRole("option")).toHaveCount(1);
     await expect(files.getByRole("option")).toContainText("search.ts");
     await page.screenshot({ path: info.outputPath("files-code-scope.png"), fullPage: true });
+    const row = files.getByRole("option");
+    await row.locator("img").dispatchEvent("error");
+    await expect(row.locator("img")).toHaveCount(0);
+    await expect(row).toContainText("search.ts");
+    await expect(row).toContainText("searchAtlasFiles");
+    await page.screenshot({ path: info.outputPath("files-code-thumbnail-error.png"), fullPage: true });
     expect(errors).toEqual([]);
 });

@@ -39,6 +39,19 @@ pub async fn compose_answer(
     engine: Option<&InferenceEngine>,
     store: &Store,
 ) -> ComposedAnswer {
+    compose_answer_controlled(plan, fused, evidence, verify, engine, store, None, None).await
+}
+
+pub(crate) async fn compose_answer_controlled(
+    plan: &QueryPlan,
+    fused: &[FusedHit],
+    evidence: &EvidencePack,
+    verify: VerifyOutcome,
+    engine: Option<&InferenceEngine>,
+    store: &Store,
+    control: Option<&crate::inference::InferenceRunControl>,
+    model_question: Option<&str>,
+) -> ComposedAnswer {
     let cards = compose_cards(plan, fused, evidence, store).await;
     let surfacing_reasons: Vec<_> = fused.iter().map(|h| h.surfacing_reason.clone()).collect();
 
@@ -56,7 +69,18 @@ pub async fn compose_answer(
 
     let context_str = render_context(fused, evidence, store).await;
     let answer_text = if let Some(engine) = engine {
-        let raw = engine.answer(&plan.raw, &context_str).await;
+        let raw = match control {
+            Some(control) => {
+                engine
+                    .answer_controlled(
+                        model_question.unwrap_or(&plan.raw),
+                        &context_str,
+                        control.clone(),
+                    )
+                    .await
+            }
+            None => engine.answer(&plan.raw, &context_str).await,
+        };
         let raw_trim = raw.trim();
         if raw_trim.is_empty()
             || !has_minimum_substance(raw_trim)

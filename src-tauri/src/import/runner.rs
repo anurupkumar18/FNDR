@@ -235,7 +235,9 @@ impl ImportRunner {
             retention
         };
         let window_days = window_days.clamp(1, ceiling);
+        let stamp = app.privacy_policy.snapshot()?;
         let cancel = Arc::new(AtomicBool::new(false));
+        app.privacy_policy.bind_cancel(&stamp, &cancel)?;
         let status = ImportStatus {
             source: source_id.to_string(),
             state: RunState::Running,
@@ -303,31 +305,37 @@ impl ImportRunner {
     /// the saved cursor.
     pub async fn forget(&self, app: &AppState, source_id: &str) -> Result<usize, String> {
         let source = self.source(source_id)?;
-        self.cancel(source_id);
-        for _ in 0..FORGET_WAIT_ATTEMPTS {
-            if self.status(source_id).state != RunState::Running {
-                break;
+        let mutation = app.begin_privacy_mutation();
+        let result = async {
+            self.cancel(source_id);
+            for _ in 0..FORGET_WAIT_ATTEMPTS {
+                if self.status(source_id).state != RunState::Running {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
-        if self.status(source_id).state == RunState::Running {
-            return Err("The import is still stopping. Try again in a moment.".to_string());
-        }
+            if self.status(source_id).state == RunState::Running {
+                return Err("The import is still stopping. Try again in a moment.".to_string());
+            }
 
-        let records = app
-            .store
-            .memories_by_source_type(&source.kind().source_type())
-            .await
-            .map_err(|err| err.to_string())?;
-        let removed =
-            crate::privacy::erase::erase_memories(&app.store, &app.graph, &records).await?;
-        cursor::clear(&app.state_store, source.kind())?;
-        cursor::clear_tombstones(&app.state_store, source.kind())?;
-        consent::set(&app.state_store, source.kind(), false)?;
-        self.inner.slots.lock().remove(source_id);
-        app.invalidate_memory_derived_caches();
-        tracing::info!(source = source_id, rows = removed, "import:forgotten");
-        Ok(removed)
+            let records = app
+                .store
+                .memories_by_source_type(&source.kind().source_type())
+                .await
+                .map_err(|err| err.to_string())?;
+            let removed =
+                crate::privacy::erase::erase_memories(&app.store, &app.graph, &records).await?;
+            cursor::clear(&app.state_store, source.kind())?;
+            cursor::clear_tombstones(&app.state_store, source.kind())?;
+            consent::set(&app.state_store, source.kind(), false)?;
+            self.inner.slots.lock().remove(source_id);
+            app.invalidate_memory_derived_caches();
+            tracing::info!(source = source_id, rows = removed, "import:forgotten");
+            Ok(removed)
+        }
+        .await;
+        mutation.finish();
+        result
     }
 }
 

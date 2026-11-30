@@ -247,6 +247,26 @@ export type VerifyOutcome =
     | { kind: "partial_answer"; missing: string[] }
     | { kind: "not_enough_evidence"; reason: string };
 
+export interface PrivacyPolicyStamp { session: string; generation: number }
+
+export function listenPrivacyPolicyChanges(handler: (stamp: PrivacyPolicyStamp) => void): Promise<() => void> {
+    return listen<PrivacyPolicyStamp>("privacy-policy-changed", (event) => handler(event.payload));
+}
+
+export interface ConversationScope {
+    user_intent: string;
+    app: string | null;
+    time: string | null;
+}
+
+export interface AnswerObservation {
+    label: string;
+    quote: string;
+    memory_ids: string[];
+    source_sha256: string;
+    line: number;
+}
+
 export interface ComposedAnswer {
     query: string;
     answer: string;
@@ -255,6 +275,10 @@ export interface ComposedAnswer {
     verify_outcome: VerifyOutcome;
     surfacing_reasons: SurfacingReason[];
     debug_trace?: unknown;
+    conversation_scope?: ConversationScope | null;
+    policy_stamp?: PrivacyPolicyStamp;
+    observations?: AnswerObservation[];
+    observations_only?: boolean;
 }
 
 export interface FndrSearchResponse {
@@ -266,8 +290,28 @@ export async function fndrSearch(query: string, limit?: number): Promise<FndrSea
     return invoke("fndr_search", { query, limit });
 }
 
-export async function fndrAnswer(query: string, limit?: number): Promise<ComposedAnswer> {
-    return invoke("fndr_answer", { query, limit });
+export async function fndrAnswer(query: string, limit?: number, options?: {
+    chat_id: string;
+    run_id: string;
+    scope?: ConversationScope;
+    isCurrent?: () => boolean;
+    ready?: Promise<void>;
+}): Promise<ComposedAnswer> {
+    if (!options) return invoke("fndr_answer", { query, limit });
+    await options.ready;
+    if (options.isCurrent && !options.isCurrent()) throw new Error("Answer stopped.");
+    const ticket = await invoke<string>("fndr_answer_register", { chatId: options.chat_id, runId: options.run_id });
+    if (options.isCurrent && !options.isCurrent()) {
+        await fndrAnswerStop(options.chat_id, options.run_id);
+        throw new Error("Answer stopped.");
+    }
+    const answer = await invoke<ComposedAnswer>("fndr_answer_run", { query, limit, chatId: options.chat_id, runId: options.run_id, ticket, scope: options.scope });
+    if (!answer.policy_stamp) throw new Error("Answer privacy status unavailable.");
+    return answer;
+}
+
+export async function fndrAnswerStop(chatId: string, runId: string): Promise<void> {
+    return invoke("fndr_answer_stop", { chatId, runId });
 }
 
 export async function fndrBuildContextPack(args: {
@@ -371,12 +415,18 @@ export interface MeetingBriefMemory {
     id: string;
     title: string;
     appName: string;
-    timestamp: number;
+    timestamp: number | null;
     snippet: string;
+    sourceCategory?: "recorded" | "pending" | "complete" | "captured_text";
+    sourceLine?: number;
+    sourceSha256?: string | null;
 }
 
 /** The next calendar meeting and what FNDR remembers that bears on it. */
 export interface MeetingBrief {
+    policyStamp?: PrivacyPolicyStamp;
+    window?: { kind: "previous_scheduled_occurrence" | "recent"; fromMs: number; throughMs: number };
+    observationsAreHeuristic?: boolean;
     state: MeetingBriefState;
     title: string | null;
     startsAt: number | null;
@@ -419,6 +469,7 @@ export interface MemoryScoreBreakdown {
 }
 
 export interface MemoryDebugInspector {
+    policy_stamp?: PrivacyPolicyStamp;
     memory_id: string;
     memory_context: string;
     project: string;
@@ -1129,30 +1180,33 @@ export interface InsightGraphSubgraph {
 export type GraphNode = InsightGraphNode;
 export type GraphEdge = InsightGraphEdge;
 
-export async function getFullGraph(): Promise<InsightGraphSubgraph> {
-    return invoke<InsightGraphSubgraph>("get_full_graph");
+export interface GraphRead<T> {
+    value: T;
+    policy_stamp: PrivacyPolicyStamp;
+    coverage: "complete" | "incomplete";
 }
 
-export async function getGraphForProject(projectLabel: string): Promise<InsightGraphSubgraph> {
-    return invoke<InsightGraphSubgraph>("get_graph_for_project", { projectLabel });
+export async function getFullGraph(): Promise<GraphRead<InsightGraphSubgraph>> {
+    return invoke("get_full_graph");
 }
 
-export async function getNodeDetail(id: string): Promise<InsightGraphNode | null> {
-    return invoke<InsightGraphNode | null>("get_node_detail", { id });
+export async function getGraphForProject(projectLabel: string): Promise<GraphRead<InsightGraphSubgraph>> {
+    return invoke("get_graph_for_project", { projectLabel });
 }
 
-export async function findGraphPath(
-    from: string,
-    to: string
-): Promise<{ nodes: string[]; avg_confidence: number } | null> {
-    return invoke<{ nodes: string[]; avg_confidence: number } | null>("find_graph_path", { from, to });
+export async function getNodeDetail(id: string): Promise<GraphRead<InsightGraphNode | null>> {
+    return invoke("get_node_detail", { id });
 }
 
-export async function getGodNodes(k = 8): Promise<{
+export async function findGraphPath(from: string, to: string): Promise<GraphRead<{ nodes: string[]; avg_confidence: number } | null>> {
+    return invoke("find_graph_path", { from, to });
+}
+
+export async function getGodNodes(k = 8): Promise<GraphRead<{
     nodes: [string, number][];
     louvain: Record<string, number>;
     cluster_0_name: string;
-}> {
+}>> {
     return invoke("get_god_nodes", { k });
 }
 
@@ -1792,6 +1846,13 @@ export async function getRuntimeMetrics(): Promise<RuntimeMetricsSnapshot> {
 }
 
 export interface MemoryReviewWorkerStatus {
+    configured_enabled: boolean;
+    last_scan_at_ms: number;
+    pending_in_last_scan: number;
+    retry_in_last_scan: number;
+    quarantined_in_last_scan: number;
+    completed_in_last_scan: number;
+    unchanged_in_last_scan: number;
     queue_depth: number;
     last_review_at_ms: number;
     last_error_kind: string | null;
@@ -1804,6 +1865,14 @@ export interface MemoryReviewWorkerStatus {
  *  progressing or blocked by inference unavailability / system pressure. */
 export async function getMemoryReviewStatus(): Promise<MemoryReviewWorkerStatus> {
     return invoke<MemoryReviewWorkerStatus>("get_memory_review_status");
+}
+
+export async function setMemoryReviewEnabled(enabled: boolean): Promise<MemoryReviewWorkerStatus> {
+    return invoke("set_memory_review_enabled", { enabled });
+}
+
+export async function retryMemoryReviews(): Promise<{ reset: number; processed: number; deferred: boolean }> {
+    return invoke("retry_memory_reviews");
 }
 
 export type DailyReviewOutcome =

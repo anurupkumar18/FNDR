@@ -501,6 +501,8 @@ pub struct ModelInfo {
     pub required: bool,
     pub filename: String,
     pub download_url: String,
+    pub pixel_available: Option<bool>,
+    pub bundle_download_url: Option<String>,
 }
 
 #[tauri::command]
@@ -512,10 +514,17 @@ pub async fn list_available_models(app: AppHandle) -> Result<Vec<ModelInfo>, Str
         .iter()
         .map(|model| {
             let downloaded = models::is_model_available(model.id, Some(app_data_dir.as_path()));
+            let pixel_available = (model.id == crate::inference::model_config::MULTIMODAL_MODEL_ID)
+                .then(|| models::qwen3_vl_2b_fully_available(Some(app_data_dir.as_path())));
+            let incomplete_bundle = downloaded && pixel_available == Some(false);
             ModelInfo {
                 id: model.id.to_string(),
                 name: model.name.to_string(),
-                description: model.description.to_string(),
+                description: if incomplete_bundle {
+                    "Text model installed. Add the matching image projector to enable image understanding.".into()
+                } else { model.description.to_string() },
+                pixel_available,
+                bundle_download_url: incomplete_bundle.then(|| model.download_url.to_string()),
                 size_bytes: model.size_bytes,
                 size_label: model.size_label.to_string(),
                 quality_label: model.quality_label.to_string(),
@@ -601,6 +610,21 @@ pub struct AiRuntimeStatus {
 }
 
 static DOWNLOAD_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+struct DownloadAdmission;
+impl DownloadAdmission {
+    fn acquire() -> Result<Self, String> {
+        if DOWNLOAD_IN_PROGRESS.swap(true, Ordering::SeqCst) {
+            Err("Model files are busy. Try again when the current operation finishes.".into())
+        } else {
+            Ok(Self)
+        }
+    }
+}
+impl Drop for DownloadAdmission {
+    fn drop(&mut self) {
+        DOWNLOAD_IN_PROGRESS.store(false, Ordering::SeqCst);
+    }
+}
 static DOWNLOAD_STATUS: OnceLock<Mutex<ModelDownloadStatus>> = OnceLock::new();
 
 fn now_ms() -> i64 {
@@ -709,20 +733,26 @@ pub async fn download_model(
     download_url: String,
     filename: String,
 ) -> Result<(), String> {
+    let definition = validate_download_request(&model_id, &download_url, &filename)?;
+    let admission = DownloadAdmission::acquire()?;
     let app_data_dir = crate::config::fndr_app_data_dir(app.path()).map_err(|e| e.to_string())?;
-    if let Some(definition) = models::model_by_id(&model_id) {
-        let available = available_disk_bytes(&app_data_dir)?;
-        let required = definition.size_bytes.saturating_add(definition.size_bytes / 10);
-        if available < required {
-            return Err(format!(
-                "Not enough free disk space for {}. Free up at least {} more before downloading.",
-                definition.name,
-                required.saturating_sub(available),
-            ));
-        }
-    }
-    if DOWNLOAD_IN_PROGRESS.swap(true, Ordering::SeqCst) {
-        return Err("A download is already in progress".into());
+    let directory = models::models_dir(&app_data_dir);
+    let (admission, plan) = tokio::task::spawn_blocking(move || {
+        // Keep file-operation admission until hashing finishes even if the
+        // command waiter is dropped; a canceled waiter cannot start more probes.
+        let plan = download_plan(definition, &directory);
+        (admission, plan)
+    })
+    .await
+    .map_err(|e| format!("Model verification task failed: {e}"))?;
+    let available = available_disk_bytes(&app_data_dir)?;
+    let required = plan.total_bytes.saturating_add(plan.total_bytes / 10);
+    if available < required {
+        return Err(format!(
+            "Not enough free disk space for {}. Free up at least {} more before downloading.",
+            definition.name,
+            required.saturating_sub(available),
+        ));
     }
     let dest_path = models::models_dir(app_data_dir.as_path()).join(&filename);
     let temp_path = models::partial_model_path(app_data_dir.as_path(), &filename);
@@ -737,7 +767,7 @@ pub async fn download_model(
             destination_path: Some(dest_path.display().to_string()),
             temp_path: Some(temp_path.display().to_string()),
             bytes_downloaded: 0,
-            total_bytes: 0,
+            total_bytes: plan.total_bytes,
             percent: 0.0,
             done: false,
             error: None,
@@ -750,13 +780,13 @@ pub async fn download_model(
     let model_id_clone = model_id.clone();
 
     tokio::spawn(async move {
+        let _admission = admission;
         let result =
-            download_model_files(&app_clone, &model_id_clone, &download_url, &filename).await;
+            download_model_files(&app_clone, &model_id_clone, &download_url, &filename, plan).await;
 
         if let Err(ref e) = result {
             emit_download_failure(&app_clone, &model_id_clone, e.clone());
         }
-        DOWNLOAD_IN_PROGRESS.store(false, Ordering::SeqCst);
     });
 
     Ok(())
@@ -782,43 +812,119 @@ fn available_disk_bytes(path: &std::path::Path) -> Result<u64, String> {
     }
 }
 
-/// Download every file a model needs: pinned extra files first (they are
-/// small), then the main weights file last so its completion event marks the
-/// whole model ready.
+/// Progress describes the bytes missing for this explicit operation. A fresh
+/// install includes the whole bundle; an image addon excludes its verified main.
+struct DownloadPlan {
+    total_bytes: u64,
+    verified_files: std::collections::HashSet<&'static str>,
+}
+impl DownloadPlan {
+    fn progress_credit(&self, filename: &str, bytes: u64) -> u64 {
+        if self.verified_files.contains(filename) {
+            0
+        } else {
+            bytes
+        }
+    }
+}
+
+/// Hash only during the serialized explicit operation, never status polling.
+fn download_plan(definition: &models::ModelDefinition, directory: &Path) -> DownloadPlan {
+    let main = std::iter::once((definition.filename, definition.sha256));
+    let extras = definition
+        .extra_files
+        .iter()
+        .map(|file| (file.filename, file.sha256));
+    let mut plan = DownloadPlan {
+        total_bytes: definition.size_bytes,
+        verified_files: Default::default(),
+    };
+    for (filename, expected) in main.chain(extras) {
+        let path = directory.join(filename);
+        let Ok(metadata) = path.metadata() else {
+            continue;
+        };
+        if metadata.is_file()
+            && expected.is_some_and(|digest| models::verify_file_sha256(&path, digest).is_ok())
+        {
+            plan.verified_files.insert(filename);
+            plan.total_bytes = plan.total_bytes.saturating_sub(metadata.len());
+        }
+    }
+    plan
+}
+
+fn validate_download_request(
+    model_id: &str,
+    url: &str,
+    filename: &str,
+) -> Result<&'static models::ModelDefinition, String> {
+    let definition = models::model_by_id(model_id).ok_or("Unknown model id")?;
+    if filename != definition.filename || url != definition.download_url {
+        return Err("Download does not match the model catalog; refresh the model list.".into());
+    }
+    Ok(definition)
+}
+
+fn bundle_progress(
+    model_id: &str,
+    completed: u64,
+    file_bytes: u64,
+    total: u64,
+    done: bool,
+) -> DownloadProgress {
+    let bytes_downloaded = completed.saturating_add(file_bytes).min(total);
+    let percent = if done {
+        100.0
+    } else if total > 0 {
+        (100.0 * bytes_downloaded as f64 / total as f64).min(99.9) as f32
+    } else {
+        0.0
+    };
+    DownloadProgress {
+        model_id: model_id.into(),
+        bytes_downloaded,
+        total_bytes: total,
+        percent,
+        done,
+        error: None,
+    }
+}
+
+/// Verify the complete catalog bundle, transferring only missing files.
+/// Already verified files contribute no bytes to this operation's progress.
 async fn download_model_files(
     app: &AppHandle,
     model_id: &str,
     download_url: &str,
     filename: &str,
+    plan: DownloadPlan,
 ) -> Result<(), String> {
-    if let Some(definition) = models::model_by_id(model_id) {
-        let app_data_dir =
-            crate::config::fndr_app_data_dir(app.path()).map_err(|e| e.to_string())?;
-        let models_dir = models::models_dir(app_data_dir.as_path());
-        for extra in definition.extra_files {
-            let dest = models_dir.join(extra.filename);
-            let already_valid = dest.is_file()
-                && match extra.sha256 {
-                    Some(expected) => models::verify_file_sha256(&dest, expected).is_ok(),
-                    None => true,
-                };
-            if already_valid {
-                continue;
-            }
-            if dest.is_file() {
-                emit_download_log(
-                    app,
-                    &format!(
-                        "Existing {} does not match the pinned checksum; re-downloading.",
-                        extra.filename
-                    ),
-                );
-                let _ = tokio::fs::remove_file(&dest).await;
-            }
-            do_download(app, model_id, extra.download_url, extra.filename, false).await?;
-        }
+    let definition = validate_download_request(model_id, download_url, filename)?;
+    let mut completed = 0;
+    for extra in definition.extra_files {
+        completed += do_download(
+            app,
+            model_id,
+            extra.download_url,
+            extra.filename,
+            false,
+            completed,
+            &plan,
+        )
+        .await?;
     }
-    do_download(app, model_id, download_url, filename, true).await
+    do_download(
+        app,
+        model_id,
+        download_url,
+        filename,
+        true,
+        completed,
+        &plan,
+    )
+    .await?;
+    Ok(())
 }
 
 #[tauri::command]
@@ -910,7 +1016,9 @@ async fn do_download(
     url: &str,
     filename: &str,
     is_final_file: bool,
-) -> Result<(), String> {
+    completed_bytes: u64,
+    plan: &DownloadPlan,
+) -> Result<u64, String> {
     use tokio::io::AsyncWriteExt;
 
     emit_download_log(
@@ -927,28 +1035,44 @@ async fn do_download(
     let partial_path = models::partial_model_path(app_data_dir.as_path(), filename);
 
     mutate_download_status(app, |status| {
+        status.filename = Some(filename.to_string());
+        status.download_url = Some(url.to_string());
         status.destination_path = Some(dest_path.display().to_string());
         status.temp_path = Some(partial_path.display().to_string());
     });
 
-    if dest_path.exists() {
-        let file_size = dest_path.metadata().map(|meta| meta.len()).unwrap_or(0);
-        emit_download_log(
-            app,
-            "Model file already exists. Marking download as complete.",
-        );
-        emit_download_progress(
-            app,
-            DownloadProgress {
-                model_id: model_id.to_string(),
-                bytes_downloaded: file_size,
-                total_bytes: file_size,
-                percent: 100.0,
-                done: is_final_file,
-                error: None,
-            },
-        );
-        return Ok(());
+    if dest_path.is_file() {
+        let verify_path = dest_path.clone();
+        let expected = models::expected_sha256_for(model_id, filename);
+        let valid = tokio::task::spawn_blocking(move || {
+            expected.map_or(true, |digest| {
+                models::verify_file_sha256(&verify_path, digest).is_ok()
+            })
+        })
+        .await
+        .map_err(|e| format!("Checksum task failed: {e}"))?;
+        if valid {
+            let file_size = dest_path.metadata().map_err(|e| e.to_string())?.len();
+            let credited = plan.progress_credit(filename, file_size);
+            emit_download_log(app, "Existing file verified.");
+            emit_download_progress(
+                app,
+                bundle_progress(
+                    model_id,
+                    completed_bytes,
+                    credited,
+                    plan.total_bytes,
+                    is_final_file,
+                ),
+            );
+            return Ok(credited);
+        }
+        emit_download_log(app, "Existing file failed verification.");
+        // Keep the old path until the replacement has been fully verified.
+    }
+
+    if plan.verified_files.contains(filename) {
+        return Err("Model files changed after verification. Retry the download.".into());
     }
 
     // Get HF token from env if available (for gated models)
@@ -1034,8 +1158,6 @@ async fn do_download(
         resume_from
     };
 
-    let total_bytes = response.content_length().unwrap_or(0) + resume_from;
-
     let raw_file = tokio::fs::OpenOptions::new()
         .create(true)
         .write(true)
@@ -1058,22 +1180,15 @@ async fn do_download(
         file.write_all(&chunk).await.map_err(|e| e.to_string())?;
         bytes_downloaded += chunk.len() as u64;
 
-        let percent = if total_bytes > 0 {
-            (bytes_downloaded as f32 / total_bytes as f32) * 100.0
-        } else {
-            0.0
-        };
-
         emit_download_progress(
             app,
-            DownloadProgress {
-                model_id: model_id.to_string(),
+            bundle_progress(
+                model_id,
+                completed_bytes,
                 bytes_downloaded,
-                total_bytes,
-                percent,
-                done: false,
-                error: None,
-            },
+                plan.total_bytes,
+                false,
+            ),
         );
     }
 
@@ -1113,17 +1228,15 @@ async fn do_download(
 
     emit_download_progress(
         app,
-        DownloadProgress {
-            model_id: model_id.to_string(),
+        bundle_progress(
+            model_id,
+            completed_bytes,
             bytes_downloaded,
-            total_bytes,
-            percent: 100.0,
-            done: is_final_file,
-            error: None,
-        },
+            plan.total_bytes,
+            is_final_file,
+        ),
     );
-
-    Ok(())
+    Ok(bytes_downloaded)
 }
 
 #[tauri::command]
@@ -1145,10 +1258,10 @@ pub async fn delete_ai_model(
     if fname.components().count() != 1 || filename.contains('/') || filename.contains('\\') {
         return Err("Invalid filename".into());
     }
+    let admission = DownloadAdmission::acquire()?;
     let app_data_dir = crate::config::fndr_app_data_dir(app.path()).map_err(|e| e.to_string())?;
     let models_dir = models::models_dir(app_data_dir.as_path());
     let final_path = models_dir.join(fname);
-    let partial_path = models::partial_model_path(app_data_dir.as_path(), &filename);
 
     let should_unload = state
         .inner()
@@ -1159,17 +1272,62 @@ pub async fn delete_ai_model(
         state.inner().replace_ai_engines(None);
     }
 
-    if final_path.exists() {
-        tokio::fs::remove_file(&final_path)
-            .await
-            .map_err(|e| e.to_string())?;
+    tokio::task::spawn_blocking(move || {
+        let _admission = admission;
+        // The guard rejects reinitialization until removal finishes. It lives
+        // inside this job even when the async command waiter is canceled.
+        let _deleting = crate::inference::unload_pixel_model_for_delete(&final_path)?;
+        for path in model_removal_paths(&models_dir, &filename, models::catalog()) {
+            if path.exists() {
+                std::fs::remove_file(path).map_err(|e| e.to_string())?;
+            }
+        }
+        Ok::<(), String>(())
+    })
+    .await
+    .map_err(|e| format!("Model removal task failed: {e}"))?
+}
+
+/// Canonical Qwen removal includes its verified catalog companion. Legacy or
+/// custom projectors remain untouched, as do companions shared by another
+/// installed catalog model. Hashing runs only in the explicit blocking removal.
+fn model_removal_paths(
+    directory: &Path,
+    filename: &str,
+    catalog: &[models::ModelDefinition],
+) -> Vec<PathBuf> {
+    let mut paths = vec![
+        directory.join(filename),
+        directory.join(format!("{filename}.partial")),
+    ];
+    let Some(model) = catalog.iter().find(|model| {
+        model.id == crate::inference::model_config::MULTIMODAL_MODEL_ID
+            && model.filename == filename
+    }) else {
+        return paths;
+    };
+    for extra in model.extra_files {
+        let shared = catalog.iter().any(|other| {
+            other.id != model.id
+                && directory.join(other.filename).is_file()
+                && other
+                    .extra_files
+                    .iter()
+                    .any(|file| file.filename == extra.filename)
+        });
+        if shared {
+            continue;
+        }
+        let path = directory.join(extra.filename);
+        if extra
+            .sha256
+            .is_some_and(|digest| models::verify_file_sha256(&path, digest).is_ok())
+        {
+            paths.push(path);
+        }
+        paths.push(directory.join(format!("{}.partial", extra.filename)));
     }
-    if partial_path.exists() {
-        tokio::fs::remove_file(&partial_path)
-            .await
-            .map_err(|e| e.to_string())?;
-    }
-    Ok(())
+    paths
 }
 
 #[cfg(test)]
@@ -1179,6 +1337,183 @@ mod tests {
         system_settings_url,
     };
     use std::path::Path;
+
+    #[test]
+    fn canonical_removal_keeps_custom_and_shared_projectors() {
+        const DIGEST: &str = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
+        let model = crate::models::ModelDefinition {
+            filename: "main.gguf",
+            extra_files: &[crate::models::ExtraModelFile {
+                filename: "projector.gguf",
+                download_url: "unused",
+                sha256: Some(DIGEST),
+            }],
+            ..*crate::models::model_by_id("qwen3-vl-2b").unwrap()
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        std::fs::write(dir.join("main.gguf"), b"main").unwrap();
+        std::fs::write(dir.join("projector.gguf"), b"hello").unwrap();
+        std::fs::write(dir.join("projector.gguf.partial"), b"partial").unwrap();
+        std::fs::write(dir.join("legacy-F16.gguf"), b"custom").unwrap();
+        let paths = super::model_removal_paths(dir, "main.gguf", &[model]);
+        assert!(paths.contains(&dir.join("projector.gguf")));
+        assert!(paths.contains(&dir.join("projector.gguf.partial")));
+        assert!(!paths.contains(&dir.join("legacy-F16.gguf")));
+        let shared = crate::models::ModelDefinition {
+            id: "another-model",
+            filename: "other.gguf",
+            ..model
+        };
+        std::fs::write(dir.join("other.gguf"), b"other").unwrap();
+        let shared_paths = super::model_removal_paths(dir, "main.gguf", &[model, shared]);
+        assert!(!shared_paths.contains(&dir.join("projector.gguf")));
+        assert!(!shared_paths.contains(&dir.join("projector.gguf.partial")));
+        std::fs::write(dir.join("projector.gguf"), b"custom replacement").unwrap();
+        assert!(!super::model_removal_paths(dir, "main.gguf", &[model])
+            .contains(&dir.join("projector.gguf")));
+        let direct = super::model_removal_paths(dir, "legacy-F16.gguf", &[model]);
+        assert_eq!(
+            direct,
+            vec![
+                dir.join("legacy-F16.gguf"),
+                dir.join("legacy-F16.gguf.partial")
+            ]
+        );
+        std::fs::write(dir.join("projector.gguf"), b"hello").unwrap();
+        for path in paths {
+            if path.exists() {
+                std::fs::remove_file(path).unwrap();
+            }
+        }
+        assert!(!dir.join("main.gguf").exists());
+        assert!(!dir.join("projector.gguf").exists());
+        assert!(!dir.join("projector.gguf.partial").exists());
+        assert!(dir.join("legacy-F16.gguf").exists());
+        assert!(dir.join("other.gguf").exists());
+    }
+
+    #[test]
+    fn model_install_and_removal_share_exclusive_admission() {
+        let install = super::DownloadAdmission::acquire().unwrap();
+        assert!(super::DownloadAdmission::acquire().is_err());
+        drop(install);
+        let removal = super::DownloadAdmission::acquire().unwrap();
+        assert!(super::DownloadAdmission::acquire().is_err());
+        drop(removal);
+        assert!(super::DownloadAdmission::acquire().is_ok());
+    }
+
+    #[test]
+    fn image_addon_reserves_only_missing_verified_bundle_bytes() {
+        const DIGEST: &str = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
+        let model = crate::models::ModelDefinition {
+            filename: "main.bin",
+            sha256: Some(DIGEST),
+            size_bytes: 10,
+            extra_files: &[crate::models::ExtraModelFile {
+                filename: "projector.bin",
+                download_url: "unused",
+                sha256: Some(DIGEST),
+            }],
+            ..*crate::models::model_by_id("qwen3-vl-2b").unwrap()
+        };
+        let temp = tempfile::tempdir().unwrap();
+        assert_eq!(super::download_plan(&model, temp.path()).total_bytes, 10);
+        std::fs::write(temp.path().join("main.bin"), b"hello").unwrap();
+        let addon = super::download_plan(&model, temp.path());
+        assert_eq!(addon.total_bytes, 5);
+        assert_eq!(addon.progress_credit("main.bin", 5), 0);
+        assert_eq!(addon.progress_credit("projector.bin", 5), 5);
+        std::fs::write(temp.path().join("main.bin"), b"hell0").unwrap();
+        assert_eq!(super::download_plan(&model, temp.path()).total_bytes, 10);
+        std::fs::write(temp.path().join("main.bin"), b"hello").unwrap();
+        std::fs::write(temp.path().join("projector.bin"), b"hello").unwrap();
+        assert_eq!(super::download_plan(&model, temp.path()).total_bytes, 0);
+    }
+
+    #[test]
+    fn image_addon_progress_excludes_the_installed_main() {
+        use crate::inference::model_config::{
+            MULTIMODAL_MODEL_FILENAME as MAIN_FILE, MULTIMODAL_MODEL_SIZE_BYTES as MAIN,
+            MULTIMODAL_PROJECTOR_FILENAME as PROJECTOR_FILE,
+            MULTIMODAL_PROJECTOR_SIZE_BYTES as PROJECTOR,
+        };
+        let plan = super::DownloadPlan {
+            total_bytes: PROJECTOR,
+            verified_files: [MAIN_FILE].into_iter().collect(),
+        };
+        assert_eq!(plan.progress_credit(MAIN_FILE, MAIN), 0);
+        let start = super::bundle_progress("qwen3-vl-2b", 0, 0, plan.total_bytes, false);
+        assert_eq!(
+            (start.bytes_downloaded, start.total_bytes, start.percent),
+            (0, PROJECTOR, 0.0)
+        );
+        let half = super::bundle_progress("qwen3-vl-2b", 0, PROJECTOR / 2, plan.total_bytes, false);
+        assert_eq!(half.percent, 50.0);
+        let verifying = super::bundle_progress(
+            "qwen3-vl-2b",
+            0,
+            plan.progress_credit(PROJECTOR_FILE, PROJECTOR),
+            plan.total_bytes,
+            false,
+        );
+        assert_eq!(verifying.percent, 99.9);
+        assert!(!verifying.done);
+        let done = super::bundle_progress(
+            "qwen3-vl-2b",
+            PROJECTOR,
+            plan.progress_credit(MAIN_FILE, MAIN),
+            plan.total_bytes,
+            true,
+        );
+        assert_eq!(
+            (done.bytes_downloaded, done.total_bytes, done.percent),
+            (PROJECTOR, PROJECTOR, 100.0)
+        );
+        assert!(done.done);
+    }
+
+    #[test]
+    fn model_bundle_progress_does_not_complete_after_projector() {
+        use crate::inference::model_config::{
+            MULTIMODAL_MODEL_SIZE_BYTES as MAIN, MULTIMODAL_PROJECTOR_SIZE_BYTES as PROJECTOR,
+        };
+        let total = MAIN + PROJECTOR;
+        let projector = super::bundle_progress("qwen3-vl-2b", 0, PROJECTOR, total, false);
+        assert_eq!(projector.total_bytes, total);
+        assert!(projector.percent > 28.0 && projector.percent < 29.0);
+        assert!(!projector.done);
+        let halfway = super::bundle_progress("qwen3-vl-2b", PROJECTOR, MAIN / 2, total, false);
+        assert!(halfway.percent > projector.percent && halfway.percent < 100.0);
+        let verifying = super::bundle_progress("qwen3-vl-2b", PROJECTOR, MAIN, total, false);
+        assert!(verifying.percent < 100.0);
+        let completed = super::bundle_progress("qwen3-vl-2b", PROJECTOR, MAIN, total, true);
+        assert_eq!(completed.bytes_downloaded, total);
+        assert_eq!(completed.percent, 100.0);
+        assert!(completed.done);
+    }
+
+    #[test]
+    fn model_download_requires_the_pinned_catalog_request() {
+        let model = crate::models::model_by_id("qwen3-vl-2b").unwrap();
+        assert!(
+            super::validate_download_request(model.id, model.download_url, model.filename).is_ok()
+        );
+        assert!(super::validate_download_request(
+            model.id,
+            "https://example.invalid/weights",
+            model.filename
+        )
+        .is_err());
+        assert!(
+            super::validate_download_request(model.id, model.download_url, "../other").is_err()
+        );
+        assert!(
+            super::validate_download_request("unknown", model.download_url, model.filename)
+                .is_err()
+        );
+    }
 
     #[cfg(unix)]
     #[test]

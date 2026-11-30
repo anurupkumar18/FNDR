@@ -1,7 +1,9 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
     calendarMeetingPrepState,
     nextMeetingBrief,
+    listenPrivacyPolicyChanges,
+    type PrivacyPolicyStamp,
     openCalendarPrivacySettings,
     resolveWorkSet,
     setCalendarMeetingPrep,
@@ -49,25 +51,58 @@ function age(ms: number, now: number): string {
  * meeting in the next day it stays out of the way.
  */
 export function MeetingBriefCard({ onOpenMemory }: MeetingBriefCardProps) {
+    const request = useRef(0);
+    const policy = useRef<PrivacyPolicyStamp | undefined>(undefined);
     const [brief, setBrief] = useState<MeetingBrief | null>(null);
     const [now, setNow] = useState(() => Date.now());
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState<string | null>(null);
 
     const load = useCallback(async () => {
+        const id = ++request.current;
         try {
-            setBrief(await nextMeetingBrief());
+            const next = await nextMeetingBrief();
+            if (id !== request.current) return;
+            if (next.policyStamp && policy.current && (
+                next.policyStamp.session !== policy.current.session ||
+                next.policyStamp.generation !== policy.current.generation
+            )) return;
+            if (next.policyStamp) policy.current = next.policyStamp;
+            setBrief(next);
             setError(null);
         } catch {
+            if (id !== request.current) return;
+            setBrief(null);
             setError("The meeting brief couldn’t be loaded.");
         }
     }, []);
 
     useEffect(() => {
-        void load();
-        const refresh = window.setInterval(() => void load(), REFRESH_MS);
+        let disposed = false;
+        let unlisten: (() => void) | undefined;
+        let refresh: number | undefined;
+        void listenPrivacyPolicyChanges((stamp) => {
+            if (disposed) return;
+            const previous = policy.current;
+            if (previous?.session === stamp.session && previous.generation >= stamp.generation) return;
+            policy.current = stamp;
+            ++request.current;
+            setBrief(null);
+            setError(null);
+            void load();
+        }).then((dispose) => {
+            if (disposed) { dispose(); return; }
+            unlisten = dispose;
+            void load();
+            refresh = window.setInterval(() => void load(), REFRESH_MS);
+        }).catch(() => {
+            if (!disposed) setError("The meeting brief couldn’t be loaded.");
+        });
         const tick = window.setInterval(() => setNow(Date.now()), TICK_MS);
         return () => {
+            disposed = true;
+            ++request.current;
+            unlisten?.();
             window.clearInterval(refresh);
             window.clearInterval(tick);
         };
@@ -95,7 +130,14 @@ export function MeetingBriefCard({ onOpenMemory }: MeetingBriefCardProps) {
         if (state?.status === "granted") await load();
     };
 
-    if (!brief) return null;
+    if (!brief) return error ? (
+        <section className="meeting-brief" aria-label="Meeting prep">
+            <p role="alert" className="meeting-brief-error">{error}</p>
+            <div className="meeting-brief-actions">
+                <button type="button" onClick={() => void load()}>Try meeting prep again</button>
+            </div>
+        </section>
+    ) : null;
     if (brief.state === "private" || brief.state === "no_meeting") return null;
 
     if (brief.state === "off" || brief.state === "no_access") {
@@ -123,6 +165,9 @@ export function MeetingBriefCard({ onOpenMemory }: MeetingBriefCardProps) {
     const startsAt = brief.startsAt ?? now;
     const soon = startsAt - now <= 15 * 60_000;
     const memoryIds = brief.memories.map((memory) => memory.id);
+    const datedMemories = brief.memories.filter((memory) => memory.timestamp !== null);
+    const undatedMemories = brief.memories.filter((memory) => memory.timestamp === null);
+    const mixedStatuses = brief.memories.some((memory) => memory.sourceCategory === "pending") && brief.memories.some((memory) => memory.sourceCategory === "complete");
     const openAll: WorkSetLoad = async () => {
         const resolution = await resolveWorkSet(title);
         const set = pickSet(resolution, memoryIds);
@@ -143,30 +188,40 @@ export function MeetingBriefCard({ onOpenMemory }: MeetingBriefCardProps) {
 
             {brief.memories.length > 0 ? (
                 <>
-                    <p className="meeting-brief-label">
-                        {brief.thread ? <>Related work · <strong>{brief.thread.title}</strong></> : "Related work"}
-                    </p>
-                    <ul className="meeting-brief-list">
-                        {brief.memories.map((memory) => (
-                            <li key={memory.id}>
-                                <button type="button" onClick={() => onOpenMemory(memory.id)} aria-label={`Open memory: ${memory.title}`}>
-                                    <span className="meeting-brief-row-top">
-                                        <span className="meeting-brief-app">{memory.appName}</span>
-                                        <span className="meeting-brief-age">{age(memory.timestamp, now)}</span>
-                                    </span>
-                                    <span className="meeting-brief-row-title">{memory.title}</span>
-                                    {memory.snippet && <span className="meeting-brief-snippet">{memory.snippet}</span>}
-                                </button>
-                            </li>
-                        ))}
-                    </ul>
+                    {mixedStatuses && <p className="meeting-brief-note">Current status is unclear; these sources may refer to different items or times.</p>}
+                    {[
+                        { label: brief.observationsAreHeuristic ? "Potentially related observations" : "Related work", items: datedMemories },
+                        { label: "Related context — capture time unverified", items: undatedMemories },
+                    ].filter((group) => group.items.length > 0).map((group) => (
+                        <div key={group.label}>
+                            {group.items === datedMemories && brief.window && <p className="meeting-brief-note">
+                                {brief.window.kind === "previous_scheduled_occurrence" ? "Since the previous scheduled occurrence" : "Recent work"} · {new Date(brief.window.fromMs).toLocaleDateString(undefined, { month: "short", day: "numeric" })}
+                                {brief.window.kind === "previous_scheduled_occurrence" && " · Attendance isn’t assumed"}
+                            </p>}
+                            <p className="meeting-brief-label">{group.label}{group.items === datedMemories && brief.thread && <> · <strong>{brief.thread.title}</strong></>}</p>
+                            <ul className="meeting-brief-list">
+                                {group.items.map((memory) => (
+                                    <li key={`${memory.id}-${memory.sourceSha256 ?? "capture"}-${memory.sourceLine ?? 0}-${memory.snippet}`}>
+                                        <button type="button" onClick={() => onOpenMemory(memory.id)} aria-label={`Open memory: ${memory.title}`}>
+                                            <span className="meeting-brief-row-top">
+                                                <span className="meeting-brief-app">{memory.appName}{memory.sourceCategory && <> · {memory.sourceCategory === "pending" ? "Source says pending" : memory.sourceCategory === "complete" ? "Source says complete" : memory.sourceCategory === "captured_text" ? "Captured text; may contain errors" : "Source recorded"}</>}</span>
+                                                {memory.timestamp !== null && <span className="meeting-brief-age">{age(memory.timestamp, now)}</span>}
+                                            </span>
+                                            <span className="meeting-brief-row-title">{memory.title}</span>
+                                            {memory.snippet && <span className="meeting-brief-snippet" style={{ display: "block", whiteSpace: "pre-wrap" }} title={memory.sourceSha256 && memory.sourceLine ? `Source snapshot ${memory.sourceSha256}, line ${memory.sourceLine}` : undefined}>{memory.snippet}</span>}
+                                        </button>
+                                    </li>
+                                ))}
+                            </ul>
+                        </div>
+                    ))}
                     <div className="meeting-brief-actions">
                         <WorkSetOpener name={title} load={openAll} label="Open all for this meeting" />
                     </div>
                 </>
             ) : (
                 <p className="meeting-brief-note">
-                    No related work found for this meeting yet. FNDR matches on the event’s title, so a more specific title helps.
+                    No related work found in the selected dated sources. A more specific meeting title may help; some source timing or text may be unavailable.
                 </p>
             )}
             {error && <p role="alert" className="meeting-brief-error">{error}</p>}

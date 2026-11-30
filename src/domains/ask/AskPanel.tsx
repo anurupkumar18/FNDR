@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState } from "react";
-import { fndrAnswer, type ComposedAnswer, type MemoryCard } from "@/shared/ipc/tauri";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { fndrAnswer, fndrAnswerStop, listenPrivacyPolicyChanges, type ComposedAnswer, type ConversationScope, type MemoryCard, type PrivacyPolicyStamp } from "@/shared/ipc/tauri";
 import { useModalFocus } from "@/shared/hooks/useModalFocus";
 import { PanelState } from "@/shared/components/PanelState";
 import { PanelHeader } from "@/shared/components/PanelHeader";
@@ -30,10 +30,11 @@ interface AskPanelProps {
 }
 
 function outcomeLabel(answer: ComposedAnswer): string {
+    if (answer.observations_only) return answer.observations?.length ? "Source observations" : "Related sources";
     if (answer.verify_outcome.kind === "not_enough_evidence") return "Not in your memories";
     if (answer.verify_outcome.kind === "partial_answer") return "Partial answer";
     const n = answer.cards.length;
-    return `Grounded in ${n} ${n === 1 ? "memory" : "memories"}`;
+    return `Related ${n === 1 ? "memory" : "memories"}: ${n}`;
 }
 
 function sourceTime(card: MemoryCard): string {
@@ -53,12 +54,36 @@ export function AskPanel({ isVisible, onClose, onOpenMemoryById }: AskPanelProps
     const [activityTrace, setActivityTrace] = useState<ActivityTraceSnapshot | null>(null);
     const seq = useRef(0);
     const active = useRef<{ id: number; abandon: () => void } | null>(null);
+    const chatId = useRef(crypto.randomUUID());
+    const scope = useRef<ConversationScope | undefined>(undefined);
+    const policyStamp = useRef<PrivacyPolicyStamp | undefined>(undefined);
+    const policyReady = useRef<Promise<void>>(Promise.resolve());
     const dialogRef = useRef<HTMLDivElement>(null);
     const inputRef = useRef<HTMLTextAreaElement>(null);
     const scrollRef = useRef<HTMLDivElement>(null);
     const followThread = useRef(true);
     const asking = turns.some((turn) => turn.kind === "asking");
     useModalFocus(isVisible, dialogRef, inputRef, onClose);
+
+    useLayoutEffect(() => {
+        let disposed = false;
+        let unlisten: (() => void) | undefined;
+        policyReady.current = listenPrivacyPolicyChanges((stamp) => {
+            const previous = policyStamp.current;
+            if (previous?.session === stamp.session && previous.generation >= stamp.generation) return;
+            policyStamp.current = stamp;
+            ++seq.current;
+            active.current?.abandon();
+            active.current = null;
+            scope.current = undefined;
+            setActivityTrace(null);
+            setTurns((current) => current.map((turn) => ({ id: turn.id, question: turn.question, kind: "error", message: "Privacy settings changed. Ask again to check current sources." })));
+        }).then((dispose) => {
+            if (disposed) dispose(); else unlisten = dispose;
+        });
+        void policyReady.current.catch(() => {});
+        return () => { disposed = true; unlisten?.(); };
+    }, []);
 
     useEffect(() => {
         if (!isVisible) setInvestigation(null);
@@ -85,6 +110,8 @@ export function AskPanel({ isVisible, onClose, onOpenMemoryById }: AskPanelProps
 
     const newChat = () => {
         abandon();
+        scope.current = undefined;
+        chatId.current = crypto.randomUUID();
         setTurns([]);
         setInvestigation(null);
         setDraft("");
@@ -111,10 +138,12 @@ export function AskPanel({ isVisible, onClose, onOpenMemoryById }: AskPanelProps
         const id = ++seq.current;
         const turnId = retryId ?? id;
         const startedAtMs = Date.now();
+        const runId = crypto.randomUUID();
+        const currentChat = chatId.current;
         let timer: number | undefined;
         const waiting = new Promise<never>((_, reject) => {
-            timer = window.setTimeout(() => reject(new ClientAnswerTimeout()), ANSWER_TIMEOUT_MS);
-            active.current = { id: turnId, abandon: () => reject(new Error("Stopped waiting")) };
+            timer = window.setTimeout(() => { void fndrAnswerStop(currentChat, runId).catch(() => {}); reject(new ClientAnswerTimeout()); }, ANSWER_TIMEOUT_MS);
+            active.current = { id: turnId, abandon: () => { void fndrAnswerStop(currentChat, runId).catch(() => {}); reject(new Error("Stopped waiting")); } };
         });
         const updateTurn = (turn: Turn) => setTurns((current) => current.map((entry) => entry.id === turnId ? turn : entry));
         const pending: Turn = { id: turnId, question, kind: "asking" };
@@ -126,8 +155,17 @@ export function AskPanel({ isVisible, onClose, onOpenMemoryById }: AskPanelProps
             status: "running", evidence: "ipc-boundary", atMs: startedAtMs,
         }));
         try {
-            const result = await Promise.race([fndrAnswer(question), waiting]);
+            const result = await Promise.race([fndrAnswer(question, undefined, { chat_id: currentChat, run_id: runId, scope: scope.current, isCurrent: () => id === seq.current, ready: policyReady.current }), waiting]);
             if (id !== seq.current) return;
+            const seen = policyStamp.current;
+            const stamp = result.policy_stamp;
+            if (stamp && seen && (stamp.session !== seen.session || stamp.generation < seen.generation)) {
+                throw new Error("Privacy settings changed.");
+            }
+            if (stamp && (!seen || stamp.session !== seen.session || stamp.generation > seen.generation)) policyStamp.current = stamp;
+            if (result.verify_outcome.kind !== "not_enough_evidence") {
+                scope.current = result.conversation_scope ?? undefined;
+            }
             const finishedAtMs = Date.now();
             const routes = Array.from(new Set(result.cards.flatMap((card) => card.matched_routes ?? []))).slice(0, 5);
             const count = result.cards.length;
@@ -135,7 +173,7 @@ export function AskPanel({ isVisible, onClose, onOpenMemoryById }: AskPanelProps
                 `${count} ${count === 1 ? "memory" : "memories"}`,
                 routes.length ? routes.join(" + ") : null,
             ].filter(Boolean).join(" · ");
-            const resultLabel = result.verify_outcome.kind === "grounded" ? "Grounded answer returned"
+            const resultLabel = result.verify_outcome.kind === "grounded" ? "Related memories returned"
                 : result.verify_outcome.kind === "partial_answer" ? "Partial answer returned" : "Answer returned with limited evidence";
             setActivityTrace((current) => {
                 if (!current || current.id !== `ask-${id}`) return current;
@@ -147,7 +185,7 @@ export function AskPanel({ isVisible, onClose, onOpenMemoryById }: AskPanelProps
                     id: "result",
                     label: resultLabel,
                     actor: "FNDR answer service", status: result.verify_outcome.kind === "grounded" ? "completed" : "degraded",
-                    evidence: "result-metadata", atMs: finishedAtMs,
+                    evidence: "ipc-boundary", atMs: finishedAtMs,
                     detail: resultDetail,
                 });
             });
@@ -212,6 +250,15 @@ export function AskPanel({ isVisible, onClose, onOpenMemoryById }: AskPanelProps
                                     {turn.kind === "stopped" && <p className="ask-hint">Stopped waiting. The local request may still finish; its reply will not be added.</p>}
                                     {turn.kind === "answer" && <div className="ask-result">
                                         <p className="ask-answer">{turn.answer.answer}</p>
+                                        {turn.answer.observations_only ? turn.answer.observations?.map((observation, index) => {
+                                            const source = turn.answer.cards.find((card) => observation.memory_ids.includes(card.id));
+                                            return <div key={`${observation.source_sha256}-${observation.line}-${index}`} className="ask-observation">
+                                                <p><strong>{observation.label}:</strong> “{observation.quote}”</p>
+                                                {source && <button type="button" className="ask-source" onClick={() => onOpenMemoryById(source.id)}>
+                                                    {source.title} · {source.app_name} · Memory time: {sourceTime(source)} · Statement time unavailable
+                                                </button>}
+                                            </div>;
+                                        }) : turn.answer.verify_outcome.kind !== "not_enough_evidence" && <p className="ask-hint">Summary is not independently verified; check the sources for context.</p>}
                                         <div className={`ask-outcome ask-outcome--${turn.answer.verify_outcome.kind}`}>{outcomeLabel(turn.answer)}</div>
                                         <button type="button" className="ask-investigate" disabled={asking}
                                             onClick={() => investigateGoal(turn.question)}>Investigate this further</button>
@@ -244,13 +291,13 @@ export function AskPanel({ isVisible, onClose, onOpenMemoryById }: AskPanelProps
                             <span className="ask-local-label">Local memories only</span>
                             <button type="button" className="ask-investigate" disabled={!draft.trim() || asking}
                                 onClick={() => investigateGoal(draft)}>Investigate</button>
-                            {asking ? <button type="button" className="ask-submit" onClick={stopWaiting}>Stop waiting</button>
+                            {asking ? <button type="button" className="ask-submit" onClick={stopWaiting}>Stop</button>
                                 : <button type="submit" className="ask-submit" disabled={!draft.trim()} aria-label="Search & Ask">
                                     <span>Send</span><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true"><path d="M12 19V5m-6 6 6-6 6 6" /></svg>
                                 </button>}
                         </div>
                     </form>
-                    <p id="ask-context-note" className="ask-composer-note">Each message searches local memories independently.</p>
+                    <p id="ask-context-note" className="ask-composer-note">Follow-up questions can use the previous question’s topic.</p>
                     <p className="ask-session-note">This thread stays in this window until New chat or reload. Shift + Enter for a new line.</p>
                 </div>
             </main>
