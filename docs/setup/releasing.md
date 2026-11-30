@@ -32,6 +32,12 @@ https://github.com/anurupkumar18/FNDR/releases/latest/download/FNDR-latest.dmg
 
 GitHub's `latest` redirect follows the newest full release, so neither the site nor its workflow contains a product version.
 
+## Release blocked on 2026-11-30
+
+The 0.5.1 release has not been published. [Diagnostic run 46508890012](https://github.com/anurupkumar18/FNDR/actions/runs/46508890012) reported `signer_password_rejected` for the configured credential; the configured password was empty, so the identical empty-password attempt was skipped. Frontend and website checks passed, and the macOS release build was skipped. This result does not establish that the stored private key matches the committed public key, because signing did not complete.
+
+Recovery has two choices: recover the original key and its correct password, then verify them against the committed public key; or, only with explicit user approval, migrate to a new signing key under separate V2 secret names. A key migration requires each installed copy trusting the old public key to be manually reinstalled once before it can receive new-key updates. Preserve the original secrets; do not overwrite or rotate them as a shortcut. Migration has not been authorized.
+
 ## Blocked on 2026-10-13: the updater key password secret
 
 The first run by hand ([run 38473340644](https://github.com/anurupkumar18/FNDR/actions/runs/38473340644)) compiled the app on `macos-26` in 45 minutes, bundled `FNDR.app` and `FNDR_0.3.0_aarch64.dmg`, and signed them ad hoc. It then stopped while signing the updater archive:
@@ -40,12 +46,7 @@ The first run by hand ([run 38473340644](https://github.com/anurupkumar18/FNDR/a
 failed to decode secret key: incorrect updater private key password: Wrong password for that key
 ```
 
-At that time the repository password secret did not open the configured key. The preflight now also tries the previously documented empty password once; both attempts must verify against the committed public key. If neither succeeds, the owner must restore the original key and password from backup, then run the workflow by hand again:
-
-```bash
-gh secret set TAURI_SIGNING_PRIVATE_KEY < ~/.tauri/fndr-updater.key
-gh secret set TAURI_SIGNING_PRIVATE_KEY_PASSWORD
-```
+At that time the repository password secret did not open the configured key. The preflight now also tries the previously documented empty password once; both attempts must verify against the committed public key. If neither succeeds, recover the original matching key and password from backup and use the verified workflow preflight. Preserve the original secrets while the recovery or explicitly approved migration is decided.
 
 The key must be the one whose public half is `plugins.updater.pubkey` in `src-tauri/tauri.conf.json`; a new key strands installed copies. The signature check and the artifact upload after this step have not run yet.
 

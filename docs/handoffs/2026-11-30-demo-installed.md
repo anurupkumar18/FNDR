@@ -20,7 +20,7 @@ The owner-vault disposable-copy gate failed 3/12 checks: one unsupported activit
 
 ## Ordered continuation
 
-1. Complete the authorized 0.5.1 release and github.io distribution. The 0.5.1 build completed and installation completed; it has not been published. Historical signing failed; a bounded existing-key signing test is pending.
+1. Complete the 0.5.1 release and github.io distribution after resolving signing. [Run 46508890012](https://github.com/anurupkumar18/FNDR/actions/runs/46508890012) rejected the configured empty password; the duplicate empty attempt was skipped and the macOS release build did not run. No release was published. Recover the original matching key/password or obtain explicit approval for a new-key migration that requires a one-time manual reinstall of old-key installations. Preserve the original secrets. Native CI [run 46506605012](https://github.com/anurupkumar18/FNDR/actions/runs/46506605012) is pending; do not claim it passed.
 2. Calendar Home recovery (`79881c55`, `0d01f2c5`) is tested in frontend; the user confirmed it worked in installed 0.5.1. Verify detailed meeting content separately.
 3. Continue bounded native validation without submitting messages or exposing private captures. Keep all C01-C28 open until their complete release gates pass.
 
