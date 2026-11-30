@@ -41,6 +41,17 @@ const GENERIC_BROWSER_LABELS: &[&str] = &[
     "untitled",
 ];
 
+const BROWSER_CHROME_LABELS: &[&str] = &[
+    "bookmarks",
+    "profiles",
+    "history",
+    "forward",
+    "close tab",
+    "new chat",
+    "clear conversations",
+    "log out",
+];
+
 /// Very short lines that are almost always window or browser chrome (conservative).
 fn is_compact_chrome_caption(line: &str) -> bool {
     if line.len() > 64 {
@@ -235,7 +246,8 @@ fn should_drop_line(app_name: &str, line: &str) -> bool {
         return true;
     }
 
-    if browser_app && is_generic_browser_label(line) {
+    if browser_app && (is_generic_browser_label(line)
+        || BROWSER_CHROME_LABELS.iter().any(|label| line.eq_ignore_ascii_case(label))) {
         return true;
     }
 
@@ -733,6 +745,14 @@ mod tests {
         assert!(!cleaned.to_lowercase().contains("new tab"));
         assert!(!cleaned.to_lowercase().contains("home"));
         assert!(cleaned.contains("Preparing launch checklist"));
+    }
+
+    #[test]
+    fn removes_exact_browser_chrome_labels_without_dropping_content() {
+        let raw = "Bookmarks\nProfiles\nHistory\nForward\nClose Tab\nNew Chat\nClear Conversations\nLog out\nBookmarks identify the rollout plan\nHistory shows the change was reverted\nMetric | 12 ms | 240 ms";
+        let cleaned = reduce_chrome_noise_for_app("Chrome", raw);
+        assert_eq!(cleaned, "Bookmarks identify the rollout plan\nHistory shows the change was reverted\nMetric | 12 ms | 240 ms");
+        assert!(reduce_chrome_noise_for_app("Editor", "Bookmarks\nProfiles").contains("Bookmarks"));
     }
 
     #[test]
