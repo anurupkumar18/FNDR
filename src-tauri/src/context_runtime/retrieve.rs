@@ -6,7 +6,7 @@
 use crate::context_runtime::query_filters::parse_query_filters;
 use crate::context_runtime::query_plan::Route;
 use crate::context_runtime::retrieval_routes::memory_record_to_search_result;
-use crate::context_runtime::{retrieve_fused, FusedRetrieval};
+use crate::context_runtime::FusedRetrieval;
 use crate::search::memory_cards::{build_fallback_card, MemoryCard};
 use crate::search::{normalize_text, QueryContext};
 use crate::storage::{MemoryRecord, SearchResult, Store};

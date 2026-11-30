@@ -132,7 +132,7 @@ impl Entries {
 pub struct RunGuard<'a> {
     registry: &'a RunRegistry,
     key: RunKey,
-    pub control: InferenceRunControl,
+    pub(crate) control: InferenceRunControl,
 }
 
 impl RunGuard<'_> {
