@@ -14,10 +14,11 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, State};
 
 static SERVICE: OnceLock<Arc<FilesService>> = OnceLock::new();
 static MODEL_BUSY: AtomicBool = AtomicBool::new(false);
+static SETTINGS_WRITER: OnceLock<Arc<tokio::sync::Mutex<()>>> = OnceLock::new();
 
 /// Download, import and deletion must not mutate the same model files together.
 struct ModelOperation;
@@ -156,24 +157,48 @@ pub async fn files_settings_get() -> Result<FilesSettings, String> {
 }
 
 #[tauri::command]
-pub async fn files_settings_set(settings: FilesSettings) -> Result<FilesStatus, String> {
+pub async fn files_settings_set(
+    state: State<'_, Arc<AppState>>,
+    settings: FilesSettings,
+) -> Result<FilesStatus, String> {
+    let writer = Arc::clone(SETTINGS_WRITER.get_or_init(|| Arc::new(tokio::sync::Mutex::new(()))))
+        .lock_owned()
+        .await;
+    let state = Arc::clone(state.inner());
     let service = service()?;
-    tauri::async_runtime::spawn_blocking(move || service.set_settings(settings))
-        .await
-        .map_err(|error| error.to_string())??;
-    Ok(service.status())
+    tauri::async_runtime::spawn_blocking(move || {
+        let _writer = writer;
+        let old = service.settings();
+        let affects_access = old.enabled != settings.enabled
+            || old.folders != settings.folders
+            || old.code_folders != settings.code_folders
+            || old.excluded_folders != settings.excluded_folders
+            || old.excluded_types != settings.excluded_types
+            || old.include_datasets != settings.include_datasets;
+        let mutation = affects_access.then(|| state.begin_privacy_mutation());
+        let result = service.set_settings(settings);
+        if let Some(mutation) = mutation {
+            mutation.finish();
+        }
+        result?;
+        Ok(service.status())
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 /// Files matching `query`. `kinds` narrows to some kinds (`pdf`, `image`, ...).
 /// `words_only` answers at once while typing; the full search follows on a pause.
 #[tauri::command]
 pub async fn files_search(
+    state: State<'_, Arc<AppState>>,
     query: String,
     kinds: Option<Vec<String>>,
     limit: Option<usize>,
     words_only: Option<bool>,
 ) -> Result<FilesSearch, String> {
     let service = service()?;
+    let stamp = state.privacy_policy.snapshot()?;
     let kinds: Option<HashSet<FileKind>> = kinds.map(|kinds| {
         kinds
             .iter()
@@ -182,9 +207,15 @@ pub async fn files_search(
     });
     let limit = limit.unwrap_or(20).clamp(1, 100);
     let words_only = words_only.unwrap_or(false);
-    tauri::async_runtime::spawn_blocking(move || service.search(&query, kinds, limit, words_only))
-        .await
-        .map_err(|error| error.to_string())?
+    let mut result = tauri::async_runtime::spawn_blocking(move || {
+        service.search(&query, kinds, limit, words_only)
+    })
+    .await
+    .map_err(|error| error.to_string())??;
+    state.privacy_policy.publish_if_current(&stamp, || {
+        result.policy_stamp = Some(stamp.clone());
+        result
+    })
 }
 
 /// Downloads EmbeddingGemma 2 (865 MB, once), with `files://download` progress events.
@@ -300,15 +331,18 @@ pub async fn files_copy(path: String) -> Result<(), String> {
 /// small cache. A file it can't draw is left out; the row shows its kind.
 #[tauri::command]
 pub async fn files_thumbnails(
+    state: State<'_, Arc<AppState>>,
     paths: Vec<String>,
     pixels: Option<u32>,
-) -> Result<std::collections::HashMap<String, String>, String> {
+) -> Result<FilesStamped<std::collections::HashMap<String, String>>, String> {
+    let stamp = state.privacy_policy.snapshot()?;
     use base64::Engine;
     use std::collections::HashMap;
     use std::sync::Mutex;
     // Keyed by the file's modification time too, so an edited picture is drawn again.
-    static CACHE: OnceLock<Mutex<HashMap<(PathBuf, u32, Option<std::time::SystemTime>), String>>> =
-        OnceLock::new();
+    static CACHE: OnceLock<
+        Mutex<HashMap<(PathBuf, u32, Option<std::time::SystemTime>, String, u64), String>>,
+    > = OnceLock::new();
     const KEEP: usize = 400;
     let pixels = pixels.unwrap_or(144).clamp(32, 512);
 
@@ -317,58 +351,82 @@ pub async fn files_thumbnails(
         .take(48)
         .filter_map(|path| indexed(path).ok())
         .collect();
-    tauri::async_runtime::spawn_blocking(move || {
-        let cache = CACHE.get_or_init(Default::default);
-        let mut found = HashMap::new();
-        let mut missing = Vec::new();
-        {
-            let cache = cache.lock().map_err(|_| "thumbnail cache poisoned")?;
-            for path in paths {
-                if indexed(&path.to_string_lossy()).is_err() {
-                    continue;
-                }
-                let modified = std::fs::metadata(&path)
-                    .and_then(|meta| meta.modified())
-                    .ok();
-                match cache.get(&(path.clone(), pixels, modified)) {
-                    Some(url) => {
-                        found.insert(path.to_string_lossy().into_owned(), url.clone());
+    let cache_stamp = stamp.clone();
+    let value = tauri::async_runtime::spawn_blocking(
+        move || -> Result<std::collections::HashMap<String, String>, String> {
+            let cache = CACHE.get_or_init(Default::default);
+            let mut found = HashMap::new();
+            let mut missing = Vec::new();
+            {
+                let cache = cache.lock().map_err(|_| "thumbnail cache poisoned")?;
+                for path in paths {
+                    if indexed(&path.to_string_lossy()).is_err() {
+                        continue;
                     }
-                    None => missing.push((path, modified)),
+                    let modified = std::fs::metadata(&path)
+                        .and_then(|meta| meta.modified())
+                        .ok();
+                    match cache.get(&(
+                        path.clone(),
+                        pixels,
+                        modified,
+                        cache_stamp.session.clone(),
+                        cache_stamp.generation,
+                    )) {
+                        Some(url) => {
+                            found.insert(path.to_string_lossy().into_owned(), url.clone());
+                        }
+                        None => missing.push((path, modified)),
+                    }
                 }
             }
-        }
-        if missing.is_empty() {
-            return Ok(found);
-        }
-        let mut reader = reader()?;
-        let mut drawn = Vec::new();
-        for (path, modified) in missing {
-            if indexed(&path.to_string_lossy()).is_err() {
-                continue;
+            if missing.is_empty() {
+                return Ok(found);
             }
-            if let Ok(png) = reader.thumbnail(&path, pixels) {
+            let mut reader = reader()?;
+            let mut drawn = Vec::new();
+            for (path, modified) in missing {
                 if indexed(&path.to_string_lossy()).is_err() {
                     continue;
                 }
-                let url = format!(
-                    "data:image/png;base64,{}",
-                    base64::engine::general_purpose::STANDARD.encode(png)
-                );
-                found.insert(path.to_string_lossy().into_owned(), url.clone());
-                drawn.push(((path, pixels, modified), url));
+                if let Ok(png) = reader.thumbnail(&path, pixels) {
+                    if indexed(&path.to_string_lossy()).is_err() {
+                        continue;
+                    }
+                    let url = format!(
+                        "data:image/png;base64,{}",
+                        base64::engine::general_purpose::STANDARD.encode(png)
+                    );
+                    found.insert(path.to_string_lossy().into_owned(), url.clone());
+                    drawn.push((
+                        (
+                            path,
+                            pixels,
+                            modified,
+                            cache_stamp.session.clone(),
+                            cache_stamp.generation,
+                        ),
+                        url,
+                    ));
+                }
             }
-        }
-        let mut cache = cache.lock().map_err(|_| "thumbnail cache poisoned")?;
-        if cache.len() + drawn.len() > KEEP {
-            cache.clear();
-        }
-        cache.extend(drawn);
-        found.retain(|path, _| indexed(path).is_ok());
-        Ok(found)
-    })
+            let mut cache = cache.lock().map_err(|_| "thumbnail cache poisoned")?;
+            if cache.len() + drawn.len() > KEEP {
+                cache.clear();
+            }
+            cache.extend(drawn);
+            found.retain(|path, _| indexed(path).is_ok());
+            Ok(found)
+        },
+    )
     .await
-    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())??;
+    state
+        .privacy_policy
+        .publish_if_current(&stamp, || FilesStamped {
+            value,
+            policy_stamp: stamp.clone(),
+        })
 }
 
 /// Quick Find hands its search to Search and Ask: Quick Find hides, the main
@@ -441,12 +499,14 @@ pub async fn files_quick_look(path: Option<String>, follow: Option<bool>) -> Res
 /// A preview as a data URL: the picture, or the matched page or frame.
 #[tauri::command]
 pub async fn files_preview(
+    state: State<'_, Arc<AppState>>,
     path: String,
     kind: String,
     page: Option<usize>,
     seconds: Option<f64>,
-) -> Result<String, String> {
+) -> Result<FilesStamped<String>, String> {
     use base64::Engine;
+    let stamp = state.privacy_policy.snapshot()?;
     let path = indexed(&path)?;
     static NEXT_PREVIEW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let scratch = service()?
@@ -458,7 +518,7 @@ pub async fn files_preview(
             std::process::id(),
             NEXT_PREVIEW.fetch_add(1, Ordering::Relaxed)
         ));
-    tauri::async_runtime::spawn_blocking(move || {
+    let value = tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
         let path = indexed(&path.to_string_lossy())?;
         let mut reader = reader()?;
         let image: PathBuf = match kind.as_str() {
@@ -487,12 +547,25 @@ pub async fn files_preview(
         ))
     })
     .await
-    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())??;
+    state
+        .privacy_policy
+        .publish_if_current(&stamp, || FilesStamped {
+            value,
+            policy_stamp: stamp.clone(),
+        })
 }
 
 /// Turns Files search off and deletes its index. The model files stay unless `model` is true.
 #[tauri::command]
-pub async fn files_forget(model: bool) -> Result<FilesStatus, String> {
+pub async fn files_forget(
+    state: State<'_, Arc<AppState>>,
+    model: bool,
+) -> Result<FilesStatus, String> {
+    let writer = Arc::clone(SETTINGS_WRITER.get_or_init(|| Arc::new(tokio::sync::Mutex::new(()))))
+        .lock_owned()
+        .await;
+    let state = Arc::clone(state.inner());
     let service = service()?;
     let operation = if model {
         Some(ModelOperation::begin()?)
@@ -500,19 +573,25 @@ pub async fn files_forget(model: bool) -> Result<FilesStatus, String> {
         None
     };
     tauri::async_runtime::spawn_blocking(move || {
+        let _writer = writer;
         let _operation = operation;
-        let mut settings = service.settings();
-        settings.enabled = false;
-        service.set_settings(settings)?;
-        service.forget()?;
-        if model {
-            let dir = crate::files::model::dir(service.app_data_dir());
-            if dir.exists() {
-                std::fs::remove_dir_all(&dir).map_err(|error| error.to_string())?;
+        let mutation = state.begin_privacy_mutation();
+        let result = (|| {
+            let mut settings = service.settings();
+            settings.enabled = false;
+            service.set_settings(settings)?;
+            service.forget()?;
+            if model {
+                let dir = crate::files::model::dir(service.app_data_dir());
+                if dir.exists() {
+                    std::fs::remove_dir_all(&dir).map_err(|error| error.to_string())?;
+                }
             }
-        }
-        service.models_changed();
-        Ok(service.status())
+            service.models_changed();
+            Ok(service.status())
+        })();
+        mutation.finish();
+        result
     })
     .await
     .map_err(|error| error.to_string())?
@@ -670,14 +749,28 @@ pub async fn files_open_privacy_settings() -> Result<(), String> {
 }
 
 /// The text a hit matched in, for the preview: a page, a stretch of a document, lines of code.
+#[derive(serde::Serialize)]
+pub struct FilesStamped<T> {
+    pub value: T,
+    pub policy_stamp: crate::privacy::policy::PolicyStamp,
+}
+
+#[derive(serde::Serialize)]
+pub struct FilesPassage {
+    pub text: Option<String>,
+    pub policy_stamp: crate::privacy::policy::PolicyStamp,
+}
+
 #[tauri::command]
 pub async fn files_passage(
+    state: State<'_, Arc<AppState>>,
     path: String,
     segment_id: i64,
     provenance: Option<crate::storage::schema::EvidenceProvenance>,
-) -> Result<Option<String>, String> {
+) -> Result<FilesPassage, String> {
+    let stamp = state.privacy_policy.snapshot()?;
     let service = service()?;
-    tauri::async_runtime::spawn_blocking(move || {
+    let text = tauri::async_runtime::spawn_blocking(move || {
         service
             .passage(&path, segment_id, provenance.as_ref())
             .map(|text| {
@@ -689,21 +782,33 @@ pub async fn files_passage(
             })
     })
     .await
-    .map_err(|error| error.to_string())
+    .map_err(|error| error.to_string())?;
+    state
+        .privacy_policy
+        .publish_if_current(&stamp, || FilesPassage {
+            text,
+            policy_stamp: stamp.clone(),
+        })
 }
 
 /// A stretch of a found recording or video from the moment that matched, as a
 /// data URL to play in the preview: 30 s of sound, or 15 s of video.
 #[tauri::command]
-pub async fn files_clip(path: String, kind: String, seconds: f64) -> Result<String, String> {
+pub async fn files_clip(
+    state: State<'_, Arc<AppState>>,
+    path: String,
+    kind: String,
+    seconds: f64,
+) -> Result<FilesStamped<String>, String> {
     use base64::Engine;
+    let stamp = state.privacy_policy.snapshot()?;
     let path = indexed(&path)?;
     let video = match kind.as_str() {
         "audio" => false,
         "video" => true,
         _ => return Err("Only recordings and videos play.".into()),
     };
-    let stamp = std::time::SystemTime::now()
+    let scratch_stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|since| since.as_nanos())
         .unwrap_or_default();
@@ -711,8 +816,8 @@ pub async fn files_clip(path: String, kind: String, seconds: f64) -> Result<Stri
         .app_data_dir()
         .join("files")
         .join("clips")
-        .join(stamp.to_string());
-    tauri::async_runtime::spawn_blocking(move || {
+        .join(scratch_stamp.to_string());
+    let value = tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
         let path = indexed(&path.to_string_lossy())?;
         let made = reader()?.clip(
             &path,
@@ -735,7 +840,13 @@ pub async fn files_clip(path: String, kind: String, seconds: f64) -> Result<Stri
         ))
     })
     .await
-    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())??;
+    state
+        .privacy_policy
+        .publish_if_current(&stamp, || FilesStamped {
+            value,
+            policy_stamp: stamp.clone(),
+        })
 }
 
 /// Drags a found file out of FNDR into Finder, Mail or a chat, as DigUp's

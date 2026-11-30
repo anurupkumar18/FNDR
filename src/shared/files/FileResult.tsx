@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
-import { filesClip, filesPassage, filesPreview, filesReveal, type FileHit } from "@/shared/ipc/files";
+import { filesClip, filesPassage, filesPreview, filesReveal, type FileHit, type FilesPolicyStamp } from "@/shared/ipc/files";
+import { listen } from "@tauri-apps/api/event";
 import {
     clock,
     excerptParts,
@@ -85,37 +86,73 @@ function marked(text: string, words: string[]) {
  * Finder) and why it is here.
  */
 export function FilePreview({ hit, query = "", onClose }: { hit: FileHit; query?: string; onClose: () => void }) {
-    const [image, setImage] = useState<string | null>(null);
+    const [imageResult, setImageResult] = useState<{ hit: FileHit; value: string } | null>(null);
+    const image = imageResult?.hit === hit ? imageResult.value : null;
     const [failed, setFailed] = useState(false);
     const [passageResult, setPassageResult] = useState<{ hit: FileHit; text: string } | null>(null);
     const passage = passageResult?.hit === hit ? passageResult.text : null;
     const [passageUnavailable, setPassageUnavailable] = useState(false);
-    const [clip, setClip] = useState<string | null>(null);
+    const [clipResult, setClipResult] = useState<{ hit: FileHit; value: string } | null>(null);
+    const clip = clipResult?.hit === hit ? clipResult.value : null;
     const [clipState, setClipState] = useState<"idle" | "loading" | "failed">("idle");
+    const [policyReadyFor, setPolicyReadyFor] = useState<FileHit | null>(null);
+    const policyReady = policyReadyFor === hit;
+    const policySerial = useRef(0);
+    const policyWatermark = useRef<FilesPolicyStamp | null>(null);
     const moment = hitMoment(hit);
     const playable = (hit.kind === "audio" || hit.kind === "video") && moment !== undefined;
     const textual = hit.kind === "code" || hit.kind === "doc" || hit.kind === "pdf";
 
     useEffect(() => {
         let live = true;
-        setImage(null);
+        let unlisten: (() => void) | undefined;
+        policyWatermark.current = null;
+        const serial = ++policySerial.current;
+        const valid = (stamp?: FilesPolicyStamp) => {
+            const newest = policyWatermark.current;
+            if (!live || policySerial.current !== serial || !stamp || (newest && (stamp.session !== newest.session || stamp.generation < newest.generation))) return false;
+            policyWatermark.current = stamp;
+            return true;
+        };
+        setImageResult(null);
         setFailed(false);
-        setClip(null);
+        setClipResult(null);
         setClipState("idle");
         setPassageResult(null);
         setPassageUnavailable(false);
-        if (hasPreview(hit.kind)) {
-            filesPreview(hit.path, hit.kind, hitPage(hit), moment)
-                .then((url) => live && setImage(url))
-                .catch(() => live && setFailed(true));
-        }
-        if (textual) {
-            filesPassage(hit.path, hit.segment_id, hit.provenance)
-                .then((text) => { if (live) { setPassageResult(text === null ? null : { hit, text }); setPassageUnavailable(text === null); } })
-                .catch(() => { if (live) setPassageUnavailable(true); });
-        }
+        setPolicyReadyFor(null);
+        void Promise.resolve().then(() => listen<FilesPolicyStamp>("privacy-policy-changed", (event) => {
+            const previous = policyWatermark.current;
+            if (previous && previous.session === event.payload.session && event.payload.generation <= previous.generation) return;
+            policyWatermark.current = event.payload;
+            ++policySerial.current;
+            setImageResult(null);
+            setClipResult(null);
+            setPassageResult(null);
+            setPassageUnavailable(true);
+            setPolicyReadyFor(null);
+        })).then((unsubscribe) => {
+            if (!live) { unsubscribe(); return; }
+            unlisten = unsubscribe;
+            setPolicyReadyFor(hit);
+            if (hasPreview(hit.kind)) {
+                void filesPreview(hit.path, hit.kind, hitPage(hit), moment)
+                    .then((result) => { if (valid(result.policy_stamp)) setImageResult({ hit, value: result.value }); })
+                    .catch(() => { if (live) setFailed(true); });
+            }
+            if (textual) {
+                void filesPassage(hit.path, hit.segment_id, hit.provenance)
+                    .then((result) => {
+                        if (!valid(result.policy_stamp)) return;
+                        setPassageResult(result.text === null ? null : { hit, text: result.text });
+                        setPassageUnavailable(result.text === null);
+                    }).catch(() => { if (live) setPassageUnavailable(true); });
+            }
+        }).catch(() => { if (live) { setFailed(true); setPassageUnavailable(true); } });
         return () => {
             live = false;
+            ++policySerial.current;
+            unlisten?.();
         };
     }, [hit]);
 
@@ -123,13 +160,17 @@ export function FilePreview({ hit, query = "", onClose }: { hit: FileHit; query?
     const shown = useRef(hit);
     shown.current = hit;
     const play = () => {
-        if (moment === undefined) return;
+        if (moment === undefined || !policyReady) return;
         const asked = hit;
+        const serial = policySerial.current;
         setClipState("loading");
         filesClip(hit.path, hit.kind, moment)
-            .then((url) => {
-                if (shown.current !== asked) return;
-                setClip(url);
+            .then((result) => {
+                const stamp = result.policy_stamp;
+                const newest = policyWatermark.current;
+                if (shown.current !== asked || policySerial.current !== serial || !stamp || (newest && (stamp.session !== newest.session || stamp.generation < newest.generation))) return;
+                policyWatermark.current = stamp;
+                setClipResult({ hit: asked, value: result.value });
                 setClipState("idle");
             })
             .catch(() => shown.current === asked && setClipState("failed"));
@@ -164,7 +205,7 @@ export function FilePreview({ hit, query = "", onClose }: { hit: FileHit; query?
                             <audio className="file-preview-media" src={clip} controls autoPlay />
                         )
                     ) : (
-                        <button type="button" className="file-preview-button" onClick={play} disabled={clipState === "loading"}>
+                        <button type="button" className="file-preview-button" onClick={play} disabled={clipState === "loading" || !policyReady}>
                             {clipState === "loading" ? "Getting it ready…" : `Play from ${clock(moment)}`}
                         </button>
                     )}

@@ -276,7 +276,7 @@ describe("NotchHud", () => {
         };
         coreMocks.invoke.mockImplementation((command: string) =>
             Promise.resolve(
-                command === "files_search" ? { hits: [clip], strong: 1, meaning: true }
+                command === "files_search" ? { hits: [clip], strong: 1, meaning: true, policy_stamp: { session: "test", generation: 0 } }
                     : command === "files_open" ? "quicktime"
                     : undefined,
             ),

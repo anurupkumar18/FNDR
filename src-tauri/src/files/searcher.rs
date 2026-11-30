@@ -57,6 +57,18 @@ pub enum EvidenceAvailability {
     CurrentOnly,
 }
 
+pub(crate) fn segment_coordinate_basis(kind: &str) -> &'static str {
+    match kind {
+        "page" | "page_image" => "pdf_page_1_based",
+        "chunk" => "extracted_chunk_1_based",
+        "lines" => "source_line_1_based",
+        "cells" => "notebook_cell_1_based",
+        "audio" | "frame" => "seconds_from_start",
+        "image" | "ocr" => "whole_image",
+        _ => "unknown",
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SearchOptions {
     pub kinds: Option<HashSet<FileKind>>,
@@ -430,7 +442,7 @@ impl Searcher {
                     anchor: EvidenceAnchor::FileSegment {
                         version: 1,
                         segment_kind: segment.clone(),
-                        coordinate_basis: "files_index_segment".into(),
+                        coordinate_basis: segment_coordinate_basis(&segment).into(),
                         start: loc.map(|value| value.to_string()),
                         end: loc_end.map(|value| value.to_string()),
                     },

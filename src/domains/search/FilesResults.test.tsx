@@ -1,3 +1,4 @@
+vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn().mockResolvedValue(() => undefined) }));
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 
@@ -28,13 +29,13 @@ describe("FilesResults", () => {
         fileMocks.filesSearch.mockResolvedValue({
             hits: [hit("/p/dog_on_beach.jpg", "image", "image"), hit("/d/lease.pdf", "pdf", "page", 3)],
             strong: 2,
-            meaning: true,
+            meaning: true, policy_stamp: { session: "test", generation: 0 },
         });
-        fileMocks.filesPreview.mockResolvedValue("data:image/jpeg;base64,AAAA");
+        fileMocks.filesPreview.mockResolvedValue({ value: "data:image/jpeg;base64,AAAA", policy_stamp: { session: "test", generation: 0 } });
         fileMocks.filesOpen.mockResolvedValue("default");
         fileMocks.filesReveal.mockResolvedValue(undefined);
         fileMocks.filesCopy.mockResolvedValue(undefined);
-        fileMocks.filesThumbnails.mockResolvedValue({ "/p/dog_on_beach.jpg": "data:image/png;base64,AAAA" });
+        fileMocks.filesThumbnails.mockResolvedValue({ value: { "/p/dog_on_beach.jpg": "data:image/png;base64,AAAA" }, policy_stamp: { session: "test", generation: 0 } });
         fileMocks.filesQuickLook.mockImplementation((path?: string) => Promise.resolve(Boolean(path)));
     });
 
@@ -68,6 +69,15 @@ describe("FilesResults", () => {
         expect(fileMocks.filesSearch).toHaveBeenCalledTimes(6);
     });
 
+    it("explains when an old index can search only by words", async () => {
+        vi.useFakeTimers();
+        fileMocks.filesSearch.mockResolvedValue({ hits: [], strong: 0, meaning: false, semantic_status: "index_contract_unknown", policy_stamp: { session: "test", generation: 0 } });
+        render(<FilesResults query="lease" />);
+        await act(async () => undefined);
+        await act(async () => vi.advanceTimersByTime(250));
+        expect(screen.getByText("Words only: rebuild the Files index to restore meaning search.")).toBeInTheDocument();
+    });
+
     it("searches the selected kind independently of the truncated All list", async () => {
         vi.useFakeTimers();
         fileMocks.filesSearch.mockImplementation((_query: string, kinds?: string[]) => Promise.resolve({
@@ -75,7 +85,7 @@ describe("FilesResults", () => {
                 ? [hit("/d/filtered-only.pdf", "pdf", "page", 7)]
                 : [hit("/d/lease.pdf", "pdf", "page", 3)],
             strong: 1,
-            meaning: true,
+            meaning: true, policy_stamp: { session: "test", generation: 0 },
         }));
         render(<FilesResults query="lease" />);
         await act(async () => undefined);
@@ -112,7 +122,7 @@ describe("FilesResults", () => {
     });
 
     it("adds nothing to a search that found no files", async () => {
-        fileMocks.filesSearch.mockResolvedValue({ hits: [], strong: 0, meaning: true });
+        fileMocks.filesSearch.mockResolvedValue({ hits: [], strong: 0, meaning: true, policy_stamp: { session: "test", generation: 0 } });
         const { container } = render(<FilesResults query="zebra" />);
         await waitFor(() => expect(fileMocks.filesSearch).toHaveBeenCalled());
         expect(container).toBeEmptyDOMElement();

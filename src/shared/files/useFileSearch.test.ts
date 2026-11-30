@@ -4,11 +4,14 @@ import type { FilesSearchResult } from "@/shared/ipc/files";
 
 const files = vi.hoisted(() => ({ filesSearch: vi.fn() }));
 vi.mock("@/shared/ipc/files", () => files);
+const events = vi.hoisted(() => ({ handler: null as null | ((event: { payload: { session: string; generation: number } }) => void) }));
+vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async (_name, handler) => { events.handler = handler; return () => { events.handler = null; }; }) }));
+const stamp = { session: "test", generation: 0 };
 
 import { useFileSearch } from "./useFileSearch";
 
 function answer(strong: number): FilesSearchResult {
-    return { hits: [], strong, meaning: true };
+    return { hits: [], strong, meaning: true, policy_stamp: stamp };
 }
 
 function deferred() {
@@ -40,8 +43,10 @@ describe("useFileSearch", () => {
         const view = renderHook(({ query }) => useFileSearch(query, true, 40), {
             initialProps: { query: "old" },
         });
+        await act(async () => undefined);
         await act(async () => vi.advanceTimersByTime(250));
         view.rerender({ query: "new" });
+        await act(async () => undefined);
         await act(async () => vi.advanceTimersByTime(250));
         expect(view.result.current.strong).toBe(2);
         expect(view.result.current.phase).toBe("meaning");
@@ -67,6 +72,7 @@ describe("useFileSearch", () => {
         expect(view.result.current.phase).toBeNull();
         view.rerender({ enabled: true });
         view.unmount();
+        await act(async () => undefined);
         await act(async () => vi.advanceTimersByTime(250));
         expect(files.filesSearch.mock.calls.every((call) => call[3] === true)).toBe(true);
     });
@@ -80,11 +86,13 @@ describe("useFileSearch", () => {
             }],
             strong: 1,
             meaning: false,
+            policy_stamp: stamp,
         };
         files.filesSearch.mockResolvedValueOnce(words).mockRejectedValueOnce(new Error("model unavailable"));
         const view = renderHook(() => useFileSearch("lease", true, 40));
         await act(async () => undefined);
         expect(view.result.current.hits).toEqual(words.hits);
+        await act(async () => undefined);
         await act(async () => vi.advanceTimersByTime(250));
         expect(view.result.current.hits).toEqual(words.hits);
         expect(view.result.current.strong).toBe(1);
@@ -96,11 +104,33 @@ describe("useFileSearch", () => {
         const words = deferred();
         files.filesSearch.mockReturnValueOnce(words.promise).mockRejectedValueOnce(new Error("model unavailable"));
         const view = renderHook(() => useFileSearch("lease", true, 40));
+        await act(async () => undefined);
         await act(async () => vi.advanceTimersByTime(250));
         await act(async () => words.resolve(answer(3)));
         expect(view.result.current.strong).toBe(3);
         expect(view.result.current.phase).toBe("words_only");
         expect(view.result.current.searching).toBe(false);
+    });
+
+    it("clears results and rejects an older completion after a privacy change", async () => {
+        const pending = deferred();
+        files.filesSearch.mockReturnValueOnce(pending.promise);
+        const view = renderHook(() => useFileSearch("lease", true, 40));
+        await act(async () => undefined);
+        await act(async () => events.handler?.({ payload: { session: "test", generation: 1 } }));
+        await act(async () => pending.resolve(answer(4)));
+        expect(view.result.current.hits).toEqual([]);
+        expect(view.result.current.strong).toBe(0);
+        expect(view.result.current.searching).toBe(false);
+    });
+
+    it("ignores an older policy event after a newer stamped result", async () => {
+        files.filesSearch.mockResolvedValue({ ...answer(4), policy_stamp: { session: "test", generation: 2 } });
+        const view = renderHook(() => useFileSearch("lease", true, 40));
+        await act(async () => undefined);
+        expect(view.result.current.strong).toBe(4);
+        await act(async () => events.handler?.({ payload: { session: "test", generation: 1 } }));
+        expect(view.result.current.strong).toBe(4);
     });
 
     it("does not retain prior-query matches when both new searches fail", async () => {
@@ -114,6 +144,7 @@ describe("useFileSearch", () => {
         await act(async () => undefined);
         expect(view.result.current.strong).toBe(3);
         view.rerender({ query: "new" });
+        await act(async () => undefined);
         await act(async () => vi.advanceTimersByTime(250));
         expect(view.result.current.hits).toEqual([]);
         expect(view.result.current.strong).toBe(0);

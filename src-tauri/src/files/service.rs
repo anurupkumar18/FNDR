@@ -147,6 +147,7 @@ pub struct FilesSearch {
     /// False when the search used words only (no model yet, or it would not start).
     pub meaning: bool,
     pub semantic_status: SemanticStatus,
+    pub policy_stamp: Option<crate::privacy::policy::PolicyStamp>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -444,7 +445,7 @@ impl FilesService {
                 [path],
                 |row| {
                     Ok(row.get::<_, i64>(0)? == current.size
-                        && (row.get::<_, f64>(1)? - current.mtime).abs() < 1e-3
+                        && row.get::<_, f64>(1)? == current.mtime
                         && row.get::<_, i64>(2)? == current.inode as i64
                         && row.get::<_, i64>(3)? == current.device as i64)
                 },
@@ -532,8 +533,8 @@ impl FilesService {
                 let (text, kind, start, end) = found?;
                 let expected = crate::storage::schema::EvidenceAnchor::FileSegment {
                     version: 1,
+                    coordinate_basis: searcher::segment_coordinate_basis(&kind).into(),
                     segment_kind: kind,
-                    coordinate_basis: "files_index_segment".into(),
                     start: start.map(|value| value.to_string()),
                     end: end.map(|value| value.to_string()),
                 };
@@ -569,6 +570,7 @@ impl FilesService {
             strong: 0,
             meaning: false,
             semantic_status: SemanticStatus::WordsOnly,
+            policy_stamp: None,
         };
         if !self.settings.read().enabled {
             return Ok(nothing());
@@ -663,6 +665,7 @@ impl FilesService {
             strong,
             meaning: vector.is_some(),
             semantic_status,
+            policy_stamp: None,
         })
     }
 
@@ -934,8 +937,13 @@ impl FilesService {
         .map_err(|error| error.to_string())?;
         self.generation.fetch_add(1, Ordering::SeqCst);
         // Kinds no reader here can open stay queued; when that is all that is left, stop.
-        let progressed = run.done + run.partial + run.skipped + run.failed + run.retry > 0;
-        if !progressed {
+        let progressed = run.done + run.partial + run.skipped + run.failed > 0;
+        if !progressed && run.retry > 0 {
+            self.set_status(
+                FilesState::Held,
+                Some("a file changed while reading; retrying".into()),
+            );
+        } else if !progressed {
             self.set_status(
                 FilesState::Idle,
                 Some("some files need macOS's readers".into()),
@@ -1533,6 +1541,46 @@ mod tests {
             .passage(&hit.path, hit.segment_id, Some(provenance))
             .is_none());
         assert!(service.passage(&hit.path, hit.segment_id, None).is_none());
+        service.stop();
+    }
+
+    #[test]
+    fn unknown_index_contract_and_wrong_helper_fall_back_to_words() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = documents(dir.path());
+        let (service, _) = service(dir.path(), None);
+        service
+            .set_settings(FilesSettings {
+                enabled: true,
+                folders: vec![folder.to_string_lossy().into()],
+                ..FilesSettings::default()
+            })
+            .unwrap();
+        wait_for(&service, FilesState::Idle);
+        let store = FilesStore::open(&service.index_file()).unwrap();
+        store
+            .db
+            .execute("DELETE FROM meta WHERE key = 'vector_contract'", [])
+            .unwrap();
+        let found = service.search("K7Q2LM", None, 10, false).unwrap();
+        assert_eq!(found.semantic_status, SemanticStatus::IndexContractUnknown);
+        assert!(!found.meaning);
+        assert!(found.hits[0].path.ends_with("invoice.md"));
+        assert!(service.query_side.lock().helper.is_none());
+        store.set_meta("vector_contract", VECTOR_CONTRACT).unwrap();
+        fake(
+            dir.path(),
+            "helper",
+            &HELPER_READY.replace("version\": 1", "version\": 2"),
+            HELPER_ANSWER,
+        );
+        let found = service.search("K7Q2LM", None, 10, false).unwrap();
+        assert_eq!(
+            found.semantic_status,
+            SemanticStatus::HelperContractMismatch
+        );
+        assert!(!found.meaning);
+        assert!(found.hits[0].path.ends_with("invoice.md"));
         service.stop();
     }
 

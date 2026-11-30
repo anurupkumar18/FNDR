@@ -8,6 +8,9 @@ const files = vi.hoisted(() => ({
     filesReveal: vi.fn(),
 }));
 vi.mock("@/shared/ipc/files", () => files);
+const events = vi.hoisted(() => ({ handler: null as null | ((event: { payload: { session: string; generation: number } }) => void) }));
+vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async (_name, handler) => { events.handler = handler; return () => { events.handler = null; }; }) }));
+const stamp = { session: "test", generation: 0 };
 
 import { FilePreview } from "./FileResult";
 import { fileDetails, matchReason } from "./fileHit";
@@ -24,9 +27,9 @@ function hit(partial: Partial<FileHit>): FileHit {
 describe("FilePreview", () => {
     beforeEach(() => {
         for (const mock of Object.values(files)) mock.mockReset();
-        files.filesPreview.mockResolvedValue("data:image/jpeg;base64,AAAA");
-        files.filesPassage.mockResolvedValue(null);
-        files.filesClip.mockResolvedValue("data:audio/mp4;base64,AAAA");
+        files.filesPreview.mockResolvedValue({ value: "data:image/jpeg;base64,AAAA", policy_stamp: stamp });
+        files.filesPassage.mockResolvedValue({ text: null, policy_stamp: stamp });
+        files.filesClip.mockResolvedValue({ value: "data:audio/mp4;base64,AAAA", policy_stamp: stamp });
         files.filesReveal.mockResolvedValue(undefined);
     });
 
@@ -36,6 +39,7 @@ describe("FilePreview", () => {
         const { container } = render(<FilePreview hit={hit({})} onClose={() => undefined} />);
         expect(screen.getByText("0:25 – 0:55")).toBeInTheDocument();
         expect(screen.getByText("Matches what’s heard at 0:25")).toBeInTheDocument();
+        await waitFor(() => expect(screen.getByRole("button", { name: "Play from 0:25" })).toBeEnabled());
         fireEvent.click(screen.getByRole("button", { name: "Play from 0:25" }));
         await waitFor(() => expect(files.filesClip).toHaveBeenCalledWith("/Users/a/Recordings/podcast.m4a", "audio", 25));
         await waitFor(() => expect(container.querySelector("audio")?.getAttribute("src")).toBe("data:audio/mp4;base64,AAAA"));
@@ -44,19 +48,31 @@ describe("FilePreview", () => {
     });
 
     it("drops a clip that arrives after the preview moved to another file", async () => {
-        let finish: (url: string) => void = () => undefined;
-        files.filesClip.mockReturnValue(new Promise<string>((resolve) => (finish = resolve)));
+        let finish: (value: { value: string; policy_stamp: typeof stamp }) => void = () => undefined;
+        files.filesClip.mockReturnValue(new Promise<{ value: string; policy_stamp: typeof stamp }>((resolve) => (finish = resolve)));
         const { container, rerender } = render(<FilePreview hit={hit({})} onClose={() => undefined} />);
+        await waitFor(() => expect(screen.getByRole("button", { name: "Play from 0:25" })).toBeEnabled());
         fireEvent.click(screen.getByRole("button", { name: "Play from 0:25" }));
         rerender(<FilePreview hit={hit({ path: "/Users/a/Recordings/other.m4a", loc: 40 })} onClose={() => undefined} />);
-        finish("data:audio/mp4;base64,OLD");
+        finish({ value: "data:audio/mp4;base64,OLD", policy_stamp: stamp });
         await Promise.resolve();
         expect(container.querySelector("audio")).toBeNull();
         expect(screen.getByRole("button", { name: "Play from 0:40" })).toBeInTheDocument();
     });
 
+    it("drops a delayed image when privacy changes", async () => {
+        let finish: (value: { value: string; policy_stamp: typeof stamp }) => void = () => undefined;
+        files.filesPreview.mockReturnValue(new Promise((resolve) => { finish = resolve; }));
+        const image = hit({ path: "/synthetic/photo.jpg", kind: "image", segment: "image", loc: null });
+        const { container } = render(<FilePreview hit={image} onClose={() => undefined} />);
+        await waitFor(() => expect(files.filesPreview).toHaveBeenCalled());
+        events.handler?.({ payload: { session: "test", generation: 1 } });
+        finish({ value: "data:image/png;base64,OLD", policy_stamp: stamp });
+        await waitFor(() => expect(container.querySelector(".file-preview-image")).toBeNull());
+    });
+
     it("shows the matching PDF passage alongside its page image", async () => {
-        files.filesPassage.mockResolvedValue("Either party may end the lease with written notice.");
+        files.filesPassage.mockResolvedValue({ text: "Either party may end the lease with written notice.", policy_stamp: stamp });
         const pdf = hit({ path: "/synthetic/lease.pdf", kind: "pdf", segment: "page", loc: 3 });
         render(<FilePreview hit={pdf} query="written notice" onClose={() => undefined} />);
         expect(await screen.findByText(/Either party may end the lease/)).toBeInTheDocument();
@@ -70,8 +86,17 @@ describe("FilePreview", () => {
         expect(screen.queryByText("stale confidential text")).not.toBeInTheDocument();
     });
 
+    it("clears a passage when privacy changes", async () => {
+        files.filesPassage.mockResolvedValue({ text: "private passage", policy_stamp: stamp });
+        const doc = hit({ path: "/synthetic/doc.md", kind: "doc", segment: "chunk" });
+        render(<FilePreview hit={doc} onClose={() => undefined} />);
+        expect(await screen.findByText("private passage")).toBeInTheDocument();
+        events.handler?.({ payload: { session: "test", generation: 1 } });
+        await waitFor(() => expect(screen.queryByText("private passage")).not.toBeInTheDocument());
+    });
+
     it("shows code with line numbers and the line it opens at", async () => {
-        files.filesPassage.mockResolvedValue("import time\n\ndef retry_with_backoff(call):\n    pass");
+        files.filesPassage.mockResolvedValue({ text: "import time\n\ndef retry_with_backoff(call):\n    pass", policy_stamp: stamp });
         const code = hit({
             path: "/Users/a/code/retry.py", kind: "code", segment: "lines", loc: 10, loc_end: 13, focus: 12,
             info: { lines: 40 }, size: 900,

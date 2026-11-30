@@ -6,6 +6,10 @@ export type FileKind = "screenshot" | "image" | "pdf" | "doc" | "audio" | "video
 export type SegmentKind =
     | "name" | "image" | "ocr" | "page" | "page_image" | "chunk" | "audio" | "frame" | "lines" | "cells";
 
+export interface FilesPolicyStamp { session: string; generation: number }
+export interface FilesStamped<T> { value: T; policy_stamp: FilesPolicyStamp }
+export interface FilesPassage { text: string | null; policy_stamp: FilesPolicyStamp }
+
 export interface FileEvidenceProvenance {
     contract_version: number;
     source_namespace: string;
@@ -43,13 +47,16 @@ export interface FileHit {
     focus: number | null;
 }
 
+export type FilesSemanticStatus = "words_only" | "ready" | "index_contract_unknown" | "helper_contract_mismatch" | "helper_unavailable";
+
 export interface FilesSearchResult {
     hits: FileHit[];
     /** The first `strong` hits are strong; the rest are weaker matches. */
     strong: number;
     /** False when the search used words only. */
     meaning: boolean;
-    semantic_status?: "words_only" | "ready" | "index_contract_unknown" | "helper_contract_mismatch" | "helper_unavailable";
+    semantic_status?: FilesSemanticStatus;
+    policy_stamp?: FilesPolicyStamp;
 }
 
 export type FilesState =
@@ -154,7 +161,7 @@ export function filesSearch(
 }
 
 /** Quick Look's thumbnails as data URLs by path, `pixels` wide at most; a file it can't draw is left out. */
-export function filesThumbnails(paths: string[], pixels?: number): Promise<Record<string, string>> {
+export function filesThumbnails(paths: string[], pixels?: number): Promise<FilesStamped<Record<string, string>>> {
     return invoke("files_thumbnails", { paths, pixels });
 }
 
@@ -206,7 +213,7 @@ export function filesCopy(path: string): Promise<void> {
 }
 
 /** A data URL: the picture, or the matched page or frame. */
-export function filesPreview(path: string, kind: FileKind, page?: number, seconds?: number): Promise<string> {
+export function filesPreview(path: string, kind: FileKind, page?: number, seconds?: number): Promise<FilesStamped<string>> {
     return invoke("files_preview", { path, kind, page, seconds });
 }
 
@@ -258,12 +265,12 @@ export function filesOpenPrivacySettings(): Promise<void> {
 }
 
 /** The text a hit matched in: a page, a stretch of a document, the lines of code. */
-export function filesPassage(path: string, segmentId: number, provenance?: FileEvidenceProvenance | null): Promise<string | null> {
+export function filesPassage(path: string, segmentId: number, provenance?: FileEvidenceProvenance | null): Promise<FilesPassage> {
     return invoke("files_passage", { path, segmentId, provenance: provenance ?? null });
 }
 
 /** A stretch of a recording or video from `seconds`, as a data URL to play. */
-export function filesClip(path: string, kind: FileKind, seconds: number): Promise<string> {
+export function filesClip(path: string, kind: FileKind, seconds: number): Promise<FilesStamped<string>> {
     return invoke("files_clip", { path, kind, seconds });
 }
 

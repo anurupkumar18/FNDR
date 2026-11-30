@@ -49,8 +49,8 @@ describe("synthetic Files preview IPC", () => {
         const invoke = createPreviewIpcHandler();
         const result = await invoke("files_search", { query: "atlas", kinds: ["pdf"] }) as FilesSearchResult;
         const hit: FileHit = result.hits[0];
-        await expect(invoke("files_passage", { path: hit.path, segmentId: hit.segment_id })).resolves.toContain("Atlas");
-        await expect(invoke("files_preview", { path: hit.path, kind: "pdf", page: 3 })).resolves.toMatch(/^data:image\//);
+        await expect(invoke("files_passage", { path: hit.path, segmentId: hit.segment_id })).resolves.toMatchObject({ text: expect.stringContaining("Atlas") });
+        await expect(invoke("files_preview", { path: hit.path, kind: "pdf", page: 3 })).resolves.toMatchObject({ value: expect.stringMatching(/^data:image\//) });
         await expect(invoke("files_open", { path: "/private/real.pdf" })).rejects.toThrow(/synthetic/);
         await expect(invoke("files_unknown")).rejects.toThrow(/Unhandled.*files_unknown/);
     });

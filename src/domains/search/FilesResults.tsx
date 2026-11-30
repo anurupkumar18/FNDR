@@ -71,7 +71,13 @@ export function FilesResults({ query, opened }: { query: string; opened?: FilesO
     const kindSearch = useFileSearch(text, chosen.kinds !== null, LIMIT, chosen.kinds ?? undefined);
     const all = allSearch.hits;
     const code = codeSearch.hits;
-    const { hits, strong } = chosen.code ? codeSearch : chosen.kinds ? kindSearch : allSearch;
+    const selectedSearch = chosen.code ? codeSearch : chosen.kinds ? kindSearch : allSearch;
+    const { hits, strong } = selectedSearch;
+    const contractNotice = selectedSearch.semanticStatus === "index_contract_unknown"
+        ? "Words only: rebuild the Files index to restore meaning search."
+        : selectedSearch.semanticStatus === "helper_contract_mismatch"
+            ? "Words only: the Files search helper is incompatible."
+            : null;
 
     // Quick Find's ⌘O and "Show all" land here with the filter they meant.
     const quickLookOpen = useRef(false);
@@ -125,7 +131,7 @@ export function FilesResults({ query, opened }: { query: string; opened?: FilesO
         setPreview((open) => (open ? current : open));
     }, [current?.path]);
 
-    if (!text || (!all.length && !code.length && filter === 0)) {
+    if (!text || (!all.length && !code.length && filter === 0 && !contractNotice)) {
         return null;
     }
 
@@ -218,6 +224,8 @@ export function FilesResults({ query, opened }: { query: string; opened?: FilesO
                     })}
                 </div>
             </header>
+
+            {contractNotice && <p className="files-results-empty" role="status">{contractNotice}</p>}
 
             {pictures.length > 0 && (
                 <div className="files-results-grid" role="listbox" aria-label="Pictures">

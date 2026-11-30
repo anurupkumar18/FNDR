@@ -258,7 +258,7 @@ impl FilesStore {
             .optional()?;
         if let Some((id, size, mtime, inode, device)) = existing {
             let replaced = inode != facts.inode as i64 || device != facts.device as i64;
-            if !replaced && size == facts.size && (mtime - facts.mtime).abs() < 1e-3 {
+            if !replaced && size == facts.size && mtime == facts.mtime {
                 return Ok((id, false));
             }
             self.clear_segments(id)?;
@@ -388,22 +388,6 @@ impl FilesStore {
         let id = self.db.last_insert_rowid();
         self.insert_words(id, &name_words(path), "")?;
         Ok(id)
-    }
-
-    fn reindex_name(&self, file: i64, path: &str) -> rusqlite::Result<()> {
-        let name_segment: Option<i64> = self
-            .db
-            .query_row(
-                "SELECT id FROM segments WHERE file = ? AND kind = 'name'",
-                [file],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if let Some(id) = name_segment {
-            self.db.execute("DELETE FROM fts WHERE rowid = ?", [id])?;
-            self.insert_words(id, &name_words(path), "")?;
-        }
-        Ok(())
     }
 
     fn insert_words(&self, segment: i64, name: &str, text: &str) -> rusqlite::Result<()> {
