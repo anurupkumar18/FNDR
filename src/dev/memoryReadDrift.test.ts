@@ -56,7 +56,6 @@ const READERS: Record<string, string> = {
     "memory_review/backfill.rs": "internal: review queue",
     "memory/reopen_backfill.rs": "internal: upgrades reopen metadata; returns progress counts, never captured content",
     "memory_review/daily.rs": "internal: review queue",
-    "memory_review/pipeline.rs": "internal: review queue",
     "memory_review/repair_truncated.rs": "internal: summary repair",
 };
 

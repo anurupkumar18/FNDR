@@ -54,6 +54,8 @@ vi.mock("@/shared/ipc/onboarding", () => ({
     saveOnboardingState: vi.fn().mockResolvedValue(undefined),
 }));
 vi.mock("@/shared/ipc/tauri", () => ({
+    listenPrivacyPolicyChanges: vi.fn().mockResolvedValue(() => {}),
+    nextMeetingBrief: vi.fn().mockResolvedValue({ state: "no_meeting", title: null, startsAt: null, strongMatch: false, thread: null, memories: [] }),
     getActionSettings: vi.fn().mockResolvedValue({ actions_kill_switch: false, confirm_unnamed_apps: false }),
     setActionSettings: vi.fn().mockResolvedValue({ actions_kill_switch: false, confirm_unnamed_apps: false }),
     listActionApprovals: vi.fn().mockResolvedValue([]),
