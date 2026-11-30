@@ -749,6 +749,18 @@ pub async fn files_quick_look(path: Option<String>, follow: Option<bool>) -> Res
     Ok(true)
 }
 
+fn with_preview_scratch<T>(
+    root: &Path,
+    operation: impl FnOnce(&Path) -> Result<T, String>,
+) -> Result<T, String> {
+    std::fs::create_dir_all(root).map_err(|error| error.to_string())?;
+    let scratch = tempfile::Builder::new()
+        .prefix("preview-")
+        .tempdir_in(root)
+        .map_err(|error| error.to_string())?;
+    operation(scratch.path())
+}
+
 /// A preview as a data URL: the picture, or the matched page or frame.
 #[tauri::command]
 pub async fn files_preview(
@@ -761,43 +773,35 @@ pub async fn files_preview(
     use base64::Engine;
     let stamp = state.privacy_policy.snapshot()?;
     let path = indexed(&path)?;
-    static NEXT_PREVIEW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let scratch = service()?
-        .app_data_dir()
-        .join("files")
-        .join("previews")
-        .join(format!(
-            "{}-{}",
-            std::process::id(),
-            NEXT_PREVIEW.fetch_add(1, Ordering::Relaxed)
-        ));
+    let scratch_root = service()?.app_data_dir().join("files").join("previews");
     let value = tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
         let path = indexed(&path.to_string_lossy())?;
-        let mut reader = reader()?;
-        let image: PathBuf = match kind.as_str() {
-            "pdf" => reader.preview(&path, Some(page.unwrap_or(1)), None, &scratch)?,
-            "video" => reader.preview(&path, None, Some(seconds.unwrap_or(0.0)), &scratch)?,
-            "image" | "screenshot" => {
-                use crate::files::reader::Reader;
-                reader
-                    .picture(&path, false, 1, &scratch)?
-                    .path
-                    .ok_or("This picture cannot be shown.")?
-            }
-            _ => return Err("No picture preview for this kind.".into()),
-        };
-        let bytes = std::fs::read(&image).map_err(|error| error.to_string())?;
-        let _ = std::fs::remove_dir_all(&scratch);
-        indexed(&path.to_string_lossy())?;
-        let mime = if image.extension().and_then(|ext| ext.to_str()) == Some("png") {
-            "image/png"
-        } else {
-            "image/jpeg"
-        };
-        Ok(format!(
-            "data:{mime};base64,{}",
-            base64::engine::general_purpose::STANDARD.encode(bytes)
-        ))
+        with_preview_scratch(&scratch_root, |scratch| {
+            let mut reader = reader()?;
+            let image: PathBuf = match kind.as_str() {
+                "pdf" => reader.preview(&path, Some(page.unwrap_or(1)), None, scratch)?,
+                "video" => reader.preview(&path, None, Some(seconds.unwrap_or(0.0)), scratch)?,
+                "image" | "screenshot" => {
+                    use crate::files::reader::Reader;
+                    reader
+                        .picture(&path, false, 1, scratch)?
+                        .path
+                        .ok_or("This picture cannot be shown.")?
+                }
+                _ => return Err("No picture preview for this kind.".into()),
+            };
+            let bytes = std::fs::read(&image).map_err(|error| error.to_string())?;
+            indexed(&path.to_string_lossy())?;
+            let mime = if image.extension().and_then(|ext| ext.to_str()) == Some("png") {
+                "image/png"
+            } else {
+                "image/jpeg"
+            };
+            Ok(format!(
+                "data:{mime};base64,{}",
+                base64::engine::general_purpose::STANDARD.encode(bytes)
+            ))
+        })
     })
     .await
     .map_err(|error| error.to_string())??;
@@ -1225,5 +1229,23 @@ mod tests {
             observation_content_query("I saw \"What I Read\" yesterday.md read()"),
             "\"What I Read\" yesterday.md read()"
         );
+    }
+    #[test]
+    fn failed_preview_removes_scratch_for_reader_and_read_errors() {
+        let root = tempfile::tempdir().unwrap();
+        let reader_failure: Result<(), String> = with_preview_scratch(root.path(), |scratch| {
+            std::fs::write(scratch.join("partial.png"), b"private").unwrap();
+            Err("reader failed".into())
+        });
+        assert!(reader_failure.is_err());
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+        let read_failure: Result<(), String> = with_preview_scratch(root.path(), |scratch| {
+            std::fs::write(scratch.join("partial.png"), b"private").unwrap();
+            std::fs::read(scratch.join("missing.png"))
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        });
+        assert!(read_failure.is_err());
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
     }
 }
