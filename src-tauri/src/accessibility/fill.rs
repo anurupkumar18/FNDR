@@ -67,15 +67,26 @@ pub struct ScreenRect {
 }
 
 /// The field that had focus when Smart Fill was asked.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct FocusedField {
     pub pid: i32,
     pub role: String,
     pub value: String,
+    pub label: String,
     /// A field in web content (a browser or an Electron app). Setting its
     /// AXValue changes what is drawn but not what the page's script holds,
     /// so these fields are written by paste only.
     pub web: bool,
+    element: super::AxElement,
+}
+
+impl std::fmt::Debug for FocusedField {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FocusedField")
+            .field("pid", &self.pid)
+            .field("role", &self.role)
+            .finish()
+    }
 }
 
 /// Why a field was refused. `show` is whether the person is told: a password
@@ -123,6 +134,30 @@ pub fn frontmost() -> Option<i32> {
     unsafe { frontmost_pid() }.or_else(super::workspace_frontmost_pid)
 }
 
+/// Retained native window identity for Smart Fill's acquisition boundary.
+/// Same-title windows are distinct CoreFoundation accessibility elements.
+pub(crate) fn window_identity(pid: i32) -> Option<super::AxElement> {
+    if frontmost() != Some(pid) {
+        return None;
+    }
+    unsafe {
+        let application = super::AxElement(AXUIElementCreateApplication(pid));
+        if application.0.is_null() {
+            return None;
+        }
+        let raw = ax_copy_attr_value(application.0, "AXFocusedWindow").ok()?;
+        if raw.is_null() {
+            return None;
+        }
+        let window = super::AxElement(raw);
+        (frontmost() == Some(pid)).then_some(window)
+    }
+}
+
+pub(crate) fn window_is_current(pid: i32, expected: &super::AxElement) -> bool {
+    window_identity(pid).is_some_and(|current| current == *expected)
+}
+
 /// Runs `work`, then puts back the plain text the clipboard held before it
 /// (pasting into several fields leaves the last value there).
 pub fn with_clipboard_restored<T>(work: impl FnOnce() -> T) -> T {
@@ -154,8 +189,18 @@ pub fn focused_field() -> Result<FocusedField, Refusal> {
         let role = ax_string_attr(element, "AXRole").unwrap_or_default();
         let subrole = ax_string_attr(element, "AXSubrole").unwrap_or_default();
         let value = ax_string_attr(element, "AXValue").unwrap_or_default();
+        let label = [
+            "AXTitle",
+            "AXDescription",
+            "AXPlaceholderValue",
+            "AXLabelValue",
+        ]
+        .into_iter()
+        .find_map(|name| ax_string_attr(element, name).filter(|text| !text.trim().is_empty()))
+        .or_else(|| super::ax_linked_label(element))
+        .unwrap_or_default();
         let web = is_web_element(element);
-        CFRelease(element);
+        let element = super::AxElement(element);
         if let Some(reason) = refusal(&role, &subrole) {
             return Err(reason);
         }
@@ -163,7 +208,9 @@ pub fn focused_field() -> Result<FocusedField, Refusal> {
             pid,
             role,
             value,
+            label,
             web,
+            element,
         })
     }
 }
@@ -317,6 +364,71 @@ pub fn set_value(pid: i32, expected_role: &str, text: &str) -> Result<(), String
     }
 }
 
+fn snapshot_matches(
+    same_element: bool,
+    same_process: bool,
+    same_role: bool,
+    value: &str,
+    expected: &str,
+) -> bool {
+    same_element && same_process && same_role && value == expected
+}
+
+/// Compare the actual retained AX element, not just two blank text fields.
+pub(crate) fn target_is_current(field: &FocusedField, expected_value: &str) -> bool {
+    focused_field().is_ok_and(|current| {
+        snapshot_matches(
+            current.element == field.element,
+            current.pid == field.pid,
+            current.role == field.role,
+            &current.value,
+            expected_value,
+        )
+    })
+}
+
+pub(crate) fn focused_is_element(pid: i32, expected: &super::AxElement) -> bool {
+    if frontmost() != Some(pid) {
+        return false;
+    }
+    unsafe {
+        focused_element(pid)
+            .ok()
+            .is_some_and(|raw| super::AxElement(raw) == *expected)
+    }
+}
+
+pub(crate) fn set_value_checked(
+    field: &FocusedField,
+    expected_value: &str,
+    text: &str,
+) -> Result<(), String> {
+    if !target_is_current(field, expected_value) {
+        return Err("The text box changed. Run Smart Fill again.".into());
+    }
+    // Write to the retained element itself; a focus change cannot redirect this AX write.
+    unsafe {
+        ax_set_string_attr(field.element.0, "AXValue", text)
+            .map_err(|_| "The text box did not accept the reply.".to_string())?;
+        if ax_string_attr(field.element.0, "AXValue").as_deref() != Some(text) {
+            return Err("The text box did not keep the reply.".into());
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn paste_checked(
+    field: &FocusedField,
+    expected_value: &str,
+    text: &str,
+) -> Result<(), String> {
+    if !target_is_current(field, expected_value) {
+        return Err("The text box changed. Run Smart Fill again.".into());
+    }
+    // macOS paste is not atomic with focus validation; check at the last host boundary.
+    paste_replacing(field.pid, text)
+}
+
 fn read_clipboard_text() -> Option<String> {
     let output = Command::new("pbpaste").output().ok()?;
     output
@@ -361,7 +473,23 @@ pub fn paste_replacing(pid: i32, text: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::refusal;
+    use super::{refusal, snapshot_matches};
+
+    #[test]
+    fn smart_fill_rejects_a_different_blank_field_and_user_edits() {
+        assert!(snapshot_matches(true, true, true, "", ""));
+        assert!(!snapshot_matches(false, true, true, "", ""));
+        assert!(!snapshot_matches(true, false, true, "", ""));
+        assert!(!snapshot_matches(true, true, false, "", ""));
+        assert!(!snapshot_matches(true, true, true, "manual edit", ""));
+        assert!(snapshot_matches(
+            true,
+            true,
+            true,
+            "our prefix",
+            "our prefix"
+        ));
+    }
 
     #[test]
     fn password_fields_are_refused_with_a_visible_reason() {
