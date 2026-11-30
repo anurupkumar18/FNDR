@@ -689,9 +689,39 @@ impl Default for MemoryRecord {
     }
 }
 
+/// Internal, bounded target dependency metadata. An absent projection is not
+/// authorization, including after deserialization or a partial column read.
+#[derive(Clone, Default)]
+pub struct TargetPolicyProjection(
+    pub(crate) Option<Result<Vec<crate::capture::observed_targets::ObservedTarget>, ()>>,
+);
+
+impl std::fmt::Debug for TargetPolicyProjection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.0 {
+            None => f.write_str("TargetPolicyProjection(unchecked)"),
+            Some(Err(())) => f.write_str("TargetPolicyProjection(invalid)"),
+            Some(Ok(targets)) => write!(f, "TargetPolicyProjection({} targets)", targets.len()),
+        }
+    }
+}
+
+impl TargetPolicyProjection {
+    pub(crate) fn from_raw(raw: &str) -> Self {
+        Self(Some(
+            crate::capture::observed_targets::read_unavailable(raw)
+                .and_then(|_| crate::capture::observed_targets::read_observations(raw))
+                .map_err(|_| ()),
+        ))
+    }
+}
+
 /// Search result returned to the UI
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchResult {
+    /// Never serialized: current privacy must be checked against every target.
+    #[serde(skip)]
+    pub target_policy: TargetPolicyProjection,
     pub id: String,
     pub timestamp: i64,
     pub app_name: String,
@@ -886,6 +916,7 @@ impl SearchResult {
 impl Default for SearchResult {
     fn default() -> Self {
         Self {
+            target_policy: TargetPolicyProjection::default(),
             id: String::new(),
             timestamp: 0,
             app_name: String::new(),

@@ -175,6 +175,8 @@ const INDEX_NOISE_HOSTS: &[&str] = &[
 pub struct Store {
     data_dir: PathBuf,
     write_admission: tokio::sync::Mutex<()>,
+    observation_index: Option<super::observation_index::ObservationIndex>,
+    observation_index_known_absent: bool,
     table: Table,
     rows_since_fts_optimize: AtomicUsize,
     memories_v5_table: Table,
@@ -258,6 +260,23 @@ impl Store {
         ) = rt.block_on(open_all_tables(&db_path))?;
 
         let verbatim_table = rt.block_on(verbatim::open_verbatim_table(&db_path))?;
+        let observation_index =
+            match rt.block_on(super::observation_index::ObservationIndex::open(&data_dir)) {
+                Ok(index) => Some(index),
+                Err(error) => {
+                    tracing::warn!(%error, "observation index unavailable; coverage is incomplete");
+                    None
+                }
+            };
+
+        let observation_index_known_absent = observation_index.is_none()
+            && matches!(
+                data_dir
+                    .join("lancedb")
+                    .join("native_observations_v1.lance")
+                    .try_exists(),
+                Ok(false)
+            );
 
         // Migrate legacy storages if present.
         let memories_json = data_dir.join("memories.json");
@@ -291,6 +310,8 @@ impl Store {
 
         Ok(Self {
             data_dir,
+            observation_index,
+            observation_index_known_absent,
             table,
             write_admission: tokio::sync::Mutex::new(()),
             rows_since_fts_optimize: AtomicUsize::new(0),
@@ -312,6 +333,72 @@ impl Store {
             graph_nodes_table,
             graph_edges_table,
         })
+    }
+
+    /// Update the rebuildable observation index after an authoritative parent
+    /// commit. A failure must not undo that parent; coverage stays incomplete.
+    pub(crate) async fn index_observations_after_commit(
+        &self,
+        parent: &MemoryRecord,
+    ) -> Result<(), String> {
+        let _write = self.write_admission.lock().await;
+        let mut current = self
+            .get_memories_by_ids(&[parent.id.clone()])
+            .await
+            .map_err(|error| error.to_string())?;
+        self.index_observations_admitted(&parent.id, current.remove(&parent.id).as_ref())
+            .await
+    }
+
+    pub(crate) async fn index_observations_admitted(
+        &self,
+        parent_id: &str,
+        parent: Option<&MemoryRecord>,
+    ) -> Result<(), String> {
+        let index = self
+            .observation_index
+            .as_ref()
+            .ok_or("observation index unavailable")?;
+        index.remove_parents(&[parent_id.to_owned()]).await?;
+        if let Some(parent) = parent {
+            index.upsert_parent(parent).await?;
+        }
+        Ok(())
+    }
+
+    /// Untrusted candidates only. Callers must rehydrate and reauthorize each
+    /// parent and match the exact retained observation before using its target.
+    pub(crate) async fn observed_target_candidates(
+        &self,
+        start_ms: i64,
+        end_ms: i64,
+        app: Option<&str>,
+        limit: usize,
+    ) -> Result<super::observation_index::ObservationCandidates, String> {
+        let index = self
+            .observation_index
+            .as_ref()
+            .ok_or("observation index unavailable")?;
+        index.candidates(start_ms, end_ms, app, limit).await
+    }
+
+    pub(crate) async fn remove_observations_for_parents(
+        &self,
+        ids: &[String],
+    ) -> Result<(), String> {
+        match &self.observation_index {
+            Some(index) => index.remove_parents(ids).await,
+            None if self.observation_index_known_absent => Ok(()),
+            None => Err("observation index cleanup unavailable".into()),
+        }
+    }
+
+    pub(crate) async fn clear_observation_index(&self) -> Result<(), String> {
+        match &self.observation_index {
+            Some(index) => index.clear().await,
+            None if self.observation_index_known_absent => Ok(()),
+            None => Err("observation index cleanup unavailable".into()),
+        }
     }
 
     pub async fn upsert_tasks(&self, tasks: &[Task]) -> Result<(), Box<dyn std::error::Error>> {

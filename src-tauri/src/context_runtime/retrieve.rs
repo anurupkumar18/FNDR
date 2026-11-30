@@ -105,6 +105,18 @@ pub(crate) fn memory_is_visible(record: &MemoryRecord, blocklist: &[String]) -> 
 }
 
 /// Current access policy, without quality gating, for explicit diagnostics.
+fn targets_are_permitted(
+    projection: &crate::storage::schema::TargetPolicyProjection,
+    blocklist: &[String],
+) -> bool {
+    let Some(Ok(targets)) = &projection.0 else {
+        return false;
+    };
+    targets
+        .iter()
+        .all(|target| crate::capture::observed_targets::observation_permitted(target, blocklist))
+}
+
 pub(crate) fn memory_is_permitted(record: &MemoryRecord, blocklist: &[String]) -> bool {
     // Notes are admitted against title, body and project; later rules must
     // apply to those same retained fields when following their links.
@@ -116,7 +128,10 @@ pub(crate) fn memory_is_permitted(record: &MemoryRecord, blocklist: &[String]) -
     } else {
         record.window_title.clone()
     };
-    !record.is_soft_deleted
+    targets_are_permitted(
+        &crate::storage::schema::TargetPolicyProjection::from_raw(&record.raw_evidence),
+        blocklist,
+    ) && !record.is_soft_deleted
         && !crate::privacy::Blocklist::is_internal_app(
             &record.app_name,
             record.bundle_id.as_deref(),
@@ -141,7 +156,8 @@ pub(crate) fn result_is_permitted(result: &SearchResult, blocklist: &[String]) -
     } else {
         result.window_title.clone()
     };
-    !result.is_soft_deleted
+    targets_are_permitted(&result.target_policy, blocklist)
+        && !result.is_soft_deleted
         && !crate::privacy::Blocklist::is_internal_app(
             &result.app_name,
             result.bundle_id.as_deref(),
@@ -1025,6 +1041,7 @@ mod tests {
             app_name: app.to_string(),
             window_title: title.to_string(),
             url: url.map(str::to_string),
+            target_policy: crate::storage::schema::TargetPolicyProjection::from_raw("{}"),
             ..Default::default()
         };
         let blocklist = ["Messages".to_string(), "bank.example.com".to_string()];
@@ -1046,6 +1063,32 @@ mod tests {
     }
 
     #[test]
+    fn observed_targets_are_checked_without_serializing_private_paths() {
+        let raw = serde_json::json!({"observed_targets": [{"version":1,"observation_id":"00000000-0000-4000-8000-000000000001","observed_at_ms":100,"acquisition":"ax_document","app_name":"Preview","target":{"kind":"file_path","value":"/private/project/paper.pdf","policy_path":"/private/project/paper.pdf"}}]}).to_string();
+        let record = MemoryRecord {
+            app_name: "Preview".into(),
+            window_title: "Paper".into(),
+            raw_evidence: raw,
+            ..Default::default()
+        };
+        let result = memory_record_to_search_result(&record, 1.0);
+        assert!(memory_is_permitted(&record, &[]));
+        assert!(!memory_is_permitted(&record, &["private/project".into()]));
+        assert!(!result_is_permitted(&result, &["private/project".into()]));
+        assert!(!serde_json::to_string(&result)
+            .unwrap()
+            .contains("/private/project/paper.pdf"));
+        let decoded: SearchResult =
+            serde_json::from_str(&serde_json::to_string(&result).unwrap()).unwrap();
+        assert!(!result_is_permitted(&decoded, &[]));
+        let malformed = MemoryRecord {
+            raw_evidence: r#"{"observed_targets":[{"version":99}]}"#.into(),
+            ..record
+        };
+        assert!(!memory_is_permitted(&malformed, &[]));
+    }
+
+    #[test]
     fn imported_leaf_body_is_checked_against_the_current_blocklist() {
         let blocklist = ["private project".to_string()];
         let record = MemoryRecord {
@@ -1060,6 +1103,9 @@ mod tests {
             app_name: record.app_name.clone(),
             window_title: record.window_title.clone(),
             clean_text: record.clean_text.clone(),
+            target_policy: crate::storage::schema::TargetPolicyProjection::from_raw(
+                &record.raw_evidence,
+            ),
             ..Default::default()
         };
         assert!(!memory_is_permitted(&record, &blocklist));
