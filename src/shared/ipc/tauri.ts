@@ -1180,30 +1180,33 @@ export interface InsightGraphSubgraph {
 export type GraphNode = InsightGraphNode;
 export type GraphEdge = InsightGraphEdge;
 
-export async function getFullGraph(): Promise<InsightGraphSubgraph> {
-    return invoke<InsightGraphSubgraph>("get_full_graph");
+export interface GraphRead<T> {
+    value: T;
+    policy_stamp: PrivacyPolicyStamp;
+    coverage: "complete" | "incomplete";
 }
 
-export async function getGraphForProject(projectLabel: string): Promise<InsightGraphSubgraph> {
-    return invoke<InsightGraphSubgraph>("get_graph_for_project", { projectLabel });
+export async function getFullGraph(): Promise<GraphRead<InsightGraphSubgraph>> {
+    return invoke("get_full_graph");
 }
 
-export async function getNodeDetail(id: string): Promise<InsightGraphNode | null> {
-    return invoke<InsightGraphNode | null>("get_node_detail", { id });
+export async function getGraphForProject(projectLabel: string): Promise<GraphRead<InsightGraphSubgraph>> {
+    return invoke("get_graph_for_project", { projectLabel });
 }
 
-export async function findGraphPath(
-    from: string,
-    to: string
-): Promise<{ nodes: string[]; avg_confidence: number } | null> {
-    return invoke<{ nodes: string[]; avg_confidence: number } | null>("find_graph_path", { from, to });
+export async function getNodeDetail(id: string): Promise<GraphRead<InsightGraphNode | null>> {
+    return invoke("get_node_detail", { id });
 }
 
-export async function getGodNodes(k = 8): Promise<{
+export async function findGraphPath(from: string, to: string): Promise<GraphRead<{ nodes: string[]; avg_confidence: number } | null>> {
+    return invoke("find_graph_path", { from, to });
+}
+
+export async function getGodNodes(k = 8): Promise<GraphRead<{
     nodes: [string, number][];
     louvain: Record<string, number>;
     cluster_0_name: string;
-}> {
+}>> {
     return invoke("get_god_nodes", { k });
 }
 

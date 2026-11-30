@@ -1562,7 +1562,7 @@ export function createPreviewIpcHandler(): PreviewIpcHandler {
                     id, node_type: nodeType, label, confidence: 0.9, source_memory_ids: sourceIds,
                     created_at: createdAt, updated_at: createdAt, stale: false, metadata: {},
                 });
-                return {
+                return { value: {
                     nodes: [
                         ...projects.map((project) => node(`project:${project}`, "project", project, [])),
                         ...previewCards.map((card) => node(`memory:${card.id}`, "memory", card.title, [card.id])),
@@ -1576,7 +1576,7 @@ export function createPreviewIpcHandler(): PreviewIpcHandler {
                         })),
                     louvain: {},
                     cluster_0_name: "",
-                };
+                }, policy_stamp: { session: "preview", generation: 0 }, coverage: "incomplete" };
             }
             case "fndr_get_related_memories": {
                 const memoryId =

@@ -941,6 +941,11 @@ impl Store {
         Ok(results)
     }
 
+    pub(crate) async fn bounded_legacy_nodes(&self, limit: usize) -> Result<Vec<GraphNode>, Box<dyn std::error::Error>> {
+        let batches = self.nodes_table.query().limit(limit).execute().await?.try_collect::<Vec<_>>().await?;
+        Ok(batches.iter().flat_map(batch_to_nodes).collect())
+    }
+
     /// Fetch graph nodes of a single type, newest first.
     pub async fn get_nodes_by_type(
         &self,

@@ -381,6 +381,51 @@ impl GraphStore {
         Ok(out)
     }
 
+    /// Bounded candidates; one extra row detects truncation without a full scan.
+    pub(crate) async fn bounded_nodes(
+        &self,
+        limit: usize,
+    ) -> Result<(Vec<GraphNode>, bool), Box<dyn std::error::Error>> {
+        let batches = self
+            .store
+            .graph_nodes_table
+            .query()
+            .limit(limit + 1)
+            .execute()
+            .await?
+            .try_collect::<Vec<_>>()
+            .await?;
+        let mut rows = Vec::new();
+        for batch in batches {
+            rows.extend(batch_to_nodes(&batch)?);
+        }
+        let truncated = rows.len() > limit;
+        rows.truncate(limit);
+        Ok((rows, truncated))
+    }
+
+    pub(crate) async fn bounded_edges(
+        &self,
+        limit: usize,
+    ) -> Result<(Vec<GraphEdge>, bool), Box<dyn std::error::Error>> {
+        let batches = self
+            .store
+            .graph_edges_table
+            .query()
+            .limit(limit + 1)
+            .execute()
+            .await?
+            .try_collect::<Vec<_>>()
+            .await?;
+        let mut rows = Vec::new();
+        for batch in batches {
+            rows.extend(batch_to_edges(&batch)?);
+        }
+        let truncated = rows.len() > limit;
+        rows.truncate(limit);
+        Ok((rows, truncated))
+    }
+
     /// Merge by exact `id` (replace row). No fuzzy label merge.
     pub async fn upsert_node(&self, node: &GraphNode) -> Result<(), String> {
         let filter = format!("id = '{}'", escape_sql_literal(&node.id.to_string()));

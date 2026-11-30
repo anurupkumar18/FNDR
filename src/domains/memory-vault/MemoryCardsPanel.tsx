@@ -149,6 +149,8 @@ export function MemoryCardsPanel({
         subgraph,
         loading: graphLoading,
         error: graphError,
+        coverage: graphCoverage,
+        privacyRevision: graphPrivacyRevision,
         load: loadGraph,
         fetchNodeDetail,
         fetchPath,
@@ -193,6 +195,8 @@ export function MemoryCardsPanel({
             ++inspectorSeq.current;
             setSelectedGraphNode(null);
             setGraphNodeDetail(null);
+            setPathFromId(null);
+            setPathHighlightIds(null);
             setMemoryInspector(null);
             setMemoryInspectorLoading(false);
             setGraphDetailLoading(false);
@@ -200,6 +204,18 @@ export function MemoryCardsPanel({
         void policyReady.current.catch(() => {});
         return () => { disposed = true; ++inspectorSeq.current; unlisten?.(); };
     }, []);
+
+    useEffect(() => {
+        if (graphPrivacyRevision === 0) return;
+        ++inspectorSeq.current;
+        setSelectedGraphNode(null);
+        setGraphNodeDetail(null);
+        setPathFromId(null);
+        setPathHighlightIds(null);
+        setMemoryInspector(null);
+        setMemoryInspectorLoading(false);
+        setGraphDetailLoading(false);
+    }, [graphPrivacyRevision]);
 
     useEffect(() => {
         const timers = reopenTimersRef.current;
@@ -614,8 +630,9 @@ export function MemoryCardsPanel({
         try {
             await policyReady.current;
             if (request !== inspectorSeq.current) return;
-            const detail = await fetchNodeDetail(node.id) ?? node;
+            const detail = await fetchNodeDetail(node.id);
             if (request !== inspectorSeq.current) return;
+            if (!detail) { setSelectedGraphNode(null); return; }
             setGraphNodeDetail(detail);
             setGraphDetailLoading(false);
             const firstMem = detail.source_memory_ids?.[0];
@@ -649,8 +666,9 @@ export function MemoryCardsPanel({
         if (!pathFromId || !selectedGraphNode || pathFromId === selectedGraphNode.id) {
             return;
         }
+        const request = inspectorSeq.current;
         const dto = await fetchPath(pathFromId, selectedGraphNode.id);
-        setPathHighlightIds(dto?.nodes ?? null);
+        if (request === inspectorSeq.current) setPathHighlightIds(dto?.nodes ?? null);
     };
 
     const handleGraphBackfill = async () => {
@@ -880,6 +898,7 @@ export function MemoryCardsPanel({
                             {subgraph.cluster_0_name}
                         </div>
                     ) : null}
+                    {graphCoverage === "incomplete" && <p role="status">Some connections are unavailable because their sources cannot be verified.</p>}
                     {graphError && (
                         <div className="memory-cards-inline-error" role="alert">
                             {graphError}
@@ -969,6 +988,7 @@ export function MemoryCardsPanel({
 
                 {showGraphSurface && (
                     <div className="memory-graph-layout">
+                        {graphCoverage === "incomplete" && <p role="status">Some connections are unavailable because their sources cannot be verified.</p>}
                         {graphError && (
                             <div className="memory-cards-inline-error" role="alert">
                                 {graphError}

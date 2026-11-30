@@ -25,18 +25,8 @@ vi.mock("@/shared/ipc/tauri", () => ({
     listMemoryCards: vi.fn(),
     listNeedsSignalMemoryCards: vi.fn().mockResolvedValue([]),
     reopenMemory: vi.fn().mockResolvedValue(true),
-    getFullGraph: vi.fn().mockResolvedValue({
-        nodes: [],
-        edges: [],
-        louvain: {},
-        cluster_0_name: "",
-    }),
-    getGraphForProject: vi.fn().mockResolvedValue({
-        nodes: [],
-        edges: [],
-        louvain: {},
-        cluster_0_name: "",
-    }),
+    getFullGraph: vi.fn().mockResolvedValue({ value: { nodes: [], edges: [], louvain: {}, cluster_0_name: "" }, policy_stamp: { session: "test", generation: 0 }, coverage: "complete" }),
+    getGraphForProject: vi.fn().mockResolvedValue({ value: { nodes: [], edges: [], louvain: {}, cluster_0_name: "" }, policy_stamp: { session: "test", generation: 0 }, coverage: "complete" }),
     getContextRuntimeStatus: vi.fn().mockResolvedValue({
         status: "idle",
         mcp_running: false,

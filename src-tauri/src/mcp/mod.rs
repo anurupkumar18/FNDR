@@ -3468,21 +3468,31 @@ async fn run_memory_graph_query(
     app_state: Arc<AppState>,
     args: GraphQueryArgs,
 ) -> Result<Value, JsonRpcError> {
+    let stamp = app_state
+        .privacy_policy
+        .snapshot()
+        .map_err(internal_tool_error)?;
+    if app_state
+        .is_incognito
+        .load(std::sync::atomic::Ordering::SeqCst)
+    {
+        return Err(internal_tool_error("Graph unavailable during private mode"));
+    }
     let index_status = inspect_memory_index_status(&app_state).await?;
     let query = args.query.trim().to_ascii_lowercase();
     if query.is_empty() {
         return Err(JsonRpcError {
             code: -32602,
-            message: "query is required".to_string(),
+            message: "query is required".into(),
         });
     }
-    let limit = args.limit.clamp(1, 200);
+    let _source = app_state.store.source_projection_guard().await;
     let legacy_nodes = app_state
         .store
-        .get_all_nodes()
+        .bounded_legacy_nodes(1500)
         .await
         .map_err(internal_tool_error)?;
-    let source_ids = legacy_nodes
+    let mut ids = legacy_nodes
         .iter()
         .filter_map(|node| {
             (node.node_type == crate::storage::NodeType::Memory)
@@ -3491,154 +3501,85 @@ async fn run_memory_graph_query(
                 .map(str::to_string)
         })
         .collect::<Vec<_>>();
-    let visible = context_runtime::context_source_memories(&app_state, &source_ids)
-        .await
-        .map_err(internal_tool_error)?;
-    let mut nodes = legacy_nodes
-        .into_iter()
-        .filter_map(|node| {
-            if node.node_type != crate::storage::NodeType::Memory {
-                return None;
+    ids.sort();
+    ids.dedup();
+    let blocklist = app_state.config.read().blocklist.clone();
+    let mut visible = std::collections::HashMap::new();
+    for chunk in ids.chunks(64) {
+        for (id, row) in app_state
+            .store
+            .get_memories_by_ids(chunk)
+            .await
+            .map_err(internal_tool_error)?
+        {
+            if context_runtime::context_memory_is_visible(&row, &blocklist) {
+                visible.insert(id, row);
             }
-            let memory_id = node.id.strip_prefix("memory:")?;
-            let current = visible.get(memory_id)?;
-            let narrative = if current.memory_context.trim().is_empty() {
-                current.snippet.clone()
-            } else {
-                current.memory_context.clone()
-            };
-            Some(crate::graph::graph_node_for_memory_record(
-                current, node.id, narrative,
-            ))
-        })
-        .filter(|node| {
-            node.id.to_ascii_lowercase().contains(&query)
-                || node.label.to_ascii_lowercase().contains(&query)
-                || node
-                    .metadata
-                    .to_string()
-                    .to_ascii_lowercase()
-                    .contains(&query)
-        })
-        .collect::<Vec<_>>();
+        }
+    }
+    let mut nodes = legacy_nodes.into_iter().filter_map(|node| {
+        if node.node_type != crate::storage::NodeType::Memory { return None; }
+        let id = node.id.strip_prefix("memory:")?;
+        let record = visible.get(id)?;
+        Some(crate::storage::GraphNode { id: node.id, node_type: crate::storage::NodeType::Memory,
+            label: record.window_title.clone(), created_at: record.timestamp,
+            metadata: json!({"app_name": record.app_name, "window_title": record.window_title, "url": record.url}) })
+    }).filter(|node| node.id.to_ascii_lowercase().contains(&query) || node.label.to_ascii_lowercase().contains(&query) || node.metadata.to_string().to_ascii_lowercase().contains(&query)).collect::<Vec<_>>();
     nodes.sort_by_key(|node| std::cmp::Reverse(node.created_at));
-    nodes.truncate(limit);
-    let node_ids = nodes
-        .iter()
-        .map(|node| node.id.clone())
-        .collect::<HashSet<_>>();
-    let edges = app_state
-        .store
-        .get_all_edges()
-        .await
-        .map_err(internal_tool_error)?
-        .into_iter()
-        .filter(|edge| {
-            node_ids.contains(&edge.source)
-                && node_ids.contains(&edge.target)
-                && (edge.metadata.is_null()
-                    || edge
-                        .metadata
-                        .as_object()
-                        .is_some_and(serde_json::Map::is_empty))
-        })
-        .take(limit.saturating_mul(2))
-        .collect::<Vec<_>>();
-
-    Ok(tool_success(json!({
-        "query": args.query,
-        "index_status": index_status,
-        "nodes": nodes,
-        "edges": edges
-    })))
+    nodes.truncate(args.limit.clamp(1, 200));
+    if app_state
+        .is_incognito
+        .load(std::sync::atomic::Ordering::SeqCst)
+    {
+        return Err(internal_tool_error("Graph unavailable during private mode"));
+    }
+    let result = tool_success(json!({"query": args.query, "index_status": index_status, "nodes": nodes, "edges": [], "coverage": "incomplete"}));
+    app_state.privacy_policy.publish_if_current(&stamp, || result).map_err(internal_tool_error)
 }
 
 async fn run_memory_graph_context(
     app_state: Arc<AppState>,
     args: GraphContextArgs,
 ) -> Result<Value, JsonRpcError> {
+    let stamp = app_state
+        .privacy_policy
+        .snapshot()
+        .map_err(internal_tool_error)?;
+    if app_state
+        .is_incognito
+        .load(std::sync::atomic::Ordering::SeqCst)
+    {
+        return Err(internal_tool_error("Graph unavailable during private mode"));
+    }
     let index_status = inspect_memory_index_status(&app_state).await?;
-    let proj = args
-        .project
-        .as_deref()
-        .map(str::trim)
-        .filter(|p| !p.is_empty());
-
-    if let Some(start) = args
+    let start = args
         .start_node_id
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
+        .map(|s| {
+            uuid::Uuid::parse_str(s).map_err(|_| JsonRpcError {
+                code: -32602,
+                message: "start_node_id must be a UUID for the insight graph".into(),
+            })
+        })
+        .transpose()?;
+    let _source = app_state.store.source_projection_guard().await;
+    let (graph, _) = crate::ipc::commands::graph::authorized_graph_admitted(&app_state, true)
+        .await
+        .map_err(internal_tool_error)?;
+    let neighborhood = start
+        .map(|id| crate::graph::traversal::bfs_neighborhood(&graph, id, args.depth.clamp(1, 3)));
+    let insight =
+        json!({"top_project_nodes": [], "top_edges": [], "conflicts": [], "wiki_summary": ""});
+    if app_state
+        .is_incognito
+        .load(std::sync::atomic::Ordering::SeqCst)
     {
-        let id = uuid::Uuid::parse_str(start).map_err(|_| JsonRpcError {
-            code: -32602,
-            message: "start_node_id must be a UUID for the insight graph".to_string(),
-        })?;
-        let depth = args.depth.clamp(1, 3);
-        let gs = crate::graph::graph_store::GraphStore::new(app_state.store.clone());
-        let nodes = gs.all_nodes().await.map_err(internal_tool_error)?;
-        let edges = gs.all_edges().await.map_err(internal_tool_error)?;
-        let source_ids = nodes
-            .iter()
-            .flat_map(|node| node.source_memory_ids.iter().cloned())
-            .chain(edges.iter().flat_map(|edge| {
-                context_runtime::graph_memory_references(&edge.metadata).unwrap_or_default()
-            }))
-            .collect::<Vec<_>>();
-        let visible = context_runtime::context_source_memories(&app_state, &source_ids)
-            .await
-            .map_err(internal_tool_error)?;
-        let nodes = nodes
-            .into_iter()
-            .filter(|node| {
-                !node.source_memory_ids.is_empty()
-                    && node
-                        .source_memory_ids
-                        .iter()
-                        .all(|source| visible.contains_key(source))
-            })
-            .collect::<Vec<_>>();
-        let node_ids = nodes.iter().map(|node| node.id).collect::<HashSet<_>>();
-        let edges = edges
-            .into_iter()
-            .filter(|edge| {
-                node_ids.contains(&edge.source_id)
-                    && node_ids.contains(&edge.target_id)
-                    && (edge.metadata.is_null()
-                        || edge
-                            .metadata
-                            .as_object()
-                            .is_some_and(serde_json::Map::is_empty)
-                        || context_runtime::graph_memory_references(&edge.metadata).is_some_and(
-                            |ids| {
-                                !ids.is_empty()
-                                    && ids.iter().all(|source| visible.contains_key(source))
-                            },
-                        ))
-            })
-            .collect::<Vec<_>>();
-        let neighborhood = crate::graph::traversal::bfs_neighborhood(
-            &crate::graph::schema::GraphSubgraph {
-                nodes,
-                edges,
-                ..Default::default()
-            },
-            id,
-            depth,
-        );
-        let insight = context_runtime::insight_graph_context_mcp(app_state.as_ref(), proj).await;
-        return Ok(tool_success(json!({
-            "index_status": index_status,
-            "neighborhood": neighborhood,
-            "insight": insight,
-        })));
+        return Err(internal_tool_error("Graph unavailable during private mode"));
     }
-
-    let insight = context_runtime::insight_graph_context_mcp(app_state.as_ref(), proj).await;
-    Ok(tool_success(json!({
-        "index_status": index_status,
-        "insight": insight,
-    })))
+    let result = tool_success(json!({"index_status": index_status, "neighborhood": neighborhood, "insight": insight, "coverage": "incomplete"}));
+    app_state.privacy_policy.publish_if_current(&stamp, || result).map_err(internal_tool_error)
 }
 
 async fn run_memory_recent_changes(
