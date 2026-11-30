@@ -85,6 +85,18 @@ async fn main() -> Result<(), Error> {
             .add_batch_preserving_ids(&[row.clone()])
             .await
             .map_err(|e| e.to_string())?;
+        let persisted_before = store
+            .get_memories_by_ids(&[id.into()])
+            .await
+            .map_err(|error| error.to_string())?
+            .remove(id)
+            .ok_or("missing persisted source")?;
+        let source_input =
+            fndr_lib::memory_review::ReviewInput::from_record(&persisted_before, Vec::new());
+        println!(
+            "qualification_source_input {}",
+            serde_json::json!({"id":id,"text":source_input.clean_text})
+        );
         let outcome = review_one_memory(
             &store,
             &provider,
@@ -111,8 +123,16 @@ async fn main() -> Result<(), Error> {
         if !reviewed {
             failures.push(format!("{id}: review outcome {outcome:?}"));
         }
-        if after.clean_text != evidence {
-            failures.push(format!("{id}: source text changed"));
+        // clean_text is a compacted derived cache, not the retained source.
+        // Compare actual host identity and the exact source snapshot below.
+        if after.id != persisted_before.id
+            || after.app_name != persisted_before.app_name
+            || after.window_title != persisted_before.window_title
+            || after.url != persisted_before.url
+            || after.timestamp != persisted_before.timestamp
+            || after.source_type != persisted_before.source_type
+        {
+            failures.push(format!("{id}: source identity changed"));
         }
         let raw: serde_json::Value = serde_json::from_str(&after.raw_evidence)?;
         if raw["source_evidence"] != source_snapshot {

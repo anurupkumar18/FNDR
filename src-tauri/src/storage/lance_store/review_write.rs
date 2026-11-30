@@ -335,8 +335,25 @@ fn value_sql(array: &dyn Array, index: usize) -> Result<String, Box<dyn std::err
                 return Ok("array_slice([''], 1, 0)".into());
             }
             let items = (0..values.len())
-                .map(|i| value_sql(values.as_ref(), i))
-                .collect::<Result<Vec<_>, _>>()?;
+                .map(|i| {
+                    if !values.is_null(i) && values.data_type() == &DataType::Float32 {
+                        let value = values
+                            .as_any()
+                            .downcast_ref::<Float32Array>()
+                            .unwrap()
+                            .value(i);
+                        if !value.is_finite() {
+                            return Err("Non-finite review vector".into());
+                        }
+                        // Lance's array parser accepts literals, not per-item CAST.
+                        // Widen exactly before formatting so comparison against an
+                        // existing f32 vector remains exact after SQL coercion.
+                        Ok(format!("{:?}", f64::from(value)))
+                    } else {
+                        value_sql(values.as_ref(), i)
+                    }
+                })
+                .collect::<Result<Vec<_>, Box<dyn std::error::Error>>>()?;
             format!("[{}]", items.join(", "))
         }
         other => return Err(format!("Unsupported review column type: {other:?}").into()),
@@ -370,6 +387,68 @@ mod tests {
             .unwrap()
             .unwrap();
         (dir, store, before)
+    }
+
+    #[tokio::test]
+    async fn conditional_review_round_trips_nonzero_float_vectors_and_rejects_stale_ones() {
+        let (_dir, store, original) = fixture().await;
+        let mut first = original.clone();
+        first.embedding = (0..384)
+            .map(|i| (i as f32 - 191.0) * 0.0012345678)
+            .collect();
+        first.snippet_embedding = first.embedding.iter().rev().copied().collect();
+        assert!(store
+            .replace_review_if_unchanged(&original, &first)
+            .await
+            .unwrap());
+        let before = store.get_memory_by_id(&first.id).await.unwrap().unwrap();
+        assert_eq!(before.embedding, first.embedding);
+        assert_eq!(before.snippet_embedding, first.snippet_embedding);
+        let mut next = before.clone();
+        next.embedding[23] = 0.12345679;
+        next.embedding[25] = -1.2345679e-20;
+        next.snippet_embedding[42] = -0.2345679;
+        assert!(store
+            .replace_review_if_unchanged(&before, &next)
+            .await
+            .unwrap());
+        let after = store.get_memory_by_id(&first.id).await.unwrap().unwrap();
+        assert_eq!(after.embedding, next.embedding);
+        assert_eq!(after.snippet_embedding, next.snippet_embedding);
+        assert!(!store
+            .replace_review_if_unchanged(&before, &first)
+            .await
+            .unwrap());
+        let raw = store
+            .table
+            .query()
+            .only_if("id = 'review-target'")
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let vector = raw[0].column_by_name("embedding").unwrap();
+        assert!(
+            matches!(vector.data_type(), arrow_schema::DataType::FixedSizeList(field, 384)
+            if field.data_type() == &arrow_schema::DataType::Float32)
+        );
+        let persisted = vector
+            .as_any()
+            .downcast_ref::<arrow_array::FixedSizeListArray>()
+            .unwrap()
+            .value(0);
+        assert_eq!(
+            persisted
+                .as_any()
+                .downcast_ref::<Float32Array>()
+                .unwrap()
+                .values()
+                .as_ref(),
+            next.embedding.as_slice(),
+            "stale rejection cannot change the accepted vector"
+        );
     }
 
     #[tokio::test]
