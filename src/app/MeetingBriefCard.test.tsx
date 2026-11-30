@@ -66,6 +66,47 @@ describe("MeetingBriefCard", () => {
         await waitFor(() => expect(screen.getByRole("heading", { name: "FNDR demo walkthrough" })).toBeTruthy());
     });
 
+    it.each(["not_determined", "granted", "denied", "restricted"] as const)("recovers calendar access for %s only after a click", async (status) => {
+        ipc.nextMeetingBrief.mockResolvedValue({ state: "no_access", title: null, startsAt: null, strongMatch: false, thread: null, memories: [] });
+        ipc.calendarMeetingPrepState.mockResolvedValue({ enabled: true, status });
+        ipc.setCalendarMeetingPrep.mockResolvedValue({ enabled: true, status: "granted" });
+        ipc.openCalendarPrivacySettings.mockResolvedValue(undefined);
+        render(<MeetingBriefCard onOpenMemory={vi.fn()} />);
+        const button = await screen.findByRole("button", { name: "Connect Calendar" });
+        expect(ipc.calendarMeetingPrepState).not.toHaveBeenCalled();
+        expect(ipc.setCalendarMeetingPrep).not.toHaveBeenCalled();
+        fireEvent.click(button);
+        await waitFor(() => expect(ipc.calendarMeetingPrepState).toHaveBeenCalledTimes(1));
+        await waitFor(() => {
+            expect(ipc.setCalendarMeetingPrep).toHaveBeenCalledTimes(status === "not_determined" ? 1 : 0);
+            expect(ipc.openCalendarPrivacySettings).toHaveBeenCalledTimes(status === "denied" || status === "restricted" ? 1 : 0);
+            if (status === "granted") expect(ipc.nextMeetingBrief).toHaveBeenCalledTimes(2);
+        });
+    });
+
+    it("refreshes read-only on focus and never requests permission", async () => {
+        ipc.nextMeetingBrief.mockResolvedValue({ state: "no_access", title: null, startsAt: null, strongMatch: false, thread: null, memories: [] });
+        render(<MeetingBriefCard onOpenMemory={vi.fn()} />);
+        await screen.findByRole("button", { name: "Connect Calendar" });
+        fireEvent.focus(window);
+        await waitFor(() => expect(ipc.nextMeetingBrief).toHaveBeenCalledTimes(2));
+        expect(ipc.calendarMeetingPrepState).not.toHaveBeenCalled();
+        expect(ipc.setCalendarMeetingPrep).not.toHaveBeenCalled();
+    });
+
+    it("prevents repeated recovery requests and shows failure", async () => {
+        ipc.nextMeetingBrief.mockResolvedValue({ state: "no_access", title: null, startsAt: null, strongMatch: false, thread: null, memories: [] });
+        let reject!: (error: Error) => void;
+        ipc.calendarMeetingPrepState.mockImplementation(() => new Promise((_, fail) => { reject = fail; }));
+        render(<MeetingBriefCard onOpenMemory={vi.fn()} />);
+        const button = await screen.findByRole("button", { name: "Connect Calendar" });
+        fireEvent.click(button);
+        fireEvent.click(button);
+        expect(ipc.calendarMeetingPrepState).toHaveBeenCalledTimes(1);
+        reject(new Error("native failure"));
+        expect(await screen.findByRole("alert")).toHaveTextContent("Calendar access couldn’t be checked");
+    });
+
     it("labels scheduled context without implying attendance or confirmed project membership", async () => {
         ipc.nextMeetingBrief.mockResolvedValue(ready({
             window: { kind: "previous_scheduled_occurrence", fromMs: Date.now() - 86_400_000, throughMs: Date.now() },

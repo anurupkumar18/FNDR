@@ -52,6 +52,7 @@ function age(ms: number, now: number): string {
  */
 export function MeetingBriefCard({ onOpenMemory }: MeetingBriefCardProps) {
     const request = useRef(0);
+    const actionInProgress = useRef(false);
     const policy = useRef<PrivacyPolicyStamp | undefined>(undefined);
     const [brief, setBrief] = useState<MeetingBrief | null>(null);
     const [now, setNow] = useState(() => Date.now());
@@ -98,36 +99,41 @@ export function MeetingBriefCard({ onOpenMemory }: MeetingBriefCardProps) {
         }).catch(() => {
             if (!disposed) setError("The meeting brief couldn’t be loaded.");
         });
+        const onFocus = () => { if (!actionInProgress.current) void load(); };
+        window.addEventListener("focus", onFocus);
         const tick = window.setInterval(() => setNow(Date.now()), TICK_MS);
         return () => {
             disposed = true;
             ++request.current;
             unlisten?.();
+            window.removeEventListener("focus", onFocus);
             window.clearInterval(refresh);
             window.clearInterval(tick);
         };
     }, [load]);
 
-    const turnOn = async () => {
+    const recoverAccess = async (off: boolean) => {
+        if (actionInProgress.current) return;
+        actionInProgress.current = true;
         setBusy(true);
         setError(null);
         try {
-            const next = await setCalendarMeetingPrep(true);
-            if (!next.enabled) {
-                setError("Calendar access wasn’t granted. Allow FNDR in System Settings, then try again.");
+            const state = off ? null : await calendarMeetingPrepState();
+            if (off || state?.status === "not_determined") {
+                const next = await setCalendarMeetingPrep(true);
+                await load();
+                if (!next.enabled) setError("Calendar access wasn’t granted. Check Calendar access and try again.");
+            } else if (state?.status === "granted") {
+                await load();
+            } else {
+                await openCalendarPrivacySettings();
             }
-            await load();
-        } catch (reason) {
-            setError(reason instanceof Error ? reason.message : String(reason));
+        } catch {
+            setError("Calendar access couldn’t be checked. Try again.");
         } finally {
+            actionInProgress.current = false;
             setBusy(false);
         }
-    };
-
-    const openSettings = async () => {
-        await openCalendarPrivacySettings().catch(() => undefined);
-        const state = await calendarMeetingPrepState().catch(() => null);
-        if (state?.status === "granted") await load();
     };
 
     if (!brief) return error ? (
@@ -149,11 +155,11 @@ export function MeetingBriefCard({ onOpenMemory }: MeetingBriefCardProps) {
                 <p className="meeting-brief-note">
                     {off
                         ? "FNDR reads your calendar on this Mac and gathers what you’ve worked on that relates to your next meeting. Nothing leaves your device."
-                        : "Allow Calendars for FNDR in System Settings so it can prepare you for your next meeting."}
+                        : "Connect Calendar so FNDR can prepare you for your next meeting."}
                 </p>
                 <div className="meeting-brief-actions">
-                    <button type="button" className="is-primary" disabled={busy} onClick={() => void (off ? turnOn() : openSettings())}>
-                        {off ? "Turn on meeting prep" : "Open Calendar settings"}
+                    <button type="button" className="is-primary" disabled={busy} onClick={() => void recoverAccess(off)}>
+                        {off ? "Turn on meeting prep" : "Connect Calendar"}
                     </button>
                 </div>
                 {error && <p role="alert" className="meeting-brief-error">{error}</p>}
