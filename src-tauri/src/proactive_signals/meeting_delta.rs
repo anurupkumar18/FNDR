@@ -175,12 +175,12 @@ pub fn observations(
             .unwrap_or_default()
             .lines()
             .map(str::trim)
-            .find(|line| !line.is_empty() && relevant(line))
+            .find(|line| !line.is_empty() && line.chars().count() <= 280 && relevant(line))
         else {
             return Vec::new();
         };
         return vec![DatedObservation {
-            quote: line.chars().take(280).collect(),
+            quote: line.to_string(),
             category: SourceCategory::CapturedText,
             source_sha256: String::new(),
             line: 0,
@@ -358,6 +358,10 @@ mod tests {
         );
         assert_eq!(result[0].category, SourceCategory::CapturedText);
         assert_eq!(result[0].quote, "Status: complete");
+        let long = format!("Authentication migration {} not complete", "x".repeat(300));
+        assert!(
+            observations(&record, "Authentication migration", 100, 200, Some(&long)).is_empty()
+        );
         record.raw_evidence = "{broken source_evidence".into();
         assert!(observations(&record, "Authentication migration", 100, 200, None).is_empty());
     }
