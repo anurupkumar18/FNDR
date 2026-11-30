@@ -177,6 +177,7 @@ pub struct Store {
     write_admission: tokio::sync::Mutex<()>,
     observation_index: Option<super::observation_index::ObservationIndex>,
     observation_index_known_absent: bool,
+    observation_rebuild_offset: AtomicUsize,
     table: Table,
     rows_since_fts_optimize: AtomicUsize,
     memories_v5_table: Table,
@@ -312,6 +313,7 @@ impl Store {
             data_dir,
             observation_index,
             observation_index_known_absent,
+            observation_rebuild_offset: AtomicUsize::new(0),
             table,
             write_admission: tokio::sync::Mutex::new(()),
             rows_since_fts_optimize: AtomicUsize::new(0),
@@ -333,6 +335,15 @@ impl Store {
             graph_nodes_table,
             graph_edges_table,
         })
+    }
+
+    pub(crate) fn next_observation_rebuild_offset(&self) -> usize {
+        self.observation_rebuild_offset
+            .fetch_add(64, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(crate) fn restart_observation_rebuild(&self) {
+        self.observation_rebuild_offset.store(0, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Update the rebuildable observation index after an authoritative parent
@@ -388,6 +399,18 @@ impl Store {
     ) -> Result<(), String> {
         match &self.observation_index {
             Some(index) => index.remove_parents(ids).await,
+            None if self.observation_index_known_absent => Ok(()),
+            None => Err("observation index cleanup unavailable".into()),
+        }
+    }
+
+    /// Called only while the parent writer is admitted.
+    pub(crate) async fn compact_observation_index_admitted(
+        &self,
+        older_than_days: i64,
+    ) -> Result<(), String> {
+        match &self.observation_index {
+            Some(index) => index.compact_and_prune(older_than_days).await,
             None if self.observation_index_known_absent => Ok(()),
             None => Err("observation index cleanup unavailable".into()),
         }

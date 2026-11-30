@@ -5,7 +5,10 @@ use arrow_array::{Int64Array, RecordBatch, RecordBatchIterator, RecordBatchReade
 use arrow_schema::{ArrowError, DataType, Field, Schema};
 use futures::TryStreamExt;
 use lancedb::query::{ExecutableQuery, QueryBase};
-use lancedb::Table;
+use lancedb::{
+    table::{CompactionOptions, OptimizeAction},
+    Table,
+};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -151,6 +154,25 @@ impl ObservationIndex {
         Ok(())
     }
 
+    pub(crate) async fn compact_and_prune(&self, older_than_days: i64) -> Result<(), String> {
+        self.table
+            .optimize(OptimizeAction::Compact {
+                options: CompactionOptions::default(),
+                remap_options: None,
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+        self.table
+            .optimize(OptimizeAction::Prune {
+                older_than: Some(chrono::Duration::days(older_than_days)),
+                delete_unverified: Some(true),
+                error_if_tagged_old_versions: Some(false),
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
     pub(crate) async fn clear(&self) -> Result<(), String> {
         self.table
             .delete("true")
@@ -175,7 +197,18 @@ impl ObservationIndex {
                 coverage: ObservationCoverage::Incomplete,
             });
         }
-        let mut filter = format!("observed_at_ms >= {start_ms} AND observed_at_ms < {end_ms}");
+        let mut parts = Vec::new();
+        if start_ms != i64::MIN {
+            parts.push(format!("observed_at_ms >= {start_ms}"));
+        }
+        if end_ms != i64::MAX {
+            parts.push(format!("observed_at_ms < {end_ms}"));
+        }
+        let mut filter = if parts.is_empty() {
+            "observed_at_ms > 0".to_owned()
+        } else {
+            parts.join(" AND ")
+        };
         if let Some(app) = app {
             filter.push_str(&format!(" AND app_name = '{}'", app.replace('\'', "''")));
         }
@@ -222,6 +255,83 @@ impl ObservationIndex {
             hits,
             coverage: ObservationCoverage::Incomplete,
         })
+    }
+}
+
+/// Verified against a current permitted parent. This establishes only the
+/// original native target observation; it does not bind screenshot or bytes.
+pub(crate) struct ResolvedObservation {
+    pub parent: MemoryRecord,
+    pub observation: crate::capture::observed_targets::ObservedTarget,
+}
+
+impl crate::storage::Store {
+    /// A bounded best-effort rebuild page. Concurrent edits can shift offsets,
+    /// so neither a short page nor this operation proves complete coverage.
+    pub(crate) async fn rebuild_observation_page(
+        &self,
+        offset: usize,
+        limit: usize,
+    ) -> Result<usize, String> {
+        let rows = self
+            .scan_review_rows(i64::MIN, i64::MAX, offset, limit.min(64))
+            .await
+            .map_err(|e| e.to_string())?;
+        let count = rows.len();
+        for row in rows {
+            self.index_observations_after_commit(&row).await?;
+        }
+        Ok(count)
+    }
+
+    /// Rehydrate candidates after the index query. A stale index row cannot
+    /// authorize a target and no path from the index is trusted.
+    pub(crate) async fn resolve_observed_targets(
+        &self,
+        start_ms: i64,
+        end_ms: i64,
+        app: Option<&str>,
+        limit: usize,
+        blocklist: &[String],
+    ) -> Result<(Vec<ResolvedObservation>, ObservationCoverage), String> {
+        let candidates = self
+            .observed_target_candidates(start_ms, end_ms, app, limit)
+            .await?;
+        let ids: Vec<String> = candidates
+            .hits
+            .iter()
+            .map(|hit| hit.parent_id.clone())
+            .collect();
+        let parents = self
+            .get_memories_by_ids(&ids)
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut resolved = Vec::new();
+        for hit in candidates.hits {
+            let Some(parent) = parents.get(&hit.parent_id) else {
+                continue;
+            };
+            if !crate::context_runtime::retrieve::memory_is_permitted(parent, blocklist) {
+                continue;
+            }
+            let Ok(observations) =
+                crate::capture::observed_targets::read_observations(&parent.raw_evidence)
+            else {
+                continue;
+            };
+            if let Some(observation) = observations.into_iter().find(|item| {
+                item.observation_id == hit.observation_id
+                    && item.observed_at_ms == hit.observed_at_ms
+                    && item.app_name.as_deref() == Some(hit.app_name.as_str())
+                    && crate::capture::observed_targets::observation_permitted(item, blocklist)
+            }) {
+                resolved.push(ResolvedObservation {
+                    parent: parent.clone(),
+                    observation,
+                });
+            }
+        }
+        Ok((resolved, candidates.coverage))
     }
 }
 
