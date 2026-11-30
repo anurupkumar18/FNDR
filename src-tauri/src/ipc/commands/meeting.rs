@@ -34,8 +34,14 @@ pub async fn list_meetings() -> Result<Vec<MeetingSession>, String> {
 
 /// Delete a local meeting session and its persisted artifacts
 #[tauri::command]
-pub async fn delete_meeting(meeting_id: String) -> Result<bool, String> {
-    meeting::delete_meeting(&meeting_id).await
+pub async fn delete_meeting(
+    state: tauri::State<'_, std::sync::Arc<crate::AppState>>,
+    meeting_id: String,
+) -> Result<bool, String> {
+    let mutation = state.begin_privacy_mutation();
+    let result = meeting::delete_meeting(&meeting_id).await;
+    mutation.finish();
+    result
 }
 
 /// Get full transcript for a meeting

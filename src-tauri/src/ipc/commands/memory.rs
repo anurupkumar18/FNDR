@@ -81,8 +81,10 @@ pub async fn delete_memory(
     state: State<'_, Arc<AppState>>,
     memory_id: String,
 ) -> Result<bool, String> {
-    let deleted =
-        delete_memory_logic(&state.inner().store, &state.inner().graph, &memory_id).await?;
+    let mutation = state.begin_privacy_mutation();
+    let result = delete_memory_logic(&state.inner().store, &state.inner().graph, &memory_id).await;
+    mutation.finish();
+    let deleted = result?;
     if deleted {
         state.invalidate_memory_derived_caches();
     }

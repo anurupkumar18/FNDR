@@ -241,7 +241,7 @@ fn set_capture_paused_for_user(state: &AppState, paused: bool) -> Result<(), Str
 
 fn resume_capture_for_user(state: &AppState) -> Result<(), String> {
     state.set_user_capture_paused(false)?;
-    if state.is_incognito.swap(false, Ordering::SeqCst) {
+    if state.set_incognito(false) {
         tracing::info!("Private mode cleared by desktop resume");
     }
     Ok(())
@@ -430,12 +430,11 @@ pub async fn get_retention_days(state: State<'_, Arc<AppState>>) -> Result<u32, 
 /// Set retention days (0 = keep forever)
 #[tauri::command]
 pub async fn set_retention_days(state: State<'_, Arc<AppState>>, days: u32) -> Result<(), String> {
-    let mut config = state.inner().config.write();
-    config.retention_days = days;
-    config
-        .save()
-        .map_err(|e: Box<dyn std::error::Error>| e.to_string())?;
-    Ok(())
+    state.update_privacy_config(|config| {
+        let changed = config.retention_days != days;
+        config.retention_days = days;
+        changed
+    })
 }
 
 /// Get unique app names for filter dropdown
@@ -470,12 +469,15 @@ pub async fn delete_older_than(
     state: State<'_, Arc<AppState>>,
     days: u32,
 ) -> Result<usize, String> {
-    let deleted = state
+    let mutation = state.begin_privacy_mutation();
+    let result = state
         .inner()
         .store
         .delete_older_than(days)
         .await
-        .map_err(|e: Box<dyn std::error::Error>| e.to_string())?;
+        .map_err(|e: Box<dyn std::error::Error>| e.to_string());
+    mutation.finish();
+    let deleted = result?;
     if deleted > 0 {
         state.invalidate_memory_derived_caches();
     }

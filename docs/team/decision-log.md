@@ -70,6 +70,8 @@ Seeded on 2026-10-04 from decisions already recorded in the repo as accepted or 
 
 | 2026-11-29 | Reuse foreground/background admission across local embedding and text inference, with independent backend queues, existing cancellation budgets and content-free queue/service metrics. Preserve model and evidence contracts while removing measured MiniLM padding work. | Mutex-only scheduling; one global backend gate; parallel GGUF contexts; per-feature task runners; universal unmeasured generation deadlines | Kunj requested app-wide AI improvements directly; implementation choices delegated. Team review not recorded. | [ADR 042](../decisions/042-shared-local-model-admission.md) |
 
+| 2026-11-30 | Fence evidence publication with a session generation and short mutation gate; serialize config persistence separately and fail closed on abandoned erasure. | Fingerprint-only checks; statistics-cache invalidation; holding a lock across I/O; reopening publication when a cancelled erasure may still run | Kunj delegated implementation choices; team review not recorded | [ADR 043](../decisions/043-privacy-publication-generations.md) |
+
 ## Earlier accepted ADRs (background, before this log)
 
 These carry an "Accepted" status line and still shape the code. They predate the team process above, so they have no "who agreed".

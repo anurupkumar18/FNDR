@@ -265,6 +265,7 @@ fn main() {
                             continue;
                         };
 
+                        let mutation = retention_state.begin_privacy_mutation();
                         let mut failed = false;
                         if config.retention_days > 0 {
                             match retention_state
@@ -308,6 +309,7 @@ fn main() {
                                 tracing::warn!("Periodic Lance compaction failed: {err}");
                             }
                         }
+                        mutation.finish();
                         drop(frame_guard);
                         tokio::time::sleep(if failed {
                             RETENTION_RETRY_INTERVAL
