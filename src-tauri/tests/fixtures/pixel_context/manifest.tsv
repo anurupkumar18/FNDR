@@ -1,0 +1,5 @@
+file	width	height	sha256	frozen_facts
+small-shapes.png	224	224	af2066f54f8b88e1ac8b9f7c8623fc1dfbb1ad79f0913990e93e6ebe19d5f1d2	Exactly two vertical rectangles; Left rectangle is red; Right rectangle is blue
+desktop-review.png	1440	900	1a796075d73e489f36ef86d67f56a5d7b3062c28cb7f45034b8c26eb1485d67a	Release R17; Owner Mira; Status blocked; dependency review pending; Do not ship until security review complete; Checklist drafted is complete, release is not shipped
+dense-table.png	1440	1000	25b11ca14155072fe9e008541f852e3272ac45c1e8695e1a44086f09ed9296ab	Exactly 12 recorded tests; Test 01 baseline 240 ms and candidate 12 ms; Test 12 remains pending; Tests 01 through 11 marked complete
+large-grid.png	2048	2048	62f574822a091aa822f0d15b4e32862956311ca144b6320b9d3d28b610907414	Grid has 8 rows and 8 columns; 64 cells total; Cell labels range from 1-1 to 8-8; Blue orange green and magenta cells

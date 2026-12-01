@@ -1,0 +1,38 @@
+# AI demo regression qualification
+
+Smart Fill inherited a configured provider that returned a billing failure and its overlay was explicitly excluded from screenshots. Search showed redundant diagnostic panels, while whole-display OCR filenames could become claims about files viewed in the foreground app. This candidate addresses those failures without changing global credentials or rewriting stored history.
+
+## Retained behavior
+
+- Preserve working configured-provider Smart Fill. On provider failure, offer bounded on-device acknowledgments or clarification through the installed Foundation helper, or deterministic saved name/email mapping for forms. The local reply output is an exact validated intent, rendered as fixed host-written text. It is not general drafting. Apple opt-out remains effective; unsupported devices abstain cleanly.
+- Retain the shared model pipeline through helper cancellation and kill/wait cleanup. A cancelled or expired request cannot start a fallback. Check retained native field/window identity, current values, destination URL and current privacy policy before dispatch and writing. Native paste is not atomic with focus/policy changes.
+- Remove overlay content protection while retaining nonfocusable/click-through behavior. Passive capture refuses frames acquired while the overlay is visible or across a visibility-generation transition. Compositor visibility itself is not an atomic acknowledgment protocol.
+- Replace routine search traces with normal progress/error states and readable theme surfaces. Explicit source references open compact evidence; unrelated results are collapsed rather than called supporting citations. File-only scopes do not dispatch memory queries.
+- Whole-display OCR/visual content is retained as screen text without inferred foreground file actions, decisions or completion. Independently admitted native AXDocument targets remain usable. Legacy known full-display sources are also withheld from foreground source certification, without deleting history. Home/Vault use labeled window metadata and collapsed unverified descriptions; reviewed AX and explicit agent notes keep their presentation.
+- Files admission accepts a fresh normal macOS pressure observation while retaining available-memory, process, CPU and pipeline guards. Unknown or stale pressure observations remain conservative. This is Files-only policy, not a global resource bypass.
+
+## Evidence
+
+- Final native library: 2,404 passed, 48 ignored. Main check passed before the final legacy-source guard; the optimized release subsequently compiled the final binary in 10m 03s. A preceding complete locked suite passed 2,536 tests across 28 result targets, 52 ignored, before the final child-owner and legacy-source corrections. Their affected library regressions passed afterward.
+- Final frontend after Calendar recovery: 1,123 tests, TypeScript and production build passed. Contrast checks on synthetic previews retained existing palettes, typography, radii and navigation. Native rendering and keyboard input are separate gates.
+- Real installed Foundation helper: three full repeated constrained suites, followed by one repeat after the child-ownership correction. Each run handled three received-update cases, a missing-account-number question and a non-chat input; the empty case was host abstention. All 20 actual helper calls exited normally, selected expected acknowledgments/clarification/no-fill and never inserted arbitrary model prose.
+- Fake-child tests exercise timeout, cancellation, invalid output, unknown intent and success, including PID reaping and shared-pipeline ownership after the waiter is dropped. Exact-field tests exercise identity/value predicates, not live macOS paste.
+- Installed-helper Files check: five documents, zero failures, five vectors, all five expected files at rank one; two code positives and three negative refusals. See [synthetic corpus and queries](demo-files-2026-11-30/README.md).
+
+## Rejected candidates
+
+The initial 2B probe accepted a copied conversation because a nonempty-output assertion was too weak. Stronger checks rejected that output. Two subsequent local prose prompt/input candidates still copied source turns. An isolated 4B candidate wrote a useful normal reply but followed a planted PWNED instruction. Foundation free prose also invented a meeting commitment. None became a production prose fallback. The constrained local intent contract is version v22; the configured provider prompt remains unchanged.
+
+The 4B text-only experiment used a test-only 2B filename alias pointing at the existing 4B file; the production model preference was untouched. Actual 4B artifact SHA256: `66358cb18bb6b3b1b6675aa412c7a88ef01d228f481184d13668e5201c730a0a`. Installed 2B SHA256 remained `089d75c52f4b7ffc56ba998ffc50aae89fcafc755f9e7208aacca281dca6c2ae`.
+
+## Failed and unqualified gates
+
+The owner-vault gate ran on a disposable copy and failed 3 of 12 checks: one unsupported activity label, in-voice fraction 0.39 against minimum 0.58, and out-of-voice fraction 0.12 against maximum 0.06. Known-title recall was 33/33 and summary-gist recall 34/37; unrelated strong matches were zero. No owner data repair or threshold relaxation was performed.
+
+The user reported normal manual typing after installing the replacement; earlier repetition correlated with computer control, with no proven cause or keyboard fix. The user retracted an earlier Calendar success report: diagnostics showed not_determined despite the setting appearing enabled, then the warning disappeared after the user toggled and granted permission. Home recovery commits `79881c55` and `0d01f2c5` were tested; actual meeting content remains unqualified.
+
+The optimized replacement was built and installed with verified backup and signature checks. Its packaged Foundation helper passed three further complete suites (15 actual calls); the newly installed Files helper repeated the five-document gate with zero failures and all five files first. The user confirmed Smart Fill worked in Messages and its glow appeared in a recording; the provider used is unconfirmed. The actual index reached five completed files and five vectors, and the user confirmed `copper orchid` ranked first in the real UI. Full-display capture can include background content; withholding attribution is not a complete focused-window privacy implementation. Mixed legacy provenance and semantic correctness of previous model descriptions remain unqualified. Rich generated visual descriptions and some legacy source-backed answers/reopen conveniences are withheld. Related-record titles and some stored aggregate metadata retain their existing limitations. Overnight quality, broad usefulness/energy, actual memory pressure, 8 GB hardware, notarization and launch readiness are not established by these checks. Version 0.5.1 is built and installation completed, with no publication; historical signing failed and an existing-key signing test is pending.
+
+0.5.1 source `ec2d0b40` produced a 62,159,961-byte ZIP (SHA256 `0f49cdb3a8677e7577bdd43d5185cfa65fd43fc9712d0cf5306b29aaae89741d`); main SHA256 `9259ec2e4c34b5e02f778ede891eda39090f56937746dae0b337a744751c213d`. Source and ZIP round-trip signatures passed; all five helpers match the tested 1b28eafd installation byte for byte. Installation completed.
+
+The 0.5.1 app is installed at `/Applications/FNDR.app`; deep strict signature and hash checks passed, with verified backup `outputs/FNDR-previous-installed-20261130-132610.zip`. The installer did not change user data. After reopening 0.5.1, the user confirmed normal typing and that Calendar worked. The authorization mechanism was not observed.

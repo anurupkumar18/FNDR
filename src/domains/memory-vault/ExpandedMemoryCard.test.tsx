@@ -109,7 +109,7 @@ describe("ExpandedMemoryCard", () => {
 
         render(<ExpandedMemoryCard card={card} onClose={() => {}} />);
 
-        const dialog = screen.getByRole("dialog", { name: "Expanded memory: Primary memory" });
+        const dialog = screen.getByRole("dialog", { name: "Expanded memory: Window: Memory Vault" });
         expect(dialog).toHaveAttribute("aria-modal", "true");
         await waitFor(() => {
             expect(screen.getByRole("button", { name: "Close memory details" })).toHaveFocus();
@@ -127,7 +127,7 @@ describe("ExpandedMemoryCard", () => {
                 <ExpandedMemoryCard card={card} onClose={onClose} />
             </>,
         );
-        const dialog = screen.getByRole("dialog", { name: "Expanded memory: Primary memory" });
+        const dialog = screen.getByRole("dialog", { name: "Expanded memory: Window: Memory Vault" });
         const close = screen.getByRole("button", { name: "Close memory details" });
         await waitFor(() => expect(close).toHaveFocus());
 

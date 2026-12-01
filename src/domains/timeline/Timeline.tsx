@@ -4,6 +4,7 @@ import { cleanupCardsForRender, tokenOverlap } from "@/shared/utils/cardCleanup"
 import { extractAnchorTerms, scoreAnchorCoverage } from "@/shared/utils/search";
 import { TIMELINE_DEDUPE, TIMELINE_MATCH_LABEL, TIMELINE_STREAM } from "./timelineConfig";
 import { InsightLayers } from "@/domains/memory-vault/InsightLayers";
+import { isUnverifiedCapture, memoryDisplayTitle } from "@/domains/memory-vault/MemoryCard";
 import { Icon } from "@/shared/components/atoms";
 import "./Timeline.css";
 import { ThinkingIndicator } from "@/shared/components/ThinkingIndicator";
@@ -141,23 +142,24 @@ export function Timeline({
             )}
             <div className="timeline-stream">
                 {filteredResults.map((result) => {
-                    const cleanSummary = stripLegacySources(result.display_summary ?? result.summary);
-                    const displayTitle = preferredTitle(result);
+                    const unreviewed = isUnverifiedCapture(result);
+                    const cleanSummary = unreviewed ? "" : stripLegacySources(result.display_summary ?? result.summary);
+                    const displayTitle = unreviewed ? memoryDisplayTitle(result) : preferredTitle(result);
                     const primaryText = cleanSummary || displayTitle || "Captured memory";
                     const appLabel = result.app_name.trim() || "Unknown app";
                     const controlLabel = formatControlLabel(displayTitle || primaryText);
-                    const showPrimaryText =
+                    const showPrimaryText = !unreviewed && (
                         !displayTitle ||
                         (!isLowSignalPreview(primaryText, result.app_name) &&
-                            tokenOverlap(displayTitle, primaryText) < 0.75);
-                    const matchReason = preferredMatchReason(result, query);
+                            tokenOverlap(displayTitle, primaryText) < 0.75));
+                    const matchReason = unreviewed ? "Related memory" : preferredMatchReason(result, query);
                     const domain = domainFromUrl(result.url);
                     const confidence = result.confidence ?? result.score;
                     const detailLabels = Array.from(new Set([
                         matchReason,
                         qualityLabel(result, query, confidence),
                         domain,
-                        result.timeline_action_class && result.timeline_action_class !== "other"
+                        !unreviewed && result.timeline_action_class && result.timeline_action_class !== "other"
                             ? result.timeline_action_class
                             : "",
                         result.source_count > 1 ? `${result.source_count} sources` : "",

@@ -63,7 +63,9 @@ describe("Ask run and conversation scope", () => {
         await screen.findByText("Sources matching the request");
         expect(vi.mocked(fndrAnswer).mock.calls[2][2]?.scope).toEqual(result("").conversation_scope);
         expect(reopenMemory).not.toHaveBeenCalled();
-        fireEvent.click(screen.getByRole("button", { name: "Open source" }));
+        fireEvent.click(screen.getByText("Related results (1)"));
+        fireEvent.click(screen.getByRole("button", { name: /Related memory · Editor/ }));
+        fireEvent.click(screen.getByRole("button", { name: "Open original" }));
         expect(reopenMemory).toHaveBeenCalledWith("auth");
     });
 
@@ -78,7 +80,13 @@ describe("Ask run and conversation scope", () => {
         submit("What was the decision?");
         await screen.findByText(/Proposal: do not release before review/);
         expect(screen.getByText("Source observations")).toBeInTheDocument();
-        fireEvent.click(screen.getByRole("button", { name: /Review notes · Notes/ }));
+        fireEvent.click(screen.getByRole("button", { name: "Show source 1" }));
+        expect(screen.getByRole("region", { name: "Source details" })).toHaveTextContent("Proposal: do not release before review.");
+        fireEvent.click(screen.getByRole("button", { name: "Close source details" }));
+        expect(screen.getByRole("button", { name: "Show source 1" })).toHaveFocus();
+        fireEvent.click(screen.getByRole("button", { name: "Show source 1" }));
+        expect(open).not.toHaveBeenCalled();
+        fireEvent.click(screen.getByRole("button", { name: "Open memory" }));
         expect(open).toHaveBeenCalledWith("m1");
     });
 
@@ -98,6 +106,24 @@ describe("Ask run and conversation scope", () => {
         expect(screen.queryByText("Late answer")).not.toBeInTheDocument();
         await act(async () => { notify({ session: "s", generation: 1 }); });
         expect(screen.queryByText("Prior answer")).not.toBeInTheDocument();
+    });
+
+    it("clears an open source peek on privacy change", async () => {
+        let notify!: (stamp: PrivacyPolicyStamp) => void;
+        vi.mocked(listenPrivacyPolicyChanges).mockImplementationOnce(async (callback) => { notify = callback; return () => {}; });
+        vi.mocked(fndrAnswer).mockResolvedValue({
+            ...result("Recorded observations"), policy_stamp: { session: "s", generation: 1 }, observations_only: true,
+            observations: [{ label: "Source recorded", quote: "Sensitive retained quote", memory_ids: ["m1"], source_sha256: "a".repeat(64), line: 4 }],
+            cards: [{ id: "m1", title: "Private title", app_name: "Notes", timestamp: 1, summary: "", action: "", context: [], window_title: "", score: 1, source_count: 1, raw_snippets: [] }],
+        });
+        render(<AskPanel isVisible onClose={() => {}} onOpenMemoryById={() => {}} />);
+        submit("What was decided?");
+        await screen.findByText(/Sensitive retained quote/);
+        fireEvent.click(screen.getByRole("button", { name: "Show source 1" }));
+        expect(screen.getByRole("region", { name: "Source details" })).toHaveTextContent("Sensitive retained quote");
+        await act(async () => { notify({ session: "s", generation: 2 }); });
+        expect(screen.queryByRole("region", { name: "Source details" })).toBeNull();
+        expect(screen.queryByText(/Sensitive retained quote/)).toBeNull();
     });
 
     it("cancels A, permits B immediately and discards A's late response", async () => {

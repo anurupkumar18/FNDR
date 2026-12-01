@@ -49,6 +49,14 @@ fn current(record: &MemoryRecord) -> Result<Option<(Value, ExtractionEvidence)>,
         _ if !raw.contains("source_evidence") => return Ok(None),
         _ => return Err("Invalid source metadata".into()),
     };
+    if value.get("source_scope").and_then(Value::as_str) == Some("screen_unbound_v1")
+        || matches!(
+            value.get("source_kind").and_then(Value::as_str),
+            Some("ocr" | "visual_capture")
+        )
+    {
+        return Err("Screen text is not bound to the foreground source".into());
+    }
     let Some(marker) = value
         .get("source_evidence")
         .filter(|value| !value.is_null())
@@ -220,6 +228,37 @@ mod tests {
         merged
     }
     #[test]
+    fn unbound_screen_text_cannot_be_promoted_to_foreground_source() {
+        let mut record = captured("Messages", "Chat", "Screen text mentions draft.md.");
+        let mut raw: Value = serde_json::from_str(&record.raw_evidence).unwrap();
+        raw["source_scope"] = json!("screen_unbound_v1");
+        record.raw_evidence = raw.to_string();
+        assert!(current_source_evidence(&record).is_err());
+        assert!(authorized_current_evidence(&record, &[]).is_err());
+        assert!(super::super::host_source(&record).is_err());
+    }
+
+    #[test]
+    fn legacy_full_display_sources_are_not_foreground_evidence_but_ax_is() {
+        let original = captured("Messages", "Chat", "A retained screen statement.");
+        for kind in ["ocr", "visual_capture"] {
+            let mut record = original.clone();
+            let mut raw: Value = serde_json::from_str(&record.raw_evidence).unwrap();
+            raw["source_kind"] = json!(kind);
+            record.raw_evidence = raw.to_string();
+            assert!(current_source_evidence(&record).is_err(), "{kind}");
+            assert!(authorized_current_evidence(&record, &[]).is_err(), "{kind}");
+            assert!(super::super::host_source(&record).is_err(), "{kind}");
+        }
+        let mut ax = original;
+        let mut raw: Value = serde_json::from_str(&ax.raw_evidence).unwrap();
+        raw["source_kind"] = json!("ax");
+        ax.raw_evidence = raw.to_string();
+        assert!(current_source_evidence(&ax).unwrap().is_some());
+        assert!(authorized_current_evidence(&ax, &[]).unwrap().is_some());
+    }
+
+    #[test]
     fn current_origin_never_authorizes_history_or_inherited_identity() {
         let old = captured("Terminal", "Private launch", "SECRET terminal statement.");
         let incoming = captured("Editor", "Public parser", "Keep the parser tests.");
@@ -351,16 +390,35 @@ mod tests {
         let mut no_host = unknown.clone();
         no_host.id = "unknown-verbatim".into();
         no_host.raw_evidence = "{}".into();
+        let mut screen = incoming.clone();
+        screen.id = "screen-unbound".into();
+        screen.raw_evidence = json!({"source_scope":"screen_unbound_v1"}).to_string();
+        let mut ordinary = incoming.clone();
+        ordinary.id = "ordinary-verbatim".into();
+        ordinary.raw_evidence = "{}".into();
+        state.config.write().verbatim.enabled = true;
         store
-            .add_batch_preserving_ids(&[bound, unknown, no_host])
+            .add_batch_preserving_ids(&[bound, unknown, no_host, screen, ordinary])
             .await
             .unwrap();
         store
-            .put_verbatim(&[VerbatimEntry {
-                memory_id: "unknown-verbatim".into(),
-                text: "SECRET old source".into(),
-                captured_at: 1000,
-            }])
+            .put_verbatim(&[
+                VerbatimEntry {
+                    memory_id: "unknown-verbatim".into(),
+                    text: "SECRET old source".into(),
+                    captured_at: 1000,
+                },
+                VerbatimEntry {
+                    memory_id: "screen-unbound".into(),
+                    text: "Unbound screen text".into(),
+                    captured_at: 1000,
+                },
+                VerbatimEntry {
+                    memory_id: "ordinary-verbatim".into(),
+                    text: "Current permitted source".into(),
+                    captured_at: 1000,
+                },
+            ])
             .await
             .unwrap();
         state.config.write().blocklist = vec!["Terminal".into()];
@@ -371,7 +429,13 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
-        for id in ["unknown-current", "unknown-verbatim"] {
+        assert!(
+            super::super::resolve_state(&state, "ordinary-verbatim", &stamp, 2000)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        for id in ["unknown-current", "unknown-verbatim", "screen-unbound"] {
             assert!(super::super::resolve_state(&state, id, &stamp, 2000)
                 .await
                 .unwrap()

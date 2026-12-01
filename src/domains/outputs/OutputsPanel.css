@@ -50,8 +50,8 @@
 .outputs-doc ul { margin: 0; padding-left: 20px; }
 .outputs-doc li { margin: 0 0 9px; font-size: 15.5px; line-height: 1.6; }
 .outputs-doc p { margin: 0; color: var(--rc-text-2); font-size: 14.5px; }
-.outputs-citation,
-.outputs-doc li > span {
+.outputs-observation { white-space: pre-wrap; overflow-wrap: anywhere; }
+.outputs-citation {
     margin-left: 3px;
     padding: 0 1px;
     border: 0;
@@ -62,7 +62,7 @@
     vertical-align: super;
     cursor: pointer;
 }
-.outputs-doc li > span { cursor: default; }
+span.outputs-citation { cursor: default; }
 .outputs-citation:hover { text-decoration: underline; }
 .outputs-citation:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
 

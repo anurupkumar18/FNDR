@@ -32,6 +32,7 @@ const READERS: Record<string, string> = {
     "context_runtime/mod.rs": "shown: authorizes direct reads before projection",
     // Shown to the person.
     "briefing.rs": "shown: result_is_permitted and the quality gate",
+    "outputs/checked.rs": "shown: bounded scan, current parent visibility and source admission under guard, rechecked before publication",
     "outputs/gather.rs": "shown: quality gate and result_is_permitted, then only own-screen memories and eligible events",
     "ipc/commands/search.rs": "shown: authorize_direct_results",
     "ipc/commands/stats.rs": "shown: result_is_permitted or memory_is_permitted on every read",

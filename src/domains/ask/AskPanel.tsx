@@ -3,8 +3,6 @@ import { fndrAnswer, fndrAnswerStop, listenPrivacyPolicyChanges, type ComposedAn
 import { useModalFocus } from "@/shared/hooks/useModalFocus";
 import { PanelState } from "@/shared/components/PanelState";
 import { PanelHeader } from "@/shared/components/PanelHeader";
-import { ActivityTrace } from "@/shared/components/ActivityTrace";
-import { beginActivityTrace, recordActivityStep, type ActivityTraceSnapshot } from "@/shared/activity/activityTrace";
 import { OpenSourceButton } from "@/shared/components/OpenSourceButton";
 import { Investigation } from "./Investigation";
 import "./AskPanel.css";
@@ -15,6 +13,8 @@ const EXAMPLES = [
     "What chunk size did the chunking paper recommend?",
     "When is the alpha dry run?",
 ];
+
+type SourcePeek = { turnId: number; card: MemoryCard; quote: string | null; line: number | null };
 
 type Turn = { id: number; question: string } & (
     | { kind: "asking" }
@@ -30,16 +30,42 @@ interface AskPanelProps {
 }
 
 function outcomeLabel(answer: ComposedAnswer): string {
-    if (answer.observations_only) return answer.observations?.length ? "Source observations" : "Related sources";
-    if (answer.verify_outcome.kind === "not_enough_evidence") return "Not in your memories";
+    if (answer.observations_only) return answer.observations?.length ? "Source observations" : "No matching observations";
+    if (answer.verify_outcome.kind === "not_enough_evidence" || isModelRefusal(answer.answer)) return "No answer established";
     if (answer.verify_outcome.kind === "partial_answer") return "Partial answer";
     const n = answer.cards.length;
     return `Related ${n === 1 ? "memory" : "memories"}: ${n}`;
 }
 
+function isModelRefusal(text: string): boolean {
+    return text.trim() === "I couldn't find that in your memories.";
+}
+
 function sourceTime(card: MemoryCard): string {
+    if (!Number.isFinite(card.timestamp) || card.timestamp <= 0) return "Memory time unavailable";
     const d = new Date(card.timestamp);
-    return `${d.toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" })} · ${d.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" })}`;
+    if (Number.isNaN(d.getTime())) return "Memory time unavailable";
+    return `Memory time: ${d.toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" })} · ${d.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" })}`;
+}
+
+function sourceApp(card: MemoryCard): string {
+    const app = card.app_name.trim();
+    if (app.toLowerCase() === "com.apple.mobilesms") return "Messages";
+    return !app || /^(?:[a-z0-9-]+\.){2,}[a-z0-9-]+$/i.test(app) ? "App" : app;
+}
+
+function savedDescription(card: MemoryCard): string | null {
+    const title = card.title.trim();
+    return !title || /^(?:[a-z0-9-]+\.){2,}[a-z0-9-]+$/i.test(title) ? null : title;
+}
+
+function relatedCards(answer: ComposedAnswer): MemoryCard[] {
+    const seen = new Set<string>();
+    return answer.cards.filter((card) => {
+        if (!card.id || seen.has(card.id)) return false;
+        seen.add(card.id);
+        return true;
+    }).slice(0, 5);
 }
 
 class ClientAnswerTimeout extends Error {}
@@ -49,9 +75,10 @@ class ClientAnswerTimeout extends Error {}
 export function AskPanel({ isVisible, onClose, onOpenMemoryById }: AskPanelProps) {
     const [draft, setDraft] = useState("");
     const [turns, setTurns] = useState<Turn[]>([]);
+    const [peek, setPeek] = useState<SourcePeek | null>(null);
+    const peekTrigger = useRef<HTMLButtonElement | null>(null);
     const [investigation, setInvestigation] = useState<{ id: number; goal: string } | null>(null);
     const investigationSeq = useRef(0);
-    const [activityTrace, setActivityTrace] = useState<ActivityTraceSnapshot | null>(null);
     const seq = useRef(0);
     const active = useRef<{ id: number; abandon: () => void } | null>(null);
     const chatId = useRef(crypto.randomUUID());
@@ -76,7 +103,8 @@ export function AskPanel({ isVisible, onClose, onOpenMemoryById }: AskPanelProps
             active.current?.abandon();
             active.current = null;
             scope.current = undefined;
-            setActivityTrace(null);
+            setPeek(null);
+            peekTrigger.current = null;
             setTurns((current) => current.map((turn) => ({ id: turn.id, question: turn.question, kind: "error", message: "Privacy settings changed. Ask again to check current sources." })));
         }).then((dispose) => {
             if (disposed) dispose(); else unlisten = dispose;
@@ -98,7 +126,7 @@ export function AskPanel({ isVisible, onClose, onOpenMemoryById }: AskPanelProps
     useEffect(() => {
         const scroller = scrollRef.current;
         if (scroller && followThread.current) scroller.scrollTop = scroller.scrollHeight;
-    }, [turns, activityTrace, isVisible]);
+    }, [turns, isVisible]);
 
     const abandon = () => {
         const request = active.current;
@@ -113,9 +141,10 @@ export function AskPanel({ isVisible, onClose, onOpenMemoryById }: AskPanelProps
         scope.current = undefined;
         chatId.current = crypto.randomUUID();
         setTurns([]);
+        setPeek(null);
+        peekTrigger.current = null;
         setInvestigation(null);
         setDraft("");
-        setActivityTrace(null);
         followThread.current = true;
         inputRef.current?.focus();
     };
@@ -123,11 +152,6 @@ export function AskPanel({ isVisible, onClose, onOpenMemoryById }: AskPanelProps
     const stopWaiting = () => {
         const id = abandon();
         setTurns((current) => current.map((turn) => turn.id === id ? { id, question: turn.question, kind: "stopped" } : turn));
-        setActivityTrace((current) => current ? recordActivityStep(current, {
-            id: "request", label: "Stopped waiting for an answer", actor: "Ask FNDR",
-            status: "failed", evidence: "frontend-event", atMs: Date.now(),
-            detail: "The local request may still finish. Its reply will not be added.",
-        }) : null);
         inputRef.current?.focus();
     };
 
@@ -135,9 +159,9 @@ export function AskPanel({ isVisible, onClose, onOpenMemoryById }: AskPanelProps
         const question = text.trim();
         if (!question || active.current) return;
         setInvestigation(null);
+        setPeek(null);
         const id = ++seq.current;
         const turnId = retryId ?? id;
-        const startedAtMs = Date.now();
         const runId = crypto.randomUUID();
         const currentChat = chatId.current;
         let timer: number | undefined;
@@ -150,10 +174,6 @@ export function AskPanel({ isVisible, onClose, onOpenMemoryById }: AskPanelProps
         setTurns((current) => retryId === undefined ? [...current, pending] : current.map((turn) => turn.id === retryId ? pending : turn));
         if (retryId === undefined) setDraft("");
         followThread.current = true;
-        setActivityTrace(recordActivityStep(beginActivityTrace({ id: `ask-${id}`, title: "Ask FNDR activity", startedAtMs }), {
-            id: "request", label: "Requesting an answer from local memory", actor: "FNDR answer service",
-            status: "running", evidence: "ipc-boundary", atMs: startedAtMs,
-        }));
         try {
             const result = await Promise.race([fndrAnswer(question, undefined, { chat_id: currentChat, run_id: runId, scope: scope.current, isCurrent: () => id === seq.current, ready: policyReady.current }), waiting]);
             if (id !== seq.current) return;
@@ -166,40 +186,10 @@ export function AskPanel({ isVisible, onClose, onOpenMemoryById }: AskPanelProps
             if (result.verify_outcome.kind !== "not_enough_evidence") {
                 scope.current = result.conversation_scope ?? undefined;
             }
-            const finishedAtMs = Date.now();
-            const routes = Array.from(new Set(result.cards.flatMap((card) => card.matched_routes ?? []))).slice(0, 5);
-            const count = result.cards.length;
-            const resultDetail = [
-                `${count} ${count === 1 ? "memory" : "memories"}`,
-                routes.length ? routes.join(" + ") : null,
-            ].filter(Boolean).join(" · ");
-            const resultLabel = result.verify_outcome.kind === "grounded" ? "Related memories returned"
-                : result.verify_outcome.kind === "partial_answer" ? "Partial answer returned" : "Answer returned with limited evidence";
-            setActivityTrace((current) => {
-                if (!current || current.id !== `ask-${id}`) return current;
-                return recordActivityStep(recordActivityStep(current, {
-                    id: "request", label: "Local-memory answer request completed", actor: "FNDR answer service",
-                    status: "completed", evidence: "ipc-boundary", atMs: finishedAtMs,
-                    durationMs: Math.max(0, finishedAtMs - startedAtMs),
-                }), {
-                    id: "result",
-                    label: resultLabel,
-                    actor: "FNDR answer service", status: result.verify_outcome.kind === "grounded" ? "completed" : "degraded",
-                    evidence: "ipc-boundary", atMs: finishedAtMs,
-                    detail: resultDetail,
-                });
-            });
             updateTurn({ id: turnId, question, kind: "answer", answer: result });
         } catch (err) {
             if (id !== seq.current) return;
             const timedOut = err instanceof ClientAnswerTimeout;
-            const failedAtMs = Date.now();
-            setActivityTrace((current) => current && current.id === `ask-${id}` ? recordActivityStep(current, {
-                id: "request", label: timedOut ? "Answer timed out" : "Answer failed",
-                actor: timedOut ? "Ask FNDR" : "FNDR answer service", status: "failed",
-                evidence: timedOut ? "frontend-event" : "ipc-boundary", atMs: failedAtMs,
-                durationMs: Math.max(0, failedAtMs - startedAtMs), detail: timedOut ? "Client timeout" : "Backend request failed",
-            }) : current);
             updateTurn({ id: turnId, question, kind: "error", message: timedOut
                 ? "FNDR took too long to answer. Try a shorter question."
                 : "FNDR couldn't answer right now. Try again in a moment." });
@@ -232,7 +222,7 @@ export function AskPanel({ isVisible, onClose, onOpenMemoryById }: AskPanelProps
                         {!investigation && turns.length === 0 && <section className="ask-welcome">
                             <span className="ask-mark" aria-hidden="true">fndr.</span>
                             <h3>Where did we leave off?</h3>
-                            <p>Find a thought, revisit a decision, or pick up a loose thread.<br />Answers come with the memories behind them.</p>
+                            <p>Find a thought, revisit a decision, or pick up a loose thread.<br />Find related memories and inspect their captured text.</p>
                             <div className="ask-examples" aria-label="Example questions">
                                 {EXAMPLES.map((example) => <button key={example} type="button" className="ask-example" onClick={() => void ask(example)}>{example}</button>)}
                             </div>
@@ -244,37 +234,44 @@ export function AskPanel({ isVisible, onClose, onOpenMemoryById }: AskPanelProps
                                 <div className="ask-user-message"><span className="ask-speaker">You</span><p>{turn.question}</p></div>
                                 <div className="ask-assistant-message">
                                     <span className="ask-speaker">FNDR</span>
-                                    {turn.kind === "asking" && <PanelState kind="loading" title="Searching memories" description="Checking local memories for grounded evidence." announce={false} />}
+                                    {turn.kind === "asking" && <PanelState kind="loading" title="Searching memories" description="Checking local memories for grounded evidence." />}
                                     {turn.kind === "error" && <PanelState kind="error" title="Ask FNDR could not answer" description={turn.message}
                                         action={asking ? undefined : { label: "Try again", onAction: () => void ask(turn.question, turn.id) }} />}
                                     {turn.kind === "stopped" && <p className="ask-hint">Stopped waiting. The local request may still finish; its reply will not be added.</p>}
                                     {turn.kind === "answer" && <div className="ask-result">
-                                        <p className="ask-answer">{turn.answer.answer}</p>
+                                        <p className="ask-answer">{isModelRefusal(turn.answer.answer) ? "I couldn’t establish an answer from these search results." : turn.answer.answer}</p>
                                         {turn.answer.observations_only ? turn.answer.observations?.map((observation, index) => {
                                             const source = turn.answer.cards.find((card) => observation.memory_ids.includes(card.id));
                                             return <div key={`${observation.source_sha256}-${observation.line}-${index}`} className="ask-observation">
-                                                <p><strong>{observation.label}:</strong> “{observation.quote}”</p>
-                                                {source && <button type="button" className="ask-source" onClick={() => onOpenMemoryById(source.id)}>
-                                                    {source.title} · {source.app_name} · Memory time: {sourceTime(source)} · Statement time unavailable
-                                                </button>}
+                                                <p><strong>{observation.label}:</strong> “{observation.quote}” {source && <button type="button" className="ask-citation" aria-label={`Show source ${index + 1}`} onClick={(event) => { peekTrigger.current = event.currentTarget; setPeek({ turnId: turn.id, card: source, quote: observation.quote, line: observation.line }); }}>[{index + 1}]</button>}</p>
                                             </div>;
-                                        }) : turn.answer.verify_outcome.kind !== "not_enough_evidence" && <p className="ask-hint">Summary is not independently verified; check the sources for context.</p>}
+                                        }) : turn.answer.verify_outcome.kind !== "not_enough_evidence" && !isModelRefusal(turn.answer.answer) && <p className="ask-hint">The answer is not independently verified.</p>}
                                         <div className={`ask-outcome ask-outcome--${turn.answer.verify_outcome.kind}`}>{outcomeLabel(turn.answer)}</div>
                                         <button type="button" className="ask-investigate" disabled={asking}
                                             onClick={() => investigateGoal(turn.question)}>Investigate this further</button>
-                                        {turn.answer.verify_outcome.kind === "not_enough_evidence" && <p className="ask-hint">FNDR only answers from what it captured on this Mac.</p>}
-                                        {turn.answer.cards.length > 0 && <div className="ask-sources">
-                                            <h4>Sources</h4>
-                                            <div className="ask-source-list">{turn.answer.cards.slice(0, 5).map((card) => <div key={card.id} className="ask-source-row"><button type="button" className="ask-source" onClick={() => onOpenMemoryById(card.id)}>
-                                                <span className="ask-source-title">{card.title}</span>
-                                                <span className="ask-source-meta">{card.app_name} · {sourceTime(card)}</span>
-                                            </button>{card.reopen_target ? <OpenSourceButton memoryId={card.id} /> : null}</div>)}</div>
-                                        </div>}
+                                        {relatedCards(turn.answer).length > 0 && <details className="ask-sources">
+                                            <summary>Related results ({relatedCards(turn.answer).length})</summary>
+                                            <p className="ask-hint">These results are not necessarily evidence for the answer.</p>
+                                            <div className="ask-source-list">{relatedCards(turn.answer).map((card) => <button type="button" className="ask-source" key={card.id} onClick={(event) => {
+                                                peekTrigger.current = event.currentTarget;
+                                                const statement = turn.answer.evidence.source_statements?.find((item) => item.memory_ids.includes(card.id));
+                                                setPeek({ turnId: turn.id, card, quote: statement?.quote ?? null, line: statement?.line ?? null });
+                                            }}>
+                                                <span className="ask-source-title">Related memory · {sourceApp(card)}{savedDescription(card) ? ` · Saved description: ${savedDescription(card)}` : " capture"}</span>
+                                                <span className="ask-source-meta">{sourceTime(card)}</span>
+                                            </button>)}</div>
+                                        </details>}
+                                        {peek?.turnId === turn.id && <section className="ask-source-peek" aria-label="Source details">
+                                            <div className="ask-source-peek-head"><strong>{peek.quote ? "Source observation" : "Related memory"} · {sourceApp(peek.card)}</strong><button type="button" className="ask-peek-close" onClick={() => { setPeek(null); peekTrigger.current?.focus(); }} aria-label="Close source details">×</button></div>
+                                            {savedDescription(peek.card) && <p className="ask-hint">Saved description: {savedDescription(peek.card)}</p>}
+                                            <p className="ask-source-meta">{sourceTime(peek.card)} · Statement time unavailable{peek.line ? ` · Line ${peek.line}` : ""}</p>
+                                            {peek.quote ? <p className="ask-source-quote">“{peek.quote}”</p> : <p className="ask-hint">No retained source quote was returned with this result.</p>}
+                                            {peek.card.reopen_target ? <OpenSourceButton memoryId={peek.card.id} label="Open original" /> : <button type="button" className="ask-investigate" onClick={() => onOpenMemoryById(peek.card.id)}>Open memory</button>}
+                                        </section>}
                                     </div>}
                                 </div>
                             </article>)}
                         </div>}
-                        {!investigation && activityTrace && <ActivityTrace trace={activityTrace} className="ask-activity-trace" announce={asking} />}
                     </div>
                 </div>
                 <div className="ask-composer-area">

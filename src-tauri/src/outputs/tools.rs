@@ -21,6 +21,7 @@ pub const TOOL_MAIL: &str = "outputs.open_mail_draft";
 
 /// How long a card waits for the person, the same as an MCP approval.
 pub const APPROVAL_TTL_MS: i64 = 120_000;
+const MAX_PENDING_APPROVALS: usize = 128;
 
 pub fn tools() -> [&'static str; 3] {
     [TOOL_SLACK, TOOL_LINEAR, TOOL_MAIL]
@@ -154,6 +155,15 @@ impl SendApprovals {
         };
         let mut pending = self.pending.lock();
         pending.retain(|_, item| item.card.expires_at_ms > now_ms);
+        if pending.len() >= MAX_PENDING_APPROVALS {
+            if let Some(oldest) = pending
+                .iter()
+                .min_by_key(|(_, item)| item.card.expires_at_ms)
+                .map(|(id, _)| id.clone())
+            {
+                pending.remove(&oldest);
+            }
+        }
         pending.insert(
             card.approval_id.clone(),
             Pending {
@@ -293,6 +303,22 @@ mod tests {
         assert_eq!(
             approvals.resolve(&card.approval_id, true, true, 5).err(),
             Some(Refusal::KillSwitch)
+        );
+    }
+
+    #[test]
+    fn pending_bodies_are_bounded_and_oldest_is_not_approvable() {
+        let approvals = SendApprovals::default();
+        let first = approvals.propose(proposal(TOOL_SLACK), false, 0).unwrap();
+        for now in 1..=MAX_PENDING_APPROVALS as i64 {
+            approvals.propose(proposal(TOOL_SLACK), false, now).unwrap();
+        }
+        assert_eq!(approvals.pending_count(), MAX_PENDING_APPROVALS);
+        assert_eq!(
+            approvals
+                .resolve(&first.approval_id, true, false, 129)
+                .err(),
+            Some(Refusal::NoSuchApproval)
         );
     }
 

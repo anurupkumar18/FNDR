@@ -167,6 +167,20 @@ describe("FilesResults", () => {
         expect(container).toBeEmptyDOMElement();
     });
 
+    it("shows a scoped empty state while leaving ordinary empty searches hidden", async () => {
+        vi.useFakeTimers();
+        fileMocks.filesSearch.mockResolvedValue({ hits: [], strong: 0, meaning: true, policy_stamp: { session: "test", generation: 0 } });
+        const view = render(<FilesResults query="file: unmatched" />);
+        await act(async () => undefined);
+        expect(screen.getByRole("region", { name: "Files" })).toBeInTheDocument();
+        await act(async () => vi.advanceTimersByTime(250));
+        expect(screen.getByText("No files match.")).toBeInTheDocument();
+        view.rerender(<FilesResults query="code: unmatched" />);
+        await act(async () => undefined);
+        await act(async () => vi.advanceTimersByTime(250));
+        expect(screen.getByText("No code match.")).toBeInTheDocument();
+    });
+
     it("leaves keyboard activation of filters and action buttons to those controls", async () => {
         render(<FilesResults query="lease" />);
         const pdf = await screen.findByRole("tab", { name: "PDFs 1" });

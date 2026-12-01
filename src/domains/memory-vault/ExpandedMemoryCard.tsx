@@ -7,7 +7,7 @@ import type {
 import { fndrGetMemorySourceStatements, fndrGetRelatedMemories } from "../../shared/ipc/tauri";
 import { CopyForAgentButton } from "./CopyForAgentButton";
 import { SurfacingReason } from "./SurfacingReason";
-import { MemoryCard } from "./MemoryCard";
+import { MemoryCard, memoryDisplayTitle } from "./MemoryCard";
 import { useModalFocus } from "@/shared/hooks/useModalFocus";
 import "./ExpandedMemoryCard.css";
 
@@ -226,7 +226,7 @@ export function ExpandedMemoryCard({
             ref={dialogRef}
             role="dialog"
             aria-modal="true"
-            aria-label={`Expanded memory: ${card.title}`}
+            aria-label={`Expanded memory: ${memoryDisplayTitle(card)}`}
             className="fndr-emc-overlay"
             onClick={onClose}
         >

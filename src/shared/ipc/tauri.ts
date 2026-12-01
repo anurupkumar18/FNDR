@@ -249,6 +249,10 @@ export type VerifyOutcome =
 
 export interface PrivacyPolicyStamp { session: string; generation: number }
 
+export function getPrivacyPolicyStamp(): Promise<PrivacyPolicyStamp> {
+    return invoke("privacy_policy_stamp");
+}
+
 export function listenPrivacyPolicyChanges(handler: (stamp: PrivacyPolicyStamp) => void): Promise<() => void> {
     return listen<PrivacyPolicyStamp>("privacy-policy-changed", (event) => handler(event.payload));
 }
@@ -1300,6 +1304,8 @@ export interface DailyOutputDoc {
     end_ms: number;
     generated_at_ms: number;
     model_polished: boolean;
+    policy_stamp: PrivacyPolicyStamp;
+    coverage?: "available" | "partial" | "text_unavailable" | "no_eligible_records";
     sections: { heading: string; lines: { text: string; project: string | null; citations: DailyOutputCitation[] }[] }[];
 }
 

@@ -1781,6 +1781,94 @@ mod tests {
     }
 
     #[test]
+    fn pressure_hold_retries_and_rechecks_before_the_next_batch() {
+        use crate::telemetry::system_metrics::{
+            files_pressure_from_snapshot, HostMemorySnapshot, OsMemoryPressure,
+            SystemMetricsSnapshot,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("Documents");
+        std::fs::create_dir_all(&folder).unwrap();
+        for i in 0..5 {
+            std::fs::write(
+                folder.join(format!("note-{i}.md")),
+                "A synthetic document for indexing.",
+            )
+            .unwrap();
+        }
+        let model_dir = model::dir(dir.path());
+        std::fs::create_dir_all(&model_dir).unwrap();
+        for file in model::ALL {
+            std::fs::write(model_dir.join(file.name), b"stand-in").unwrap();
+        }
+        let phase = Arc::new(AtomicUsize::new(0));
+        let state = Arc::clone(&phase);
+        let hooks = Hooks {
+            path_allowed: Box::new(|_| true),
+            hold: Box::new(move || {
+                let current = state
+                    .compare_exchange(1, 2, Ordering::SeqCst, Ordering::SeqCst)
+                    .unwrap_or_else(|value| value);
+                let level = match current {
+                    1 | 3 => OsMemoryPressure::Normal,
+                    _ => OsMemoryPressure::Warning,
+                };
+                let snapshot = SystemMetricsSnapshot {
+                    generated_at_ms: 100_000,
+                    host_memory: HostMemorySnapshot {
+                        total_bytes: 1000,
+                        available_bytes: 260,
+                        pressure_label: "high".into(),
+                        os_pressure: Some(level),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                let (hold, reason) = files_pressure_from_snapshot(&snapshot, 100_000);
+                hold.then(|| format!("waiting for memory ({reason})"))
+            }),
+            minute: Box::new(|| 12 * 60),
+            power: Box::new(Power::default),
+            emit: Box::new(|_| {}),
+            source_changed: Box::new(|| {}),
+        };
+        let programs = Programs {
+            helper: Some(fake(dir.path(), "helper", HELPER_READY, HELPER_ANSWER)),
+            reader: None,
+        };
+        let service = FilesService::start(dir.path().to_path_buf(), programs, hooks);
+        service
+            .set_settings(FilesSettings {
+                enabled: true,
+                folders: vec![folder.to_string_lossy().into()],
+                ..FilesSettings::default()
+            })
+            .unwrap();
+        wait_for(&service, FilesState::Held);
+        assert_eq!(service.status().counts.pending, 5);
+        phase.store(1, Ordering::SeqCst);
+        let started = Instant::now();
+        loop {
+            let status = service.status();
+            if status.state == FilesState::Held && status.counts.pending == 1 {
+                break;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(20),
+                "pressure did not stop the next batch: {status:?}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        phase.store(3, Ordering::SeqCst);
+        wait_for(&service, FilesState::Idle);
+        assert_eq!(service.status().counts.pending, 0);
+        assert_eq!(service.status().counts.done, 5);
+        service.stop();
+    }
+
+    #[test]
     fn a_passage_is_given_only_for_the_file_it_belongs_to() {
         let dir = tempfile::tempdir().unwrap();
         let folder = documents(dir.path());

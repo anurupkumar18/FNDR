@@ -248,11 +248,9 @@ impl PixelWorker {
                 check_running(|| stopping.load(Ordering::SeqCst))?;
                 let template = model.chat_template(None).or_else(|_| LlamaChatTemplate::new("chatml"))
                     .map_err(|e| e.to_string())?;
-                let params = LlamaContextParams::default()
-                    .with_n_ctx(NonZeroU32::new(MtmdModelFamily::Qwen3Vl2B.context_size() * 8))
-                    .with_n_batch(512).with_n_ubatch(256);
-                let mut context = model.new_context(&backend, params).map_err(|e| format!("llama context: {e}"))?;
-                check_running(|| stopping.load(Ordering::SeqCst))?;
+                // The owner retains only the capacity required by the latest job.
+                // Input tokenization needs model/projector, not a llama context.
+                let mut context: Option<LlamaContext<'_>> = None;
                 let mut params = MtmdContextParams::default();
                 params.use_gpu = true;
                 params.print_timings = false;
@@ -268,8 +266,8 @@ impl PixelWorker {
                     let stopped = || stopping.load(Ordering::SeqCst) || job.cancelled.load(Ordering::SeqCst);
                     #[cfg(test)]
                     owner_busy.store(true, Ordering::SeqCst);
-                    let result = decode(&model, &template, &mut context, &mtmd, &job.bytes, &job.filename, stopped);
-                    context.clear_kv_cache();
+                    let result = decode(&model, &backend, &template, &mut context, &mtmd, &job.bytes, &job.filename, stopped);
+                    if let Some(context) = context.as_mut() { context.clear_kv_cache(); }
                     #[cfg(test)]
                     owner_busy.store(false, Ordering::SeqCst);
                     let _ = job.reply.send(result);
@@ -277,6 +275,10 @@ impl PixelWorker {
                 // MtmdContext's native dependency is not expressed in its Rust type.
                 // Both contexts must be destroyed while the model is still owned.
                 drop(mtmd);
+                if let Some(context) = context.take() {
+                    drop(context);
+                    #[cfg(test)] context_owner_probe::dropped();
+                }
                 drop(context);
                 drop(template);
                 drop(model);
@@ -369,17 +371,40 @@ fn check_running(stopped: impl Fn() -> bool) -> Result<(), String> {
     }
 }
 
-fn decode(
-    model: &LlamaModel,
+const PIXEL_CONTEXT_MAX: u32 = 32768;
+const PIXEL_OUTPUT_TOKENS: usize = 768;
+const PIXEL_CONTEXT_BUFFER: usize = 256;
+
+fn context_plan(tokens: usize, positions: i32) -> (u32, bool) {
+    usize::try_from(positions)
+        .ok()
+        .and_then(|positions| {
+            tokens
+                .max(positions)
+                .checked_add(PIXEL_OUTPUT_TOKENS + PIXEL_CONTEXT_BUFFER)
+        })
+        .and_then(|required| required.checked_add(511))
+        .map(|rounded| (rounded / 512 * 512).max(2048))
+        .filter(|capacity| *capacity <= PIXEL_CONTEXT_MAX as usize)
+        .map_or((PIXEL_CONTEXT_MAX, false), |capacity| {
+            (capacity as u32, true)
+        })
+}
+
+fn decode<'model>(
+    model: &'model LlamaModel,
+    backend: &llama_cpp_2::llama_backend::LlamaBackend,
     chat_template: &LlamaChatTemplate,
-    llama: &mut LlamaContext<'_>,
+    context: &mut Option<LlamaContext<'model>>,
     mtmd: &MtmdContext,
     image_bytes: &[u8],
     filename: &str,
     stopped: impl Fn() -> bool,
 ) -> Result<ImageSemanticInsight, String> {
     check_running(&stopped)?;
-    llama.clear_kv_cache();
+    if let Some(context) = context.as_mut() {
+        context.clear_kv_cache();
+    }
 
     let marker = mtmd_default_marker();
     let system = crate::inference::prompts::VISION_SYSTEM;
@@ -398,6 +423,8 @@ fn decode(
         .apply_chat_template(chat_template, &messages, true)
         .map_err(|e| format!("chat template: {e}"))?;
 
+    #[cfg(test)]
+    context_owner_probe::prompt(&formatted);
     check_running(&stopped)?;
     let bitmap = MtmdBitmap::from_buffer(mtmd, image_bytes)
         .map_err(|e| format!("image bitmap (pixels): {e}"))?;
@@ -415,6 +442,56 @@ fn decode(
         .map_err(|e| format!("mtmd tokenize: {e}"))?;
 
     check_running(&stopped)?;
+    let tokens = chunks.total_tokens();
+    let positions = chunks.total_positions();
+    let (capacity, _reserved) = context_plan(tokens, positions);
+    // Near/over-limit inputs retain the old fixed-context attempt and native
+    // success/error behavior. Only a fitted dynamic plan promises full headroom.
+    #[cfg(test)]
+    if !_reserved {
+        context_owner_probe::fallback();
+    }
+    if context
+        .as_ref()
+        .is_none_or(|current| current.n_ctx() != capacity)
+    {
+        #[cfg(test)]
+        context_owner_probe::boundary(1);
+        check_running(&stopped)?;
+        // Release old KV allocation before growing or shrinking, never overlap.
+        if let Some(previous) = context.take() {
+            drop(previous);
+            #[cfg(test)]
+            context_owner_probe::dropped();
+        }
+        #[cfg(test)]
+        context_owner_probe::before_allocate()?;
+        let params = LlamaContextParams::default()
+            .with_n_ctx(NonZeroU32::new(capacity))
+            .with_n_batch(512)
+            .with_n_ubatch(256);
+        let created = model
+            .new_context(backend, params)
+            .map_err(|error| format!("llama context: {error}"))?;
+        #[cfg(test)]
+        context_owner_probe::created(created.n_ctx());
+        *context = Some(created);
+        #[cfg(test)]
+        context_owner_probe::boundary(2);
+        // Native construction is synchronous; stop at the first safe boundary.
+        check_running(&stopped)?;
+    }
+    let llama = context.as_mut().ok_or("Pixel context unavailable")?;
+    if llama.n_ctx() < capacity {
+        return Err("Native pixel context is smaller than required".into());
+    }
+    #[cfg(test)]
+    context_owner_probe::input(tokens, positions, llama.n_ctx());
+    #[cfg(test)]
+    context_owner_probe::boundary(3);
+    check_running(&stopped)?;
+    #[cfg(test)]
+    context_owner_probe::prefill_started();
     let n_batch = llama.n_batch().max(1) as i32;
     let mut n_past = 0i32;
     n_past = chunks
@@ -427,7 +504,7 @@ fn decode(
         LlamaSampler::greedy(),
     ]);
 
-    let max_new = 768i32;
+    let max_new = PIXEL_OUTPUT_TOKENS as i32;
     let mut out = String::new();
     let mut batch = LlamaBatch::new(llama.n_batch().max(512) as usize, 1);
 
@@ -640,5 +717,31 @@ mod tests {
         assert!(loading.join().unwrap().is_err());
         assert!(!loaded());
         assert!(PixelWorker::new(model, projector).is_err());
+    }
+}
+
+#[cfg(test)]
+#[path = "pixel_owner_context_probe.rs"]
+mod context_owner_probe;
+
+#[cfg(test)]
+#[test]
+fn pixel_context_capacity_preserves_complete_input_and_output_headroom() {
+    assert_eq!(context_plan(395, 353), (2048, true));
+    assert_eq!(context_plan(1740, 390), (3072, true));
+    assert_eq!(context_plan(4441, 409), (5632, true));
+    assert_eq!(context_plan(100, 2500), (3584, true));
+    assert_eq!(context_plan(31744, 100), (32768, true));
+    // Over-reservation and over-context inputs preserve the fixed control's
+    // attempt rather than introduce a new input rejection or truncation.
+    for (tokens, positions) in [
+        (31745, 100),
+        (32001, 100),
+        (32769, 100),
+        (100, 32769),
+        (usize::MAX, 100),
+        (100, -1),
+    ] {
+        assert_eq!(context_plan(tokens, positions), (32768, false));
     }
 }

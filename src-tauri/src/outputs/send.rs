@@ -300,15 +300,17 @@ pub fn linear_proposal(
         .ok()
         .and_then(|url| url.host_str().map(str::to_string))
         .ok_or("The Linear endpoint is not a URL.")?;
-    let (body, trimmed) = fit(markdown, LINEAR_MAX_CHARS);
+    if markdown.chars().count() > LINEAR_MAX_CHARS {
+        return Err("This output is too long for Linear. Save it as a file instead.".to_string());
+    }
     Ok(Proposal {
         tool: TOOL_LINEAR,
         action: "Create a Linear issue".to_string(),
         destination: host.clone(),
         target: Some(endpoint.to_string()),
         title: title.to_string(),
-        body,
-        trimmed,
+        body: markdown.to_string(),
+        trimmed: false,
     })
 }
 
@@ -371,7 +373,12 @@ pub async fn post_slack(
     )?;
     let host = url.host_str().unwrap_or_default().to_string();
     require(approved, TOOL_SLACK, url.as_str())?;
-    let payload = json!({ "text": approved.body });
+    let text = approved
+        .body
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    let payload = json!({ "text": text, "mrkdwn": false, "parse": "none", "unfurl_links": false, "unfurl_media": false });
     log_egress(&host, approved.body.len());
     let response = client()?
         .post(url)
@@ -597,8 +604,111 @@ mod tests {
         let body: serde_json::Value = serde_json::from_str(&seen[0].body).unwrap();
         assert_eq!(
             body,
-            json!({ "text": "Yesterday\n- Fixed the export job [1]" })
+            json!({ "text": "Yesterday\n- Fixed the export job [1]", "mrkdwn": false, "parse": "none", "unfurl_links": false, "unfurl_media": false })
         );
+    }
+
+    #[tokio::test]
+    async fn slack_escapes_control_characters_without_changing_approved_text() {
+        let (base, seen) = serve(200, "ok").await;
+        let secrets = MemorySecrets::default();
+        secrets
+            .set(SECRET_SLACK_WEBHOOK, &format!("{base}/x"))
+            .unwrap();
+        let original = "<@U123> &amp; & <!here> <https://bad.invalid|link>";
+        let approved = approve(slack_proposal(&secrets, "T", original).unwrap());
+        assert_eq!(approved.body, original);
+        post_slack(&approved, &secrets).await.unwrap();
+        let body: serde_json::Value = serde_json::from_str(&seen.lock()[0].body).unwrap();
+        assert_eq!(
+            body["text"],
+            "&lt;@U123&gt; &amp;amp; &amp; &lt;!here&gt; &lt;https://bad.invalid|link&gt;"
+        );
+        let displayed = body["text"]
+            .as_str()
+            .unwrap()
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&amp;", "&");
+        assert_eq!(displayed, original);
+        assert_eq!(body["mrkdwn"], false);
+        assert_eq!(body["parse"], "none");
+        assert_eq!(body["unfurl_links"], false);
+        assert_eq!(body["unfurl_media"], false);
+        assert!(body.get("link_names").is_none());
+    }
+
+    #[tokio::test]
+    async fn worst_case_twelve_sources_fit_and_preserve_approved_payloads() {
+        use crate::outputs::{Citation, Line, OutputDoc, OutputFormat, OutputKind, Section};
+        let (base, seen) = serve(200, "ok").await;
+        let secrets = MemorySecrets::default();
+        secrets
+            .set(SECRET_SLACK_WEBHOOK, &format!("{base}/x"))
+            .unwrap();
+        secrets.set(SECRET_LINEAR_KEY, "synthetic").unwrap();
+        secrets.set(SECRET_LINEAR_TEAM, "synthetic").unwrap();
+        let text = format!("{}\n", "`".repeat(1023));
+        assert_eq!(text.chars().count(), 1024);
+        let doc = OutputDoc {
+            id: "synthetic".into(),
+            kind: OutputKind::Standup,
+            title: "Synthetic".into(),
+            start_ms: 0,
+            end_ms: 1,
+            generated_at_ms: 1,
+            model_polished: false,
+            sections: vec![Section {
+                heading: "Sources".into(),
+                lines: (0..12)
+                    .map(|i| Line {
+                        text: text.clone(),
+                        project: None,
+                        citations: vec![Citation::memory(&format!("memory-{i}"))],
+                    })
+                    .collect(),
+            }],
+        };
+        let markdown = crate::outputs::render::render(&doc, OutputFormat::Markdown, true);
+        let plain = crate::outputs::render::render(&doc, OutputFormat::PlainText, true);
+        let linear = linear_proposal(&secrets, LINEAR_ENDPOINT, &doc.title, &markdown).unwrap();
+        assert!(!linear.trimmed);
+        assert_eq!(approve(linear).body, markdown);
+        let slack = slack_proposal(&secrets, &doc.title, &plain).unwrap();
+        assert!(!slack.trimmed);
+        let approved = approve(slack);
+        assert_eq!(approved.body, plain);
+        post_slack(&approved, &secrets).await.unwrap();
+        let payload: serde_json::Value = serde_json::from_str(&seen.lock()[0].body).unwrap();
+        assert_eq!(
+            payload["text"],
+            plain
+                .replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;")
+        );
+    }
+
+    #[test]
+    fn oversized_linear_markdown_is_refused_without_truncating_source_fences() {
+        let secrets = MemorySecrets::default();
+        secrets.set(SECRET_LINEAR_KEY, "synthetic").unwrap();
+        secrets.set(SECRET_LINEAR_TEAM, "synthetic").unwrap();
+        let at_limit = "x".repeat(LINEAR_MAX_CHARS);
+        let proposal = linear_proposal(&secrets, LINEAR_ENDPOINT, "T", &at_limit).unwrap();
+        assert_eq!(proposal.body, at_limit);
+        assert!(!proposal.trimmed);
+        let oversized = format!("```\n{}\n```\n[1]", "x".repeat(LINEAR_MAX_CHARS));
+        assert!(linear_proposal(&secrets, LINEAR_ENDPOINT, "T", &oversized)
+            .unwrap_err()
+            .contains("Save it as a file"));
+        assert!(linear_proposal(
+            &secrets,
+            LINEAR_ENDPOINT,
+            "T",
+            &"x".repeat(LINEAR_MAX_CHARS + 1)
+        )
+        .is_err());
     }
 
     #[tokio::test]

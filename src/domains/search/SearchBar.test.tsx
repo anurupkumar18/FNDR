@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import type { MemoryCard } from "@/shared/ipc/tauri";
 import { SEARCH_SUMMARY } from "@/shared/utils/config";
 import { SearchBar } from "./SearchBar";
@@ -90,6 +90,16 @@ describe("SearchBar", () => {
         expect(onSubmit).toHaveBeenCalledTimes(1);
     });
 
+    it("keeps keyboard focus in the search field as results arrive", () => {
+        const view = render(<SearchBar {...defaultProps} value="oauth" submittedValue="oauth" />);
+        const input = screen.getByRole("textbox", { name: /search memories/i });
+        input.focus();
+        fireEvent.keyDown(input, { key: "Enter", code: "Enter" });
+        view.rerender(<SearchBar {...defaultProps} value="oauth" submittedValue="oauth" resultCount={1} searchResults={[summaryCard("one", "oauth source")]} />);
+        expect(input).toHaveFocus();
+        expect(screen.queryByRole("region", { name: "Search summary activity" })).toBeNull();
+    });
+
     it("renders the voice button", () => {
         render(<SearchBar {...defaultProps} />);
         expect(screen.getByRole("button", { name: "Start voice input" })).toBeInTheDocument();
@@ -161,6 +171,11 @@ describe("SearchBar", () => {
         );
     });
 
+    it("does not label a file-only search with a memory result count", () => {
+        render(<SearchBar {...defaultProps} submittedValue="file: orchid" />);
+        expect(screen.queryByRole("status", { name: "Search result count" })).toBeNull();
+    });
+
     it("announces that edited text has not been searched yet", () => {
         render(
             <SearchBar
@@ -173,7 +188,7 @@ describe("SearchBar", () => {
         expect(screen.getByText("Press Enter to search")).toHaveAttribute("role", "status");
     });
 
-    it("traces the observed summary workflow without exposing search evidence", async () => {
+    it("shows the summary without an expanded diagnostic panel", async () => {
         vi.useFakeTimers();
         let resolveSummary: ((value: string) => void) | undefined;
         ipcMocks.summarizeSearch.mockReturnValue(new Promise<string>((resolve) => {
@@ -194,29 +209,21 @@ describe("SearchBar", () => {
             />,
         );
 
-        const trace = screen.getByRole("region", { name: "Search summary activity" });
-        expect(within(trace).getByText("Waiting for search results to settle")).toBeInTheDocument();
-        expect(screen.queryByText("Synthesizing memories...")).not.toBeInTheDocument();
+        expect(screen.queryByRole("region", { name: "Search summary activity" })).toBeNull();
 
         await act(async () => {
             await vi.advanceTimersByTimeAsync(SEARCH_SUMMARY.delayMs);
         });
 
-        expect(within(trace).getByText("Requesting grounded summary")).toBeInTheDocument();
-        fireEvent.click(within(trace).getByRole("button", { name: "Show Search summary activity details" }));
-        expect(within(trace).getByText("Search-result settle delay completed")).toBeInTheDocument();
-        expect(within(trace).getByText("Evaluated evidence coverage")).toBeInTheDocument();
-        expect(within(trace).getByText(/2 of 2 memories met coverage/i)).toBeInTheDocument();
-        expect(trace).not.toHaveTextContent(privateQuery);
-        expect(trace).not.toHaveTextContent(privateSnippet);
-        expect(trace).not.toHaveTextContent("Private title");
+        expect(ipcMocks.summarizeSearch).toHaveBeenCalledOnce();
+        expect(screen.queryByRole("region", { name: "Search summary activity" })).toBeNull();
 
         await act(async () => {
             resolveSummary?.("OAuth migration is grounded in OAuth migration evidence.");
             await Promise.resolve();
         });
 
-        expect(within(trace).getAllByText("Summary ready")).toHaveLength(2);
+        expect(screen.queryByText("Summary ready")).toBeNull();
         expect(screen.getByText("OAuth migration is grounded in OAuth migration evidence.")).toBeInTheDocument();
     });
 
@@ -238,10 +245,9 @@ describe("SearchBar", () => {
             await vi.advanceTimersByTimeAsync(SEARCH_SUMMARY.delayMs);
         });
 
-        const trace = screen.getByRole("region", { name: "Search summary activity" });
-        expect(within(trace).getByText("Summary skipped: insufficient evidence")).toBeInTheDocument();
+        expect(screen.queryByRole("region", { name: "Search summary activity" })).toBeNull();
         expect(ipcMocks.summarizeSearch).not.toHaveBeenCalled();
-        expect(trace).not.toHaveTextContent("private unrelated evidence");
+        expect(screen.queryByText("private unrelated evidence")).toBeNull();
     });
 
     it("records when a returned summary is withheld by the evidence check", async () => {
@@ -263,10 +269,7 @@ describe("SearchBar", () => {
             await vi.advanceTimersByTimeAsync(SEARCH_SUMMARY.delayMs);
         });
 
-        const trace = screen.getByRole("region", { name: "Search summary activity" });
-        expect(within(trace).getByText("Summary withheld by evidence check")).toBeInTheDocument();
-        expect(trace).toHaveAttribute("data-status", "degraded");
-        expect(trace).not.toHaveTextContent("private unrelated generated content");
+        expect(screen.queryByRole("region", { name: "Search summary activity" })).toBeNull();
         expect(screen.queryByText("private unrelated generated content")).not.toBeInTheDocument();
     });
 
@@ -292,10 +295,8 @@ describe("SearchBar", () => {
             await vi.advanceTimersByTimeAsync(SEARCH_SUMMARY.delayMs);
         });
 
-        const trace = screen.getByRole("region", { name: "Search summary activity" });
-        expect(within(trace).getByText("Summary request failed")).toBeInTheDocument();
-        expect(trace).not.toHaveTextContent("private prompt");
-        expect(trace).not.toHaveTextContent("vault.db");
+        expect(screen.getByText("Summary unavailable. Search results are still shown.")).toHaveAttribute("role", "status");
+        expect(screen.queryByText(/private prompt|vault\.db/)).toBeNull();
         expect(consoleError).toHaveBeenCalledWith("Summary generation failed");
         consoleError.mockRestore();
     });

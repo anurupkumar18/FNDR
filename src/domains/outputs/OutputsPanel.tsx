@@ -1,6 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import {
     generateDailyOutput,
+    getPrivacyPolicyStamp,
+    listenPrivacyPolicyChanges,
+    type PrivacyPolicyStamp,
     forgetOutputAllowedDestination,
     listOutputAllowedDestinations,
     outputDestinationStatus,
@@ -64,11 +67,13 @@ const TOOL_LABELS: Record<DailyOutputTool, string> = {
 export function OutputsPanel({ isVisible, onClose, onOpenMemoryById }: OutputsPanelProps) {
     const dialogRef = useRef<HTMLDivElement>(null);
     const closeRef = useRef<HTMLButtonElement>(null);
+    const generation = useRef(0);
+    const policy = useRef<PrivacyPolicyStamp | undefined>(undefined);
+    const policyReady = useRef<Promise<void>>(Promise.resolve());
     const [kind, setKind] = useState<DailyOutputKind>("standup");
     const [fromDate, setFromDate] = useState(() => localDay(-1));
     const [throughDate, setThroughDate] = useState(() => localDay(-1));
     const [format, setFormat] = useState<DailyOutputFormat>("markdown");
-    const [polish, setPolish] = useState(false);
     const [doc, setDoc] = useState<DailyOutputDoc | null>(null);
     const [card, setCard] = useState<DailyOutputApprovalCard | null>(null);
     const [status, setStatus] = useState<DailyOutputDestinationStatus | null>(null);
@@ -89,15 +94,67 @@ export function OutputsPanel({ isVisible, onClose, onOpenMemoryById }: OutputsPa
         void listOutputAllowedDestinations().then(setAllowedDestinations).catch(() => setAllowedDestinations([]));
     }, [isVisible]);
 
+    useEffect(() => {
+        let disposed = false;
+        let unlisten: (() => void) | undefined;
+        let subscribed = false;
+        let initialized = false;
+        let retryAfterFlight = false;
+        let inFlight: Promise<void> | undefined;
+
+        const refresh = () => {
+            if (disposed) return;
+            if (!subscribed || inFlight) { retryAfterFlight = true; return; }
+            const task = getPrivacyPolicyStamp().then((snapshot) => {
+                if (disposed) return;
+                const observed = policy.current;
+                if (observed && observed.session !== snapshot.session) throw new Error("Privacy status changed. Try again.");
+                if (!observed || snapshot.generation > observed.generation) policy.current = snapshot;
+                initialized = true;
+            });
+            inFlight = task;
+            policyReady.current = task;
+            void task.then(() => {
+                inFlight = undefined;
+                retryAfterFlight = false;
+            }, () => {
+                inFlight = undefined;
+                if (retryAfterFlight && !disposed) { retryAfterFlight = false; refresh(); }
+            });
+        };
+
+        policyReady.current = listenPrivacyPolicyChanges((stamp) => {
+            if (disposed) return;
+            const previous = policy.current;
+            if (previous?.session === stamp.session && previous.generation >= stamp.generation) {
+                if (!initialized) refresh();
+                return;
+            }
+            policy.current = stamp;
+            generation.current += 1;
+            setDoc(null); setCard(null); setLastTrustId(null);
+            if (generation.current > 1) setMessage("Privacy settings changed. Generate the output again.");
+            if (!initialized) refresh();
+        }).then((dispose) => {
+            if (disposed) { dispose(); return; }
+            unlisten = dispose;
+            subscribed = true;
+            refresh();
+            return policyReady.current;
+        });
+        void policyReady.current.catch(() => {});
+        return () => { disposed = true; generation.current += 1; unlisten?.(); };
+    }, []);
+
+    const invalidate = () => { generation.current += 1; setDoc(null); setCard(null); setLastTrustId(null); setMessage(""); };
+
     if (!isVisible) return null;
 
     const changeKind = (next: DailyOutputKind) => {
+        invalidate();
         setKind(next);
         setFromDate(localDay(next === "standup" ? -1 : -7));
         setThroughDate(localDay(-1));
-        setDoc(null);
-        setCard(null);
-        setLastTrustId(null);
     };
 
     const run = async (action: () => Promise<void>) => {
@@ -119,41 +176,58 @@ export function OutputsPanel({ isVisible, onClose, onOpenMemoryById }: OutputsPa
         if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) {
             throw new Error("Choose an ordered date range.");
         }
-        setCard(null);
-        setLastTrustId(null);
-        setDoc(await generateDailyOutput(kind, startMs, endMs, polish));
+        const request = ++generation.current;
+        setDoc(null); setCard(null); setLastTrustId(null);
+        await policyReady.current;
+        if (request !== generation.current) return;
+        const result = await generateDailyOutput(kind, startMs, endMs, false);
+        const seen = policy.current;
+        const stamp = result.policy_stamp;
+        if (request !== generation.current) return;
+        if (!stamp || !seen || stamp.session !== seen.session || stamp.generation < seen.generation) throw new Error("Privacy status changed. Generate the output again.");
+        policy.current = stamp;
+        setDoc(result);
     });
 
     const copy = () => void run(async () => {
         if (!doc) return;
-        await navigator.clipboard.writeText(await renderDailyOutput(doc.id, format));
-        setMessage("Copied to clipboard.");
+        const request = generation.current;
+        const text = await renderDailyOutput(doc.id, format);
+        if (request !== generation.current) return;
+        await navigator.clipboard.writeText(text);
+        if (request === generation.current) setMessage("Copied to clipboard.");
     });
 
     const save = () => void run(async () => {
         if (!doc) return;
+        const request = generation.current;
         const path = await saveDailyOutput(doc.id, format);
-        if (path) setMessage(`Saved to ${path}`);
+        if (path && request === generation.current) setMessage(`Saved to ${path}`);
     });
 
     const propose = (tool: DailyOutputTool) => void run(async () => {
         if (!doc) return;
         setLastTrustId(null);
+        const request = generation.current;
         const to = tool === "outputs.open_mail_draft" ? recipient : undefined;
         const receipt = await sendDailyOutputAllowed(doc.id, tool, to);
+        if (request !== generation.current) return;
         if (receipt) {
             setLastTrustId(receipt.trust_id);
             setMessage(receipt.detail);
         } else {
-            setCard(await proposeDailyOutputSend(doc.id, tool, to));
+            const proposed = await proposeDailyOutputSend(doc.id, tool, to);
+            if (request === generation.current) setCard(proposed);
         }
     });
 
     const resolve = (approved: boolean) => void run(async () => {
         if (!card) return;
         const approvalId = card.approval_id;
+        const request = generation.current;
         setCard(null);
         const receipt = await resolveDailyOutputSend(approvalId, approved);
+        if (request !== generation.current) return;
         setLastTrustId(receipt?.trust_id ?? null);
         setMessage(receipt?.detail ?? "Nothing was sent.");
     });
@@ -179,6 +253,12 @@ export function OutputsPanel({ isVisible, onClose, onOpenMemoryById }: OutputsPa
         setMessage("Destination setting saved in Keychain.");
     });
 
+    const sourceNumbers = new Map<string, number>();
+    for (const section of doc?.sections ?? []) for (const line of section.lines) for (const citation of line.citations) {
+        const key = `${citation.kind}:${citation.id}`;
+        if (!sourceNumbers.has(key)) sourceNumbers.set(key, sourceNumbers.size + 1);
+    }
+
     return (
         <div className="outputs-page" role="dialog" aria-modal="true" aria-label="Daily outputs" ref={dialogRef}>
             <PanelHeader
@@ -197,9 +277,10 @@ export function OutputsPanel({ isVisible, onClose, onOpenMemoryById }: OutputsPa
                             <option value="timesheet">Timesheet</option>
                         </select>
                     </label>
-                    <label>From <input type="date" value={fromDate} onChange={(event) => setFromDate(event.target.value)} /></label>
-                    <label>Through <input type="date" value={throughDate} onChange={(event) => setThroughDate(event.target.value)} /></label>
-                    <label className="outputs-check"><input className="fndr-switch" type="checkbox" checked={polish} onChange={(event) => setPolish(event.target.checked)} /> Reword with local model</label>
+                    <label>From <input type="date" value={fromDate} onChange={(event) => { invalidate(); setFromDate(event.target.value); }} /></label>
+                    <label>Through <input type="date" value={throughDate} onChange={(event) => { invalidate(); setThroughDate(event.target.value); }} /></label>
+                    <button type="button" className="ui-action-btn" onClick={() => { invalidate(); const today = localDay(0); setFromDate(today); setThroughDate(today); }}>Today</button>
+                    <span>Retained source text stays unchanged.</span>
                     <button type="button" className="rcpt-primary" onClick={generate} disabled={busy}>Generate</button>
                 </div>
 
@@ -218,13 +299,19 @@ export function OutputsPanel({ isVisible, onClose, onOpenMemoryById }: OutputsPa
                         <button type="button" className="ui-action-btn" onClick={save} disabled={busy}>Save file</button>
                     </div>
                     <article className="outputs-doc">
+                        {doc.coverage === "partial" && <p>Only a bounded selection is shown; some source text or timing may be unavailable.</p>}
+                        {doc.coverage === "text_unavailable" && <p>Some source text or timing was unavailable; permitted capture metadata is shown.</p>}
+                        {doc.coverage === "no_eligible_records" && <p>No eligible captures were found in the selected period.</p>}
                         <h3>{doc.title}</h3>
                         {doc.sections.map((section) => <section key={section.heading}>
                             <h4>{section.heading}</h4>
-                            {section.lines.length === 0 ? <p>Nothing recorded.</p> : <ul>{section.lines.map((line, index) => <li key={`${section.heading}-${index}`}>
-                                {line.text} {line.citations.map((citation) => citation.memory_id ?
-                                    <button className="outputs-citation" type="button" key={`${citation.kind}-${citation.id}`} onClick={() => onOpenMemoryById(citation.memory_id!)} aria-label={`Open memory ${citation.memory_id}`} title={`Source ${citation.id}`}>[{citation.id}]</button> :
-                                    <span key={`${citation.kind}-${citation.id}`} title={citation.id}>[{citation.id}]</span>)}
+                            {section.lines.length === 0 ? <p>No eligible information found for this section.</p> : <ul>{section.lines.map((line, index) => <li key={`${section.heading}-${index}`}>
+                                <span className="outputs-observation">{line.text}</span> {line.citations.map((citation) => {
+                                    const number = sourceNumbers.get(`${citation.kind}:${citation.id}`);
+                                    return citation.memory_id ?
+                                        <button className="outputs-citation" type="button" key={`${citation.kind}-${citation.id}`} onClick={() => onOpenMemoryById(citation.memory_id!)} aria-label={`Open source ${number}`}>[{number}]</button> :
+                                        <span className="outputs-citation" key={`${citation.kind}-${citation.id}`}>[{number}]</span>;
+                                })}
                             </li>)}</ul>}
                         </section>)}
                     </article>

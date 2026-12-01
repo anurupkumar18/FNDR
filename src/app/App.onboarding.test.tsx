@@ -1,8 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 
 const getOnboardingState = vi.hoisted(() => vi.fn());
 const useSearchMock = vi.hoisted(() => vi.fn());
+const searchMemoryCards = vi.hoisted(() => vi.fn());
 const resumeWork = vi.hoisted(() => vi.fn());
 const recordOnboardingFunnelEvent = vi.hoisted(() => vi.fn().mockResolvedValue(undefined));
 
@@ -30,8 +31,9 @@ vi.mock("./HomeHero", () => ({
         </div>
     ),
 }));
-vi.mock("@/domains/search/SearchBar", () => ({ SearchBar: () => null }));
-vi.mock("@/domains/timeline/Timeline", () => ({ Timeline: () => null }));
+vi.mock("@/domains/search/SearchBar", () => ({ SearchBar: ({ value, onChange, onSubmit }: { value: string; onChange: (value: string) => void; onSubmit: (value: string) => void }) => <div><input aria-label="Search query" value={value} onChange={(event) => onChange(event.target.value)} /><button type="button" onClick={() => onSubmit(value)}>Submit search</button></div> }));
+vi.mock("@/domains/search/FilesResults", () => ({ FilesResults: ({ query }: { query: string }) => <div data-testid="files-results">{query}</div> }));
+vi.mock("@/domains/timeline/Timeline", () => ({ Timeline: ({ results }: { results: Array<{ id: string }> }) => <div data-testid="memory-timeline">{results.map((result) => <span key={result.id}>{result.id}</span>)}</div> }));
 vi.mock("@/domains/workspace/ModelDownloadBanner", () => ({ ModelDownloadBanner: () => null }));
 vi.mock("@/domains/workspace/Onboarding", () => ({
     Onboarding: () => <div data-testid="onboarding" />,
@@ -56,6 +58,7 @@ vi.mock("@/shared/ipc/onboarding", () => ({
     saveOnboardingState: vi.fn().mockResolvedValue(undefined),
 }));
 vi.mock("@/shared/ipc/tauri", () => ({
+    searchMemoryCards,
     listenPrivacyPolicyChanges: vi.fn().mockResolvedValue(() => {}),
     nextMeetingBrief: vi.fn().mockResolvedValue({ state: "no_meeting", title: null, startsAt: null, strongMatch: false, thread: null, memories: [] }),
     getActionSettings: vi.fn().mockResolvedValue({ actions_kill_switch: false, confirm_unnamed_apps: false }),
@@ -111,6 +114,7 @@ beforeEach(() => {
     localStorage.clear();
     getOnboardingState.mockReset();
     useSearchMock.mockReset();
+    searchMemoryCards.mockReset();
     resumeWork.mockReset();
     resumeWork.mockResolvedValue([]);
     useSearchMock.mockReturnValue({
@@ -257,7 +261,7 @@ describe("App onboarding gate", () => {
         await waitFor(() => expect(main).toHaveClass("has-active-search"));
     });
 
-    it("places the real search activity trace beside the active results workflow", async () => {
+    it("keeps diagnostic traces out of ordinary search results", async () => {
         getOnboardingState.mockResolvedValue(completedOnboarding);
         useSearchMock.mockReturnValue({
             results: [],
@@ -283,9 +287,46 @@ describe("App onboarding gate", () => {
         render(<App />);
         fireEvent.click(await screen.findByRole("button", { name: "Run search" }));
 
-        expect(screen.getByLabelText("Memory search activity")).toHaveTextContent(
-            "Requesting memory search",
-        );
+        expect(screen.queryByLabelText("Memory search activity")).toBeNull();
+        expect(screen.getByTestId("memory-timeline")).toBeInTheDocument();
+    });
+
+    it("keeps memory search errors visible without an empty-results message", async () => {
+        getOnboardingState.mockResolvedValue(completedOnboarding);
+        useSearchMock.mockReturnValue({ results: [], isLoading: false, error: "Search unavailable. Try again.", activityTrace: null });
+        render(<App />);
+        fireEvent.click(await screen.findByRole("button", { name: "Run search" }));
+        expect(screen.getByRole("alert")).toHaveTextContent("Search unavailable. Try again.");
+        expect(screen.queryByTestId("memory-timeline")).toBeNull();
+    });
+
+    it("limits file and code scopes to Files, ignoring stale memory responses", async () => {
+        getOnboardingState.mockResolvedValue(completedOnboarding);
+        const actual = await vi.importActual<typeof import("@/shared/hooks/useSearch")>("@/shared/hooks/useSearch");
+        useSearchMock.mockImplementation(actual.useSearch);
+        let finish: (value: unknown[]) => void = () => {};
+        searchMemoryCards.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }))
+            .mockResolvedValue([{ id: "fresh-memory", matched_routes: [] }]);
+        render(<App />);
+        fireEvent.click(await screen.findByRole("button", { name: "Run search" }));
+        await waitFor(() => expect(searchMemoryCards).toHaveBeenCalledTimes(1));
+        const submit = (value: string) => {
+            fireEvent.change(screen.getByLabelText("Search query"), { target: { value } });
+            fireEvent.click(screen.getByRole("button", { name: "Submit search" }));
+        };
+        submit("file: copper orchid");
+        expect(screen.getByTestId("files-results")).toHaveTextContent("file: copper orchid");
+        expect(screen.queryByTestId("memory-timeline")).toBeNull();
+        expect(screen.queryByLabelText("Memory search activity")).toBeNull();
+        await act(async () => finish([{ id: "stale-memory", matched_routes: [] }]));
+        expect(screen.queryByText("stale-memory")).toBeNull();
+        submit("code: refresh");
+        expect(screen.getByTestId("files-results")).toHaveTextContent("code: refresh");
+        expect(screen.queryByTestId("memory-timeline")).toBeNull();
+        expect(searchMemoryCards).toHaveBeenCalledTimes(1);
+        submit("ordinary topic");
+        await waitFor(() => expect(searchMemoryCards).toHaveBeenCalledTimes(2));
+        expect(await screen.findByText("fresh-memory")).toBeInTheDocument();
     });
 
     it("makes the workspace inert behind Settings and restores its trigger after Escape", async () => {

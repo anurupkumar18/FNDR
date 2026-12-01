@@ -62,7 +62,7 @@ describe("MemoryCard — compact variant (narrow container)", () => {
 
     it("renders the card title", () => {
         renderCompact(makeCard());
-        expect(screen.getByText("Compact layout stress test")).toBeTruthy();
+        expect(screen.getByText("Window: src/retrieval/hybrid.rs")).toBeTruthy();
     });
 
     it("renders the day and time cells", () => {
@@ -89,7 +89,7 @@ describe("MemoryCard — compact variant (narrow container)", () => {
     });
 
     it("renders the preview text when summary is provided", () => {
-        const card = makeCard({ summary: "Hybrid retrieval summary text." });
+        const card = makeCard({ enrichment_status: "reviewed_local", display_summary: "Hybrid retrieval summary text." });
         renderCompact(card);
         const previewEl = screen.getByTitle("Hybrid retrieval summary text.");
         expect(previewEl).toBeTruthy();
@@ -97,7 +97,8 @@ describe("MemoryCard — compact variant (narrow container)", () => {
 
     it("shows low confidence as a badge without changing the preview sentence", () => {
         renderCompact(makeCard({
-            summary: "A grounded sentence about the capture.",
+            enrichment_status: "reviewed_local",
+            display_summary: "A grounded sentence about the capture.",
             low_confidence: true,
         }));
 
@@ -125,7 +126,7 @@ describe("MemoryCard — compact variant (narrow container)", () => {
     });
 
     it("renders activity_type chip when provided (non-other)", () => {
-        const card = makeCard({ activity_type: "coding" });
+        const card = makeCard({ enrichment_status: "reviewed_local", activity_type: "coding" });
         renderCompact(card);
         const chip = screen.getByLabelText("activity: coding");
         expect(chip).toBeTruthy();
@@ -133,7 +134,7 @@ describe("MemoryCard — compact variant (narrow container)", () => {
     });
 
     it("shows a multi-word activity as words, not as an identifier", () => {
-        renderCompact(makeCard({ activity_type: "testing_workflow" }));
+        renderCompact(makeCard({ enrichment_status: "reviewed_local", activity_type: "testing_workflow" }));
         const chip = screen.getByLabelText("activity: testing workflow");
         expect(chip.textContent).toBe("testing workflow");
     });
@@ -153,7 +154,7 @@ describe("MemoryCard — compact variant (narrow container)", () => {
     });
 
     it("renders single file name chip (basename only) for one file", () => {
-        const card = makeCard({ files_touched: ["/Users/dev/fndr/src/retrieval/hybrid.rs"] });
+        const card = makeCard({ enrichment_status: "reviewed_local", files_touched: ["/Users/dev/fndr/src/retrieval/hybrid.rs"] });
         renderCompact(card);
         // The chip shows just the basename
         expect(screen.getByText("hybrid.rs")).toBeTruthy();
@@ -162,6 +163,7 @@ describe("MemoryCard — compact variant (narrow container)", () => {
 
     it("renders files count chip when multiple files are touched", () => {
         const card = makeCard({
+            enrichment_status: "reviewed_local",
             files_touched: ["src/a.rs", "src/b.rs", "src/c.rs"],
         });
         renderCompact(card);
@@ -178,6 +180,7 @@ describe("MemoryCard — compact variant (narrow container)", () => {
 
     it("renders both activity and files chips when both are present", () => {
         const card = makeCard({
+            enrichment_status: "reviewed_local",
             activity_type: "coding",
             files_touched: ["src/main.rs", "src/lib.rs"],
         });
@@ -214,7 +217,7 @@ describe("MemoryCard — compact variant (narrow container)", () => {
         const allCards = screen.getAllByTestId("memory-card");
         const clickable = allCards[allCards.length - 1] as HTMLElement;
         expect(clickable.getAttribute("role")).toBe("button");
-        expect(clickable).toHaveAccessibleName("Open memory: Compact layout stress test");
+        expect(clickable).toHaveAccessibleName("Open memory: Window: src/retrieval/hybrid.rs");
         expect(clickable.getAttribute("tabindex")).toBe("0");
         unmount();
     });
