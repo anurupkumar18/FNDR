@@ -160,6 +160,17 @@ jobs:
             AutoFill fallback supports short replies and basic saved fields; general
             local drafting remains disabled.
 
+            Daily Outputs offers Today, selected-date headings and numbered sources.
+            Reports use retained observations or labeled capture metadata; timesheets
+            show capture coverage when duration was not recorded. Scheduled briefings
+            recover after sleep through midnight, and meeting reminders retry when
+            related context was not ready.
+
+            Existing proactive notification publication can still race privacy or
+            source changes. A broader candidate failed a recall gate and is not shipped.
+            [Daily output evidence](https://github.com/anurupkumar18/FNDR/blob/${{ github.ref_name }}/docs/evidence/daily-outputs-2026-11-30.md).
+            [Proactive gate](https://github.com/anurupkumar18/FNDR/blob/${{ github.ref_name }}/docs/evidence/proactive-notification-gate-2026-11-30.md).
+
             Capture and recall can be incomplete. Historical attribution,
             background-content privacy, overnight behavior, and broader meeting
             quality remain unqualified. Verify important results against sources.
@@ -201,6 +212,17 @@ jobs:
             visible in recordings, and adds Calendar permission recovery. Local
             AutoFill fallback supports short replies and basic saved fields; general
             local drafting remains disabled.
+
+            Daily Outputs offers Today, selected-date headings and numbered sources.
+            Reports use retained observations or labeled capture metadata; timesheets
+            show capture coverage when duration was not recorded. Scheduled briefings
+            recover after sleep through midnight, and meeting reminders retry when
+            related context was not ready.
+
+            Existing proactive notification publication can still race privacy or
+            source changes. A broader candidate failed a recall gate and is not shipped.
+            [Daily output evidence](https://github.com/anurupkumar18/FNDR/blob/${{ github.ref_name }}/docs/evidence/daily-outputs-2026-11-30.md).
+            [Proactive gate](https://github.com/anurupkumar18/FNDR/blob/${{ github.ref_name }}/docs/evidence/proactive-notification-gate-2026-11-30.md).
 
             Capture and recall can be incomplete. Historical attribution,
             background-content privacy, overnight behavior, and broader meeting
