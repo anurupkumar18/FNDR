@@ -165,6 +165,8 @@ jobs:
             show capture coverage when duration was not recorded. Scheduled briefings
             recover after sleep through midnight, and meeting reminders retry when
             related context was not ready.
+            Exports keep captured text literal in Markdown and disable Slack text
+            interpretation; oversized Linear reports ask for a file export instead.
 
             Existing proactive notification publication can still race privacy or
             source changes. A broader candidate failed a recall gate and is not shipped.
@@ -218,6 +220,8 @@ jobs:
             show capture coverage when duration was not recorded. Scheduled briefings
             recover after sleep through midnight, and meeting reminders retry when
             related context was not ready.
+            Exports keep captured text literal in Markdown and disable Slack text
+            interpretation; oversized Linear reports ask for a file export instead.
 
             Existing proactive notification publication can still race privacy or
             source changes. A broader candidate failed a recall gate and is not shipped.
