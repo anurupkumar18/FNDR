@@ -57,7 +57,7 @@ fn proposal_for(
         outputs::tools::TOOL_SLACK => outputs::send::slack_proposal(
             secrets,
             &doc.title,
-            &render_checked(entry, OutputFormat::Markdown),
+            &render_checked(entry, OutputFormat::PlainText),
         ),
         outputs::tools::TOOL_LINEAR => outputs::send::linear_proposal(
             secrets,
@@ -449,6 +449,34 @@ mod tests {
         let id = entry.doc.id.clone();
         outputs::checked::remember(entry);
         id
+    }
+
+    #[test]
+    fn slack_approval_uses_plain_text_for_the_exact_checked_doc() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let id = empty_doc(&state).await;
+            let entry = outputs::checked::get(&id).unwrap();
+            let secrets = outputs::send::MemorySecrets::default();
+            secrets
+                .set(
+                    outputs::send::SECRET_SLACK_WEBHOOK,
+                    "https://hooks.slack.com/services/synthetic",
+                )
+                .unwrap();
+            let proposal =
+                proposal_for(&entry, outputs::tools::TOOL_SLACK, None, &secrets).unwrap();
+            assert_eq!(
+                proposal.body,
+                render_checked(&entry, OutputFormat::PlainText)
+            );
+            assert!(!proposal.body.starts_with('#'));
+        });
     }
     fn fake_send() -> outputs::tools::ApprovedSend {
         outputs::tools::ApprovedSend {

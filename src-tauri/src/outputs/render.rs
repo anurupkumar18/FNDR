@@ -58,13 +58,43 @@ fn kind_label(kind: CitationKind) -> &'static str {
 }
 
 fn markdown_source(citation: &Citation) -> String {
-    let mut text = format!("{} `{}`", kind_label(citation.kind), citation.id);
+    let mut text = format!(
+        "{} {}",
+        kind_label(citation.kind),
+        markdown_literal(&citation.id)
+    );
     if citation.kind == CitationKind::ActivityEvent {
         if let Some(memory) = citation.memory_id.as_deref() {
-            text.push_str(&format!(", memory `{memory}`"));
+            text.push_str(&format!(", memory {}", markdown_literal(memory)));
         }
     }
     text
+}
+
+fn backtick_fence(text: &str, min: usize) -> String {
+    let mut longest = 0;
+    let mut run = 0;
+    for ch in text.chars() {
+        if ch == '`' {
+            run += 1;
+            longest = longest.max(run);
+        } else {
+            run = 0;
+        }
+    }
+    "`".repeat((longest + 1).max(min))
+}
+
+fn markdown_literal(text: &str) -> String {
+    let text = text.replace("\r\n", " ").replace(['\r', '\n'], " ");
+    if text.is_empty() {
+        return String::new();
+    }
+    let fence = backtick_fence(&text, 1);
+    let pad = !text.chars().all(|ch| ch == ' ')
+        && (text.starts_with(['`', ' ']) || text.ends_with(['`', ' ']));
+    let space = if pad { " " } else { "" };
+    format!("{fence}{space}{text}{space}{fence}")
 }
 
 fn plain_source(citation: &Citation) -> String {
@@ -112,9 +142,13 @@ pub fn render(doc: &OutputDoc, format: OutputFormat, show_citations: bool) -> St
 }
 
 fn markdown(doc: &OutputDoc, sources: &Sources, show: bool) -> String {
-    let mut out = format!("# {}\n\n_{}_\n", doc.title, date_line(doc));
+    let mut out = format!(
+        "# {}\n\n_{}_\n",
+        markdown_literal(&doc.title),
+        markdown_literal(&date_line(doc))
+    );
     for section in &doc.sections {
-        out.push_str(&format!("\n## {}\n\n", section.heading));
+        out.push_str(&format!("\n## {}\n\n", markdown_literal(&section.heading)));
         if section.lines.is_empty() {
             out.push_str(&format!("_{EMPTY_SECTION}_\n"));
         }
@@ -124,15 +158,40 @@ fn markdown(doc: &OutputDoc, sources: &Sources, show: bool) -> String {
             } else {
                 String::new()
             };
-            let text = line_text(&line.text, line.project.as_deref(), "**");
-            out.push_str(&format!(
-                "- {text}{}\n",
-                if marks.is_empty() {
-                    String::new()
+            let project = match line
+                .project
+                .as_deref()
+                .filter(|name| !line.text.starts_with(name))
+            {
+                Some(name) => format!("{}: ", markdown_literal(name)),
+                None => String::new(),
+            };
+            if line.text.contains(['\r', '\n']) {
+                let text = line.text.replace("\r\n", "\n").replace('\r', "\n");
+                let fence = backtick_fence(&text, 3);
+                if project.is_empty() {
+                    out.push_str(&format!("- {fence}\n"));
                 } else {
-                    format!(" {marks}")
+                    out.push_str(&format!("- {project}\n\n  {fence}\n"));
                 }
-            ));
+                for part in text.split_terminator('\n') {
+                    out.push_str(&format!("  {part}\n"));
+                }
+                out.push_str(&format!("  {fence}\n"));
+                if !marks.is_empty() {
+                    out.push_str(&format!("  {marks}\n"));
+                }
+            } else {
+                out.push_str(&format!(
+                    "- {project}{}{}\n",
+                    markdown_literal(&line.text),
+                    if marks.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" {marks}")
+                    }
+                ));
+            }
         }
     }
     if show && !sources.order.is_empty() {
@@ -287,12 +346,15 @@ mod tests {
     #[test]
     fn markdown_numbers_sources_and_lists_every_id() {
         let text = render(&doc(), OutputFormat::Markdown, true);
-        assert!(text.starts_with("# Standup, Oct 14\n"));
-        assert!(text.contains("## Yesterday"));
-        assert!(text.contains("- **Atlas**: Fixed the <export> job & reran it [1][2]"));
-        assert!(text.contains("- Wrote the plan [1]"));
-        assert!(text.contains("1. memory `mem-1`"));
-        assert!(text.contains("2. memory `mem-2`"));
+        assert!(text.starts_with(&format!("# {}\n", markdown_literal("Standup, Oct 14"))));
+        assert!(text.contains(&format!("## {}", markdown_literal("Yesterday"))));
+        assert!(text.contains(&format!(
+            "- `Atlas`: {} [1][2]",
+            markdown_literal("Fixed the <export> job & reran it")
+        )));
+        assert!(text.contains(&format!("- {} [1]", markdown_literal("Wrote the plan"))));
+        assert!(text.contains(&format!("1. memory {}", markdown_literal("mem-1"))));
+        assert!(text.contains(&format!("2. memory {}", markdown_literal("mem-2"))));
         assert!(text.contains("_No eligible information found for this section._"));
     }
 
@@ -338,7 +400,7 @@ mod tests {
             memory_id: None,
         }];
         let text = render(&d, OutputFormat::Markdown, true);
-        assert!(text.contains("activity event `evt-9`"));
+        assert!(text.contains(&format!("activity event {}", markdown_literal("evt-9"))));
     }
 
     #[test]
@@ -350,8 +412,51 @@ mod tests {
             memory_id: Some("mem-9".to_string()),
         }];
         let markdown = render(&d, OutputFormat::Markdown, true);
-        assert!(markdown.contains("activity event `evt-9`, memory `mem-9`"));
+        assert!(markdown.contains(&format!(
+            "activity event {}, memory {}",
+            markdown_literal("evt-9"),
+            markdown_literal("mem-9")
+        )));
         let plain = render(&d, OutputFormat::PlainText, true);
         assert!(plain.contains("activity event evt-9, memory mem-9"));
+    }
+
+    #[test]
+    fn markdown_parser_fixture() {
+        let mut d = doc();
+        d.title = "Title\n# fake".into();
+        d.sections[0].heading = "Section\n## fake".into();
+        d.sections[0].lines.truncate(1);
+        d.sections[0].lines[0].project = Some("[project](https://bad.invalid)".into());
+        d.sections[0].lines[0].text = "Observed\n\n# fake heading\n- nested item\n> fake quote\n![img](https://bad.invalid/x)\n[link](https://bad.invalid)\n<script>x</script>\n```code `nested` ```\nhttps://bad.invalid\nwww.bad.invalid\nmail@bad.invalid\n<https://bad.invalid>\n&amp; & < >\r\nlast".into();
+        d.sections[0].lines[0].citations = vec![Citation::memory("id`<x>")];
+        println!(
+            "MARKDOWN_FIXTURE={}",
+            serde_json::to_string(&render(&d, OutputFormat::Markdown, true)).unwrap()
+        );
+        d.sections[0].lines[0].project = None;
+        d.sections[0].lines[0].text = "First\n\n".into();
+        println!(
+            "MARKDOWN_TRAILING_FIXTURE={}",
+            serde_json::to_string(&render(&d, OutputFormat::Markdown, true)).unwrap()
+        );
+        d.title = " ".into();
+        d.sections[0].heading = "```".into();
+        d.sections[0].lines[0].text = "`only`".into();
+        println!(
+            "MARKDOWN_SCALAR_FIXTURE={}",
+            serde_json::to_string(&render(&d, OutputFormat::Markdown, true)).unwrap()
+        );
+    }
+
+    #[test]
+    fn inline_literals_choose_safe_delimiters_and_keep_padding() {
+        assert_eq!(markdown_literal("plain"), "`plain`");
+        assert_eq!(markdown_literal("`edge`"), "`` `edge` ``");
+        assert_eq!(markdown_literal(" lead "), "`  lead  `");
+        assert_eq!(markdown_literal("a\r\nb"), "`a b`");
+        assert_eq!(markdown_literal(""), "");
+        assert_eq!(markdown_literal(" "), "` `");
+        assert_eq!(markdown_literal("```"), "```` ``` ````");
     }
 }
