@@ -3,6 +3,9 @@ const name = document.querySelector("#person-name");
 const work = document.querySelector("#person-work");
 const portrait = dialog.querySelector(".team-dialog-front img");
 const dialogCard = dialog.querySelector(".team-dialog-card");
+const bioPanel = dialog.querySelector(".team-bio");
+const bioContent = dialog.querySelector("#person-bio");
+const bioTitle = dialog.querySelector("#person-bio-title");
 const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
 
 document.querySelectorAll("[data-person]").forEach((card) => {
@@ -14,7 +17,17 @@ document.querySelectorAll("[data-person]").forEach((card) => {
     for (const kind of ["linkedin", "github", "email"]) {
       dialog.querySelector(`[data-contact="${kind}"]`).href = kind === "email" ? `mailto:${card.dataset.email}` : card.dataset[kind];
     }
+    const bioTemplate = card.dataset.bio ? document.getElementById(`bio-${card.dataset.bio}`) : null;
+    bioContent.replaceChildren();
+    bioPanel.hidden = !bioTemplate;
+    dialog.classList.toggle("has-bio", Boolean(bioTemplate));
+    if (bioTemplate) {
+      bioContent.append(bioTemplate.content.cloneNode(true));
+      bioTitle.textContent = `About ${card.dataset.person.split(" ")[0]}`;
+    }
     dialog.showModal();
+    dialog.scrollTop = 0;
+    bioPanel.scrollTop = 0;
     if (!reducedMotion.matches) {
       const target = dialogCard.getBoundingClientRect();
       const x = origin.left + origin.width / 2 - (target.left + target.width / 2);

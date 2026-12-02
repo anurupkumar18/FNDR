@@ -44,7 +44,7 @@ jobs:
       - name: Stage static site
         run: |
           mkdir -p _site
-          cp website/index.html website/team.html website/tutorials.html website/team.js website/tutorial.js website/styles.css website/release.js website/experience.js website/favicon.svg website/.nojekyll _site/
+          cp website/index.html website/team.html website/tutorials.html website/team.js website/tutorial.js website/styles.css website/team-bios.css website/release.js website/experience.js website/favicon.svg website/.nojekyll _site/
           cp -R website/images _site/images
           npx vite build --config website/vite.demo.config.ts --outDir _site/demo
 
@@ -54,6 +54,7 @@ jobs:
           server=$!
           trap 'kill "$server"' EXIT
           node website/tests/tutorial-browser-check.mjs
+          FNDR_SITE_URL=http://127.0.0.1:5195/team.html node website/tests/team-browser-check.mjs
 
       - name: Configure Pages
         uses: actions/configure-pages@v5

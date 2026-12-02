@@ -1,0 +1,27 @@
+.team-dialog { height: auto; max-height: calc(100dvh - 36px); overflow: auto; scrollbar-width: thin; }
+.team-dialog::backdrop { background: #000e; animation: none; }
+.team-profile-layout { display: grid; grid-template-columns: minmax(0, 1fr); }
+.team-dialog-card { height: 510px; max-height: calc(100dvh - 36px); min-height: 440px; }
+.team-dialog.has-bio { width: min(1040px, calc(100vw - 36px)); }
+.has-bio .team-profile-layout { grid-template-columns: 350px minmax(0, 1fr); gap: clamp(24px, 4vw, 56px); align-items: start; }
+.team-bio { color: var(--paper); padding: 16px 16px 24px 0; max-height: calc(100dvh - 36px); overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; }
+.team-bio h3 { color: var(--lilac); font-family: var(--display); font-size: clamp(32px, 4vw, 46px); font-weight: 400; letter-spacing: -.035em; margin: 0 0 24px; }
+.team-bio p { margin: 0 0 20px; font-size: 15px; line-height: 1.75; }
+.team-bio p:last-child { margin-bottom: 0; }
+.team-bio a { color: var(--lilac); display: inline-flex; align-items: center; min-height: 44px; }
+.team-dialog[open] .team-bio:not([hidden]) { animation: team-bio-reveal 700ms 450ms var(--ease) both; }
+.team-dialog-back :focus-visible { outline-color: var(--plum); outline-offset: 2px; }
+@keyframes team-bio-reveal {
+  from { opacity: 0; filter: blur(12px); transform: translateY(12px); }
+  to { opacity: 1; filter: blur(0); transform: translateY(0); }
+}
+@media (max-width: 680px) {
+  .has-bio .team-profile-layout { grid-template-columns: minmax(0, 1fr); gap: 28px; }
+  .team-dialog-card { height: 460px; }
+  .team-bio { padding: 0 18px 24px; max-height: none; overflow: visible; }
+  .team-bio h3 { margin-bottom: 18px; }
+  .team-bio p { font-size: 14px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .team-dialog[open] .team-bio:not([hidden]) { animation: none; }
+}
