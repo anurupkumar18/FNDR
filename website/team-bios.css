@@ -1,5 +1,11 @@
 .team-dialog { position: fixed; inset: 0; margin: auto; height: fit-content; max-height: calc(100dvh - 36px); overflow: auto; scrollbar-width: thin; }
 .team-dialog::backdrop { background: #000e; animation: none; }
+.team-dialog.is-closing::backdrop { animation: team-backdrop-exit 450ms ease-out forwards; }
+.team-dialog.is-closing { overflow: visible; }
+@keyframes team-backdrop-exit {
+  from { background: #000e; backdrop-filter: blur(10px); }
+  to { background: #0000; backdrop-filter: blur(0); }
+}
 .team-profile-layout { display: grid; grid-template-columns: minmax(0, 1fr); }
 .team-dialog-card { height: 510px; max-height: calc(100dvh - 36px); min-height: 440px; }
 .team-dialog.has-bio { width: min(1040px, calc(100vw - 36px)); }
