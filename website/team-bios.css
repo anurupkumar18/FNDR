@@ -1,9 +1,9 @@
-.team-dialog { height: auto; max-height: calc(100dvh - 36px); overflow: auto; scrollbar-width: thin; }
+.team-dialog { position: fixed; inset: 0; margin: auto; height: fit-content; max-height: calc(100dvh - 36px); overflow: auto; scrollbar-width: thin; }
 .team-dialog::backdrop { background: #000e; animation: none; }
 .team-profile-layout { display: grid; grid-template-columns: minmax(0, 1fr); }
 .team-dialog-card { height: 510px; max-height: calc(100dvh - 36px); min-height: 440px; }
 .team-dialog.has-bio { width: min(1040px, calc(100vw - 36px)); }
-.has-bio .team-profile-layout { grid-template-columns: 350px minmax(0, 1fr); gap: clamp(24px, 4vw, 56px); align-items: start; }
+.has-bio .team-profile-layout { grid-template-columns: 350px minmax(0, 1fr); gap: clamp(24px, 4vw, 56px); align-items: center; }
 .team-bio { color: var(--paper); padding: 16px 16px 24px 0; max-height: calc(100dvh - 36px); overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; }
 .team-bio h3 { color: var(--lilac); font-family: var(--display); font-size: clamp(32px, 4vw, 46px); font-weight: 400; letter-spacing: -.035em; margin: 0 0 24px; }
 .team-bio p { margin: 0 0 20px; font-size: 15px; line-height: 1.75; }
