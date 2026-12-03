@@ -8,6 +8,7 @@
     <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self'; style-src 'self'; base-uri 'none'; form-action 'none'">
     <link rel="icon" href="favicon.svg" type="image/svg+xml">
     <link rel="stylesheet" href="styles.css">
+    <link rel="stylesheet" href="team-bios.css">
     <title>Team | FNDR</title>
   </head>
   <body>
@@ -23,13 +24,14 @@
         <div class="card-back pattern-orange team-pattern-one" aria-hidden="true"><span>⌘</span><small>FNDR / a thread worth keeping</small></div>
         <div class="card-back pattern-lilac team-pattern-two" aria-hidden="true"><span>✳</span><small>Something comes back.</small></div>
         <figure class="team-photo group"><img src="images/team.jpg" alt="The FNDR team together on a staircase"></figure>
-        <button class="team-photo portrait one" data-person="Anurup Kumar" data-work="Co-founder. Led work on the Vault, search, retrieval and evaluation." data-linkedin="https://www.linkedin.com/in/anurupkumar" data-github="https://github.com/anurupkumar18" data-email="81anurup@gmail.com"><img src="images/portrait-1.jpg" alt=""><span>Anurup Kumar</span></button>
-        <button class="team-photo portrait two" data-person="Minh Le" data-work="Worked on reopening sources, embeddings and memory chunking." data-linkedin="https://www.linkedin.com/in/minhle7802" data-github="https://github.com/anonymousminh" data-email="anhminh7802@gmail.com"><img src="images/portrait-2.jpg" alt=""><span>Minh Le</span></button>
-        <button class="team-photo portrait three" data-person="Felipe Marin" data-work="Worked on voice, onboarding, product polish and tests." data-linkedin="https://www.linkedin.com/in/wilson-felipe-marin" data-github="https://github.com/felipemarin-16" data-email="felipe.marin.1697@gmail.com"><img src="images/portrait-3.jpg" alt=""><span>Felipe Marin</span></button>
-        <button class="team-photo portrait four" data-person="Kunj Rathod" data-work="Founder and team lead. Created the idea for FNDR and worked on the command surface, Screen Guide, skills and local models." data-linkedin="https://www.linkedin.com/in/rathodkunj" data-github="https://github.com/rathodkunj2005" data-email="kunj.rathod@utah.edu"><img src="images/portrait-4.jpg" alt=""><span>Kunj Rathod</span></button>
+        <button class="team-photo portrait one" data-person="Anurup Kumar" data-bio="anurup" data-work="Co-founder. Led work on the Vault, search, retrieval and evaluation." data-linkedin="https://www.linkedin.com/in/anurupkumar/" data-github="https://github.com/anurupkumar18" data-email="81anurup@gmail.com"><img src="images/portrait-1.jpg" alt=""><span>Anurup Kumar</span></button>
+        <button class="team-photo portrait two" data-person="Minh Le" data-bio="minh" data-work="Worked on reopening sources, embeddings and memory chunking." data-linkedin="https://www.linkedin.com/in/minhle7802/" data-github="https://github.com/anonymousminh" data-email="anhminh7802@gmail.com"><img src="images/portrait-2.jpg" alt=""><span>Minh Le</span></button>
+        <button class="team-photo portrait three" data-person="Felipe Marin" data-bio="felipe" data-work="Worked on voice, onboarding, product polish and tests." data-linkedin="https://linkedin.com/in/wilson-felipe-marin" data-github="https://github.com/felipemarin-16" data-email="felipe.marin.1697@gmail.com"><img src="images/portrait-3.jpg" alt=""><span>Felipe Marin</span></button>
+        <button class="team-photo portrait four" data-person="Kunj Rathod" data-bio="kunj" data-work="Founder and team lead. Created the idea for FNDR and worked on the command surface, Screen Guide, skills and local models." data-linkedin="https://www.linkedin.com/in/rathodkunj" data-github="https://github.com/rathodkunj2005" data-email="kunj.rathod@utah.edu"><img src="images/portrait-4.jpg" alt=""><span>Kunj Rathod</span></button>
       </div>
     </main>
     <dialog class="team-dialog" aria-labelledby="person-name" aria-describedby="person-work">
+      <div class="team-profile-layout">
       <div class="team-dialog-card">
         <div class="team-dialog-front" aria-hidden="true"><img alt=""></div>
         <div class="team-dialog-back">
@@ -41,7 +43,35 @@
           <span class="team-dialog-foot">FNDR / the people behind it</span>
         </div>
       </div>
+      <section class="team-bio" aria-labelledby="person-bio-title" hidden tabindex="0">
+        <h3 id="person-bio-title">A little more about me</h3>
+        <div id="person-bio"></div>
+      </section>
+      </div>
     </dialog>
+    <template id="bio-anurup">
+      <p>Anurup Kumar is an Artificial Intelligence Engineer II at Zions Bancorporation’s Innovation Lab, architecting production-grade generative AI systems spanning enterprise RAG, agentic orchestration, and LLM infrastructure. His work focuses on engineering scalable, cloud-native AI architectures with advanced retrieval pipelines, automated evaluation frameworks, and secure autonomous workflows within highly regulated financial environments.</p>
+      <p>Anurup&#x27;s technical interests lie at the intersection of applied AI research and systems engineering, particularly autonomous multi-agent systems, long-context reasoning, semantic memory architectures, and distributed AI infrastructure. He is passionate about pushing the boundaries of LLM capabilities, exploring emerging AI paradigms, and transforming experimental breakthroughs into intelligent, real-world software systems.</p>
+      <p>Outside of work and academics, Anurup is usually planning the next trip, trying new recipes or lifting weights. He spends his weekends in national parks and different cities around the world chasing sunrise and sunset with camera in hand.</p>
+    </template>
+    <template id="bio-minh">
+      <p>Minh is a senior at the University of Utah with a B.S. in Mathematics and Computer Science. For his capstone project, FNDR, he is building a local-first macOS memory system in Rust. It features persistent vector search, hybrid retrieval, and a reopen subsystem that returns users to the exact page, PDF, or passage they were working on.</p>
+      <p>Minh's technical interests lie at the intersection of applied AI and systems engineering, particularly local-first software, AI agents, and data infrastructure. He is passionate about exploring different use cases for AI and researching new ideas for building reliable software and systems.</p>
+      <p>Outside of work and academics, Minh is usually playing pick-up soccer with friends, working out, and watching interesting Netflix series.</p>
+      <p><a href="https://minhanhle.vercel.app">Explore Minh's portfolio ↗</a></p>
+    </template>
+    <template id="bio-felipe">
+      <p>I&#x27;m a senior at the University of Utah&#x27;s John &amp; Marcia Price College of Engineering. I&#x27;m completing a Bachelor of Science in Computer Science with a minor in Management and expect to graduate in December 2026. I focus on machine learning and AI systems, with coursework in Machine Learning, Artificial Intelligence, and Managing Data for &amp; with ML.</p>
+      <p>For my capstone, I’m helping build FNDR, a privacy first, local first macOS memory assistant. Built with Rust, Tauri, React, and TypeScript, it processes screen context on-device and uses local embeddings for semantic search, keeping core capture, storage, and retrieval on the Mac. My other projects include ConnectRole, an AI-powered mock-interview platform with real-time voice coaching, and a sustainability analysis of more than 600,000 Intel device records.</p>
+      <p>This past summer, I was a Software Engineer Intern at Be Free Group Co, where I worked on agentic AI workflows. I designed how AI coding agents scope their tasks and built validation gates so their code meets production standards. In spring 2027, I&#x27;ll begin a Software Engineer internship at FamilySearch.</p>
+      <p>I&#x27;m most interested in on-device AI, LLM applications, and tools that respect user privacy. Outside of class, I enjoy reading, playing video games, trying new food, and traveling.</p>
+    </template>
+    <template id="bio-kunj">
+      <p>I’m Kunj Rathod, a Computer Science senior at the University of Utah and an AI engineer and researcher. My work connects production software with research into how AI systems retrieve information, reason, and remember. My experience includes distributed data systems for Microsoft Fabric and a clinical AI platform at University of Utah Health, built with React, TypeScript, and AWS Bedrock.</p>
+      <p>As FNDR’s founder and team lead, I’m building a privacy-first macOS memory assistant with Rust, Tauri, React, and TypeScript. My contributions include screen-aware assistance, agentic computer use, and local file search, bringing useful AI into everyday workflows while keeping core memory on the Mac.</p>
+      <p>My research includes Video Mind Palace, which explores memory for embodied agents and reduces long-horizon question-answering inference time by 31–57%. I’ve also worked on retrieval systems for legal documents and biomedical knowledge graphs. I’m especially interested in long-horizon agents, semantic memory, model interpretability, and turning research ideas into software people can use.</p>
+      <p><a href="https://www.kunjrathod.com/">Explore my work at kunjrathod.com ↗</a></p>
+    </template>
     <footer class="site-footer"><div><a class="brand" href="index.html" aria-label="FNDR home"><span class="brand-mark" aria-hidden="true">⌘</span>FNDR</a><p>Good things are worth finding again.</p></div><div class="footer-links"><a href="index.html">Home</a><a href="https://github.com/anurupkumar18/FNDR">Source on GitHub</a></div><span class="footer-wordmark" aria-hidden="true">FNDR</span></footer>
     <script src="team.js" defer></script>
   </body>
