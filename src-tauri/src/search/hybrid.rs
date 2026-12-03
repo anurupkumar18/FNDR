@@ -1429,6 +1429,11 @@ fn bm25_like_score(
     score
 }
 
+/// Share of the query's content words a memory's title, text and snippet hold.
+pub(crate) fn query_term_coverage(profile: &QueryProfile, result: &SearchResult) -> f32 {
+    term_coverage(profile, &merged_candidate_text(result))
+}
+
 fn term_coverage(profile: &QueryProfile, text: &str) -> f32 {
     if profile.primary_terms.is_empty() {
         return 0.0;

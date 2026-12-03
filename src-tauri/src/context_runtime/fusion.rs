@@ -90,6 +90,7 @@ pub fn fuse(plan: &QueryPlan, hits: Vec<RouteHits>, weights: &FusionWeights) -> 
     let mut agg: HashMap<String, Agg> = HashMap::new();
     let query_words = words_of(&plan.raw);
     let literals = literals_of(&plan.raw);
+    let profile = crate::search::QueryProfile::from_query(&plan.raw);
 
     for route_hits in &hits {
         let weight = weight_for(weights, route_hits.route);
@@ -112,7 +113,7 @@ pub fn fuse(plan: &QueryPlan, hits: Vec<RouteHits>, weights: &FusionWeights) -> 
                     }
                 }
             }
-            entry.coverage = entry.coverage.max(coverage_from_hit(hit));
+            entry.coverage = entry.coverage.max(coverage_from_hit(&profile, hit));
             if let Some(result) = hit
                 .signals
                 .search_result
@@ -249,11 +250,22 @@ fn weight_for(weights: &FusionWeights, route: Route) -> f32 {
     }
 }
 
-fn coverage_from_hit(hit: &crate::context_runtime::retrieval_routes::RouteHit) -> f32 {
+/// How well a memory covers the question: the share of the query's content
+/// words it holds, or its stored anchor coverage when that is higher. The
+/// verifier gates on this, so a memory that names what was asked about (a
+/// Preview of "Track electives 2026.pdf" for "electives track i can choose")
+/// counts even when its fused score is low, as vector-only scores are.
+fn coverage_from_hit(
+    profile: &crate::search::QueryProfile,
+    hit: &crate::context_runtime::retrieval_routes::RouteHit,
+) -> f32 {
     hit.signals
         .search_result
         .as_ref()
-        .map(|sr| sr.anchor_coverage_score)
+        .map(|sr| {
+            sr.anchor_coverage_score
+                .max(crate::search::query_term_coverage(profile, sr))
+        })
         .unwrap_or(0.0)
 }
 
@@ -378,6 +390,63 @@ mod tests {
             },
             graph_path: None,
         }
+    }
+
+    fn titled_hit(memory_id: &str, score: f32, title: &str) -> RouteHit {
+        let search_result = crate::storage::SearchResult {
+            id: memory_id.to_string(),
+            score,
+            window_title: title.to_string(),
+            ..Default::default()
+        };
+        RouteHit {
+            memory_id: memory_id.to_string(),
+            score,
+            signals: RouteSignals {
+                branch: RouteBranch::Semantic,
+                confidence: score,
+                search_result: Some(search_result),
+            },
+            graph_path: None,
+        }
+    }
+
+    #[test]
+    fn a_memory_naming_the_question_passes_the_verifier_on_a_weak_vector_score() {
+        let mut plan = dummy_plan();
+        plan.raw = "electives track i can choose".to_string();
+        let routes = vec![RouteHits {
+            route: Route::Vector,
+            hits: vec![
+                titled_hit("preview", 0.22, "Track electives 2026.pdf - 1 page"),
+                titled_hit("form", 0.21, "Track Certificates form"),
+                titled_hit("unrelated", 0.23, "Inbox - Outlook"),
+            ],
+            elapsed_ms: 0,
+        }];
+        let fused = fuse(&plan, routes, &FusionWeights::default());
+        let coverage = |id: &str| {
+            fused
+                .iter()
+                .find(|hit| hit.memory_id == id)
+                .map(|hit| hit.signals.coverage)
+                .unwrap()
+        };
+        assert!(coverage("preview") >= 0.5, "{}", coverage("preview"));
+        assert!(coverage("form") > 0.0, "{}", coverage("form"));
+        assert_eq!(coverage("unrelated"), 0.0);
+        let outcome = crate::context_runtime::verifier::verify(
+            &plan,
+            &fused,
+            &crate::context_runtime::context_pack::EvidencePack::default(),
+        );
+        assert!(
+            !matches!(
+                outcome,
+                crate::context_runtime::context_pack::VerifyOutcome::NotEnoughEvidence { .. }
+            ),
+            "{outcome:?}"
+        );
     }
 
     fn dummy_plan() -> QueryPlan {
