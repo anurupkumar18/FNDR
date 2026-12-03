@@ -48,6 +48,16 @@ pub const HIT_RECT_OUTSET: f64 = 6.0;
 /// The auxiliary-area arithmetic can come up implausibly small on odd display
 /// configurations; floor it.
 const MINIMUM_NOTCH_WIDTH: f64 = 200.0;
+/// A cutout narrower than this is a Dynamic-Island-style camera island, not a
+/// notch: the Mac17,13 MacBook Pro reads 70 pt, a notched one about 185 pt.
+const ISLAND_MAX_WIDTH: f64 = 120.0;
+/// Narrower than any real camera island, so still an odd-configuration read.
+const ISLAND_MIN_WIDTH: f64 = 40.0;
+/// The island floats inside the menu-bar band. AppKit reports only the band, so
+/// these are measured from a screenshot of a Mac17,13 (47.5 pt band, island
+/// 9 pt from the top edge and 1.5 pt from the bottom of the band).
+pub const ISLAND_TOP_GAP: f64 = 9.0;
+const ISLAND_BOTTOM_GAP: f64 = 1.5;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(16);
 /// Ticks between re-reading the window origin — it only moves when the display
@@ -85,6 +95,11 @@ pub struct NotchHudGeometry {
     /// False on displays without a camera housing — the panel wears the pill
     /// silhouette there instead, detached from the edge.
     pub is_physical_notch: bool,
+    /// The camera sits in a detached island rather than a notch, so the panel
+    /// grows out of the island the way an iPhone's Dynamic Island does.
+    pub is_island: bool,
+    /// Distance from the screen's top edge to the top of the closed shape.
+    pub top_gap: f64,
     pub window_width: f64,
     pub window_height: f64,
     pub screen_width: f64,
@@ -94,7 +109,7 @@ pub struct NotchHudGeometry {
 pub fn notch_hud_window_size() -> (f64, f64) {
     (
         PANEL_MAX_WIDTH + SHADOW_PADDING * 2.0 + HOVER_BUMP,
-        PANEL_MAX_HEIGHT + SHADOW_PADDING + HOVER_BUMP + PILL_TOP_GAP,
+        PANEL_MAX_HEIGHT + SHADOW_PADDING + HOVER_BUMP + PILL_TOP_GAP.max(ISLAND_TOP_GAP),
     )
 }
 
@@ -104,6 +119,8 @@ fn pill_geometry(screen_width: f64, screen_height: f64) -> NotchHudGeometry {
         closed_width: PILL_CLOSED_WIDTH,
         closed_height: PILL_CLOSED_HEIGHT,
         is_physical_notch: false,
+        is_island: false,
+        top_gap: PILL_TOP_GAP,
         window_width,
         window_height,
         screen_width,
@@ -113,7 +130,49 @@ fn pill_geometry(screen_width: f64, screen_height: f64) -> NotchHudGeometry {
 
 /// Width of the cutout, derived from the menu-bar areas flanking it.
 fn physical_notch_width(screen_width: f64, left_aux: f64, right_aux: f64) -> f64 {
-    (screen_width - left_aux - right_aux).max(MINIMUM_NOTCH_WIDTH)
+    let width = screen_width - left_aux - right_aux;
+    if is_island_width(width) {
+        width
+    } else {
+        width.max(MINIMUM_NOTCH_WIDTH)
+    }
+}
+
+fn is_island_width(width: f64) -> bool {
+    (ISLAND_MIN_WIDTH..ISLAND_MAX_WIDTH).contains(&width)
+}
+
+/// The physical cutout as the panel's resting shape: a notch spans the whole
+/// menu-bar band, an island floats inside it.
+fn physical_geometry(
+    screen_width: f64,
+    screen_height: f64,
+    inset_top: f64,
+    left_aux: f64,
+    right_aux: f64,
+) -> NotchHudGeometry {
+    let (window_width, window_height) = notch_hud_window_size();
+    let closed_width = physical_notch_width(screen_width, left_aux, right_aux);
+    let is_island = is_island_width(closed_width);
+    let (closed_height, top_gap) = if is_island {
+        (
+            inset_top - ISLAND_TOP_GAP - ISLAND_BOTTOM_GAP,
+            ISLAND_TOP_GAP,
+        )
+    } else {
+        (inset_top, 0.0)
+    };
+    NotchHudGeometry {
+        closed_width,
+        closed_height,
+        is_physical_notch: true,
+        is_island,
+        top_gap,
+        window_width,
+        window_height,
+        screen_width,
+        screen_height,
+    }
 }
 
 /// Centered horizontally, flush with the top edge. Physical pixels, matching
@@ -162,16 +221,13 @@ fn read_geometry_on_main_thread() -> Option<NotchHudGeometry> {
 
     let left_aux = unsafe { screen.auxiliaryTopLeftArea() }.size.width;
     let right_aux = unsafe { screen.auxiliaryTopRightArea() }.size.width;
-    let (window_width, window_height) = notch_hud_window_size();
-    Some(NotchHudGeometry {
-        closed_width: physical_notch_width(screen_width, left_aux, right_aux),
-        closed_height: inset_top,
-        is_physical_notch: true,
-        window_width,
-        window_height,
+    Some(physical_geometry(
         screen_width,
         screen_height,
-    })
+        inset_top,
+        left_aux,
+        right_aux,
+    ))
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -627,9 +683,25 @@ mod tests {
 
     #[test]
     fn notch_width_falls_back_when_auxiliary_areas_read_small() {
-        assert_eq!(physical_notch_width(1512.0, 700.0, 712.0), 200.0);
+        assert_eq!(physical_notch_width(1512.0, 740.0, 752.0), 200.0);
         assert_eq!(physical_notch_width(1512.0, 656.0, 656.0), 200.0);
         assert_eq!(physical_notch_width(1512.0, 600.0, 600.0), 312.0);
+    }
+
+    #[test]
+    fn a_narrow_cutout_is_an_island_floating_in_the_menu_bar() {
+        // Mac17,13 at "More Space": 1800 pt wide, 47.5 pt band, 70 pt island.
+        let island = physical_geometry(1800.0, 1169.0, 47.5, 865.0, 865.0);
+        assert!(island.is_physical_notch);
+        assert!(island.is_island);
+        assert_eq!(island.closed_width, 70.0);
+        assert_eq!(island.closed_height, 37.0);
+        assert_eq!(island.top_gap, ISLAND_TOP_GAP);
+
+        let notch = physical_geometry(1512.0, 982.0, 38.0, 656.0, 656.0);
+        assert!(!notch.is_island);
+        assert_eq!(notch.closed_height, 38.0);
+        assert_eq!(notch.top_gap, 0.0);
     }
 
     #[test]
@@ -644,6 +716,6 @@ mod tests {
     fn window_envelope_clears_the_largest_panel_plus_its_shadow() {
         let (width, height) = notch_hud_window_size();
         assert!(width >= PANEL_MAX_WIDTH + SHADOW_PADDING * 2.0);
-        assert!(height >= PANEL_MAX_HEIGHT + SHADOW_PADDING);
+        assert!(height >= PANEL_MAX_HEIGHT + SHADOW_PADDING + ISLAND_TOP_GAP);
     }
 }

@@ -44,7 +44,6 @@ export const baseline = {
         "setAutofillSettings",
         "setRetentionDays",
         "startMcpServer",
-        "stopMcpServer",
-        "toggleNotchHud"
+        "stopMcpServer"
     ],
 };

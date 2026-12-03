@@ -771,7 +771,6 @@ fn main() {
 
             // Pre-create the full-screen, click-through Screen Guide overlay
             // before shortcuts can make it visible.
-            ipc::commands::create_screen_guide_notch_companion(app.handle());
             ipc::commands::create_screen_guide_overlay_window(app.handle());
 
             // The command bar (Alt+Space): memory search, and a request to do
@@ -1106,6 +1105,7 @@ fn main() {
             ipc::commands::dismiss_autofill,
             // Omnibar
             ipc::commands::dismiss_omnibar,
+            ipc::commands::open_omnibar,
             ipc::commands::omnibar_open_memory,
             // Notch HUD
             ipc::commands::get_notch_hud_geometry,

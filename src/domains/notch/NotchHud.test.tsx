@@ -84,6 +84,8 @@ const geometry = {
     closed_width: 220,
     closed_height: 38,
     is_physical_notch: true,
+    is_island: false,
+    top_gap: 0,
     window_width: 622,
     window_height: 440,
     screen_width: 1512,
@@ -439,6 +441,7 @@ describe("NotchHud", () => {
             is_physical_notch: false,
             closed_width: 132,
             closed_height: 28,
+            top_gap: 6,
         });
         render(<NotchHud />);
         await waitFor(() => expect(ipcMocks.setNotchHudHitRect).toHaveBeenCalled());
@@ -447,6 +450,27 @@ describe("NotchHud", () => {
             // The pill is detached from the screen edge; the notch never is.
             expect(calls[calls.length - 1][0].y).toBe(6);
         });
+    });
+
+    it("grows out of a camera island and keeps the camera's column clear", async () => {
+        ipcMocks.getNotchHudGeometry.mockResolvedValue({
+            ...geometry,
+            is_island: true,
+            closed_width: 70,
+            closed_height: 37,
+            top_gap: 9,
+        });
+        render(<NotchHud />);
+        await waitFor(() => {
+            const calls = ipcMocks.setNotchHudHitRect.mock.calls;
+            // Detached like the hardware island, not flush with the edge.
+            expect(calls[calls.length - 1]?.[0].y).toBe(9);
+        });
+        const bar = document.querySelector(".notch-open .notch-island-bar") as HTMLElement;
+        expect(bar).not.toBeNull();
+        // Camera width plus clearance either side, between the two flanks.
+        expect(bar.style.gridTemplateColumns).toBe("1fr 94px 1fr");
+        expect(bar.style.height).toBe("37px");
     });
 
     describe("Do mode: spoken computer use", () => {

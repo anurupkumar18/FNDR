@@ -27,6 +27,7 @@ import {
     bottomRadiusFor,
     fallbackGeometry,
     flareAllowance,
+    islandKeepOut,
     notchMetrics,
     stageSpring,
     styleFor,
@@ -196,12 +197,13 @@ export function NotchHud() {
         };
     }, [stage]);
 
-    const style = styleFor(geometry.is_physical_notch);
+    const style = styleFor(geometry.is_physical_notch, geometry.is_island);
+    const island = style === "island";
     const closedSize = useMemo(
         () => ({ width: geometry.closed_width, height: geometry.closed_height }),
         [geometry.closed_width, geometry.closed_height]
     );
-    const topOffset = style === "pill" ? notchMetrics.pillTopGap : 0;
+    const topOffset = style === "notch" ? 0 : geometry.top_gap;
     const conversing = turns.length > 0;
     // MARK: - Target silhouette
 
@@ -210,7 +212,8 @@ export function NotchHud() {
         const topRadius = topRadiusFor(stage, style, closedSize.height);
         const bottomRadius = bottomRadiusFor(stage, style, closedSize.height);
         // Hover grows the panel a touch; the open panel is already at its size.
-        const bump = hovering && stage !== "open" ? notchMetrics.hoverBump : 0;
+        // The island keeps the hardware's height while it peeks, so it skips it.
+        const bump = hovering && stage !== "open" && style !== "island" ? notchMetrics.hoverBump : 0;
         return {
             width: body.width + flareAllowance(topRadius, style) + bump,
             height: body.height + bump,
@@ -717,7 +720,7 @@ export function NotchHud() {
                     {/* Content dissolves as the silhouette collapses instead of
                         being abruptly clipped by it. */}
                     <motion.div
-                        className="notch-peek"
+                        className={island ? "notch-peek is-island" : "notch-peek"}
                         aria-hidden={stage !== "peek"}
                         animate={{
                             opacity: stage === "peek" ? 1 : 0,
@@ -726,9 +729,26 @@ export function NotchHud() {
                         }}
                         transition={{ duration: 0.2 }}
                     >
-                        <span className="notch-mark" aria-hidden="true" />
-                        <span className="notch-peek-label">Ask FNDR</span>
-                        <span className="notch-peek-hint">click</span>
+                        {island ? (
+                            // Compact island: a glyph either side of the camera.
+                            <div
+                                className="notch-island-row"
+                                style={{
+                                    gridTemplateColumns: `1fr ${closedSize.width}px 1fr`,
+                                    width: closedSize.width + notchMetrics.islandPeekFlankWidth * 2,
+                                }}
+                            >
+                                <span className="notch-mark" aria-hidden="true" />
+                                <span />
+                                <span className="notch-peek-label">FNDR</span>
+                            </div>
+                        ) : (
+                            <>
+                                <span className="notch-mark" aria-hidden="true" />
+                                <span className="notch-peek-label">Ask FNDR</span>
+                                <span className="notch-peek-hint">click</span>
+                            </>
+                        )}
                     </motion.div>
 
                     <motion.div
@@ -736,8 +756,12 @@ export function NotchHud() {
                         aria-hidden={stage !== "open"}
                         style={{
                             width: notchMetrics.openWidth,
-                            paddingLeft: notchMetrics.openContentInset + target.topRadius,
-                            paddingRight: notchMetrics.openContentInset + target.topRadius,
+                            paddingLeft: island
+                                ? notchMetrics.islandContentInset
+                                : notchMetrics.openContentInset + target.topRadius,
+                            paddingRight: island
+                                ? notchMetrics.islandContentInset
+                                : notchMetrics.openContentInset + target.topRadius,
                             pointerEvents: stage === "open" ? "auto" : "none",
                         }}
                         animate={{
@@ -747,8 +771,46 @@ export function NotchHud() {
                         }}
                         transition={{ duration: 0.22 }}
                     >
-                        <div ref={contentRef} className="notch-content">
-                            {operateEnabled ? (
+                        <div
+                            ref={contentRef}
+                            className="notch-content"
+                            style={island ? { paddingBottom: notchMetrics.islandContentBottomPadding } : undefined}
+                        >
+                            {island ? (
+                                // The camera sits in the middle of this row, so
+                                // nothing is drawn under it; the controls flank it.
+                                <div
+                                    className="notch-island-row notch-island-bar"
+                                    style={{
+                                        gridTemplateColumns: `1fr ${islandKeepOut(closedSize.width)}px 1fr`,
+                                        height: closedSize.height,
+                                    }}
+                                >
+                                    {operateEnabled ? (
+                                        <SegmentedControl
+                                            className="notch-mode-toggle"
+                                            ariaLabel="Notch mode"
+                                            value={mode}
+                                            onChange={setMode}
+                                            options={[
+                                                { value: "ask", label: "Ask" },
+                                                { value: "do", label: "Do" },
+                                            ]}
+                                        />
+                                    ) : (
+                                        <span className="notch-island-title">Ask FNDR</span>
+                                    )}
+                                    <span />
+                                    <span className="notch-island-status">
+                                        <span
+                                            className={busy ? "notch-mark notch-mark-busy" : "notch-mark"}
+                                            aria-hidden="true"
+                                        />
+                                        FNDR
+                                    </span>
+                                </div>
+                            ) : null}
+                            {operateEnabled && !island ? (
                                 <SegmentedControl
                                     className="notch-mode-toggle"
                                     ariaLabel="Notch mode"

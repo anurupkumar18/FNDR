@@ -8,8 +8,10 @@ import { motionTokens } from "@/shared/motion";
 import {
     MemoryCard,
     deleteMemory,
+    openOmnibar,
     pauseCapture,
     resumeCapture,
+    toggleNotchHud,
 } from "@/shared/ipc/tauri";
 import { Icon, type IconName } from "@/shared/components/atoms";
 import "./CommandPalette.css";
@@ -31,6 +33,8 @@ interface Command {
     memoryOnly?: boolean;
     // Shown only when no query is active
     globalOnly?: boolean;
+    /** The global shortcut that does the same thing outside the palette. */
+    shortcut?: string;
     run: (ctx: CommandContext) => void | Promise<void>;
 }
 
@@ -41,6 +45,8 @@ const COMMAND_ICONS: Partial<Record<string, IconName>> = {
     wrapped: "calendar",
     "hermes-agent": "bot",
     "screen-guide": "pointer",
+    "notch-do": "zap",
+    "find-files": "hard-drive",
     "memory-cards": "archive",
     "knowledge-graph": "network",
     "daily-outputs": "file-text",
@@ -95,6 +101,8 @@ export type PanelKey =
 export const DEMO_COMMAND_IDS = [
     "go-home",
     "ask-fndr",
+    "notch-do",
+    "find-files",
     "memory-cards",
     "daily-outputs",
     "trust-settings",
@@ -132,6 +140,24 @@ const COMMANDS: Command[] = [
         category: "navigate",
         keywords: ["search", "ask", "question", "answer", "context"],
         run: ({ onOpenPanel }) => onOpenPanel("ask"),
+    },
+    {
+        id: "notch-do",
+        label: "Notch Do",
+        description: "Say or type what to do on your Mac; FNDR plans it in the notch",
+        category: "navigate",
+        keywords: ["notch", "do", "act", "operate", "voice", "automate", "computer"],
+        shortcut: "⌥N",
+        run: async () => { await toggleNotchHud(); },
+    },
+    {
+        id: "find-files",
+        label: "Find files",
+        description: "Search files on this Mac by name or by what is inside them",
+        category: "navigate",
+        keywords: ["files", "finder", "documents", "pdf", "spotlight", "open"],
+        shortcut: "⌥Space",
+        run: async () => { await openOmnibar(); },
     },
     {
         id: "wrapped",
@@ -702,6 +728,11 @@ export function CommandPalette({
                                                 <span className="cp-item-label">{cmd.label}</span>
                                                 <span className="cp-item-desc">{cmd.description}</span>
                                             </span>
+                                            {cmd.shortcut && (
+                                                <kbd className="cp-item-shortcut" aria-label={`Shortcut ${cmd.shortcut}`}>
+                                                    {cmd.shortcut}
+                                                </kbd>
+                                            )}
                                             {running === cmd.id && (
                                                 <span className="cp-item-spinner" />
                                             )}

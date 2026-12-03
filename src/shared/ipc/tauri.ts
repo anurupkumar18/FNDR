@@ -2976,6 +2976,11 @@ export async function dismissOmnibar(): Promise<void> {
     return invoke("dismiss_omnibar");
 }
 
+/** Opens the command bar (Alt+Space), where memory and Files search run. */
+export async function openOmnibar(): Promise<void> {
+    return invoke("open_omnibar");
+}
+
 export async function omnibarOpenMemory(memoryId: string): Promise<void> {
     return invoke("omnibar_open_memory", { memoryId });
 }
@@ -3154,6 +3159,8 @@ export interface NotchHudGeometry {
     closed_width: number;
     closed_height: number;
     is_physical_notch: boolean;
+    is_island: boolean;
+    top_gap: number;
     window_width: number;
     window_height: number;
     screen_width: number;

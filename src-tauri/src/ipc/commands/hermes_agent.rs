@@ -173,6 +173,9 @@ static HERMES_GATEWAY_ERROR: AgentOnceLock<AgentMutex<Option<String>>> = AgentOn
 // scattered as literal strings throughout this module.
 const HERMES_API_HOST: &str = "127.0.0.1";
 const HERMES_API_PORT: u16 = 8742;
+/// A cold gateway (first start after login, Python imports uncached) took
+/// ~14 s to answer /health on 2026-12-02; a warm one answers in ~2 s.
+const HERMES_COLD_START_TIMEOUT_MS: u64 = 45_000;
 const OLLAMA_HOME_URL: &str = "http://127.0.0.1:11434";
 const OLLAMA_BASE_URL: &str = "http://127.0.0.1:11434/v1";
 const OLLAMA_API_TAGS_URL: &str = "http://127.0.0.1:11434/api/tags";
@@ -1316,6 +1319,7 @@ fn stop_hermes_gateway_process() {
     let mut process_guard = get_hermes_gateway_process().lock();
     if let Some(child) = process_guard.as_mut() {
         let _ = child.kill();
+        let _ = child.wait();
     }
     *process_guard = None;
     supervisor().lock().state = "stopped";
@@ -1602,7 +1606,7 @@ async fn deliver_hermes_message(
     memory_ids: Vec<String>,
 ) -> Result<HermesChatReply, String> {
     let attached = super::agent_chats::load_attached_memories(state, &memory_ids).await?;
-    let status = ensure_hermes_gateway_ready(state, 12_000).await?;
+    let status = ensure_hermes_gateway_ready(state, HERMES_COLD_START_TIMEOUT_MS).await?;
 
     let api_key = read_hermes_api_key(state)
         .ok_or_else(|| "FNDR could not read the Hermes API server key.".to_string())?;

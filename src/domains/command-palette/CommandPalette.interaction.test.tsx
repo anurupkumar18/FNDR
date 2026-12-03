@@ -6,8 +6,10 @@ import { CommandPalette } from "./CommandPalette";
 vi.mock("@tauri-apps/plugin-shell", () => ({ open: vi.fn() }));
 vi.mock("@/shared/ipc/tauri", () => ({
     deleteMemory: vi.fn(),
+    openOmnibar: vi.fn(),
     pauseCapture: vi.fn(),
     resumeCapture: vi.fn(),
+    toggleNotchHud: vi.fn(),
 }));
 
 const baseContext = {
@@ -27,6 +29,28 @@ afterEach(() => {
 });
 
 describe("CommandPalette interaction contract", () => {
+    it("shows the global shortcuts for Notch Do and Files search and opens them", async () => {
+        const tauri = await import("@/shared/ipc/tauri");
+        render(
+            <CommandPalette
+                isOpen
+                onClose={vi.fn()}
+                selectedMemory={null}
+                demoOnly
+                context={{ ...baseContext, isCapturePaused: false }}
+            />,
+        );
+
+        const notchDo = screen.getByRole("button", { name: /notch do/i });
+        const findFiles = screen.getByRole("button", { name: /find files/i });
+        expect(notchDo.querySelector(".cp-item-shortcut")?.textContent).toBe("⌥N");
+        expect(findFiles.querySelector(".cp-item-shortcut")?.textContent).toBe("⌥Space");
+
+        fireEvent.click(findFiles);
+        await waitFor(() => expect(tauri.openOmnibar).toHaveBeenCalledTimes(1));
+        expect(tauri.toggleNotchHud).not.toHaveBeenCalled();
+    });
+
     it("is a labelled modal and only offers the capture action that matches current state", () => {
         const { rerender } = render(
             <CommandPalette
@@ -50,6 +74,8 @@ describe("CommandPalette interaction contract", () => {
         ).toEqual([
             "Home",
             "Search & Ask FNDR",
+            "Notch Do",
+            "Find files",
             "Memory Vault",
             "Daily outputs",
             "Trust & Settings",

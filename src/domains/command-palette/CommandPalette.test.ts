@@ -6,6 +6,8 @@ describe("demo command palette", () => {
         expect(DEMO_COMMAND_IDS).toEqual([
             "go-home",
             "ask-fndr",
+            "notch-do",
+            "find-files",
             "memory-cards",
             "daily-outputs",
             "trust-settings",
