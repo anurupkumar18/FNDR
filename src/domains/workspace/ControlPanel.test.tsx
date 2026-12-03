@@ -11,7 +11,10 @@ import {
     setBlocklist,
 } from "@/shared/ipc/tauri";
 import { ControlPanel } from "./ControlPanel";
-import { downloadModel, getAppleModelStatus, listAvailableModels, setAppleModelEnabled } from "@/shared/ipc/onboarding";
+import { downloadModel, getAppleModelStatus, listAvailableModels, saveOnboardingState, setAppleModelEnabled } from "@/shared/ipc/onboarding";
+
+const modelDownload = vi.hoisted(() => ({ status: { state: "idle", model_id: null as string | null, percent: 0, error: null as string | null, updated_at_ms: 0 } }));
+vi.mock("@/shared/hooks/useModelDownloadStatus", () => ({ useModelDownloadStatus: () => modelDownload.status }));
 
 const checkUpdateMock = vi.fn();
 
@@ -141,6 +144,7 @@ afterEach(() => {
     vi.clearAllMocks();
     vi.mocked(getPrivacyAlerts).mockResolvedValue([]);
     vi.mocked(getAgentNotesEnabled).mockResolvedValue(false);
+    modelDownload.status = { state: "idle", model_id: null, percent: 0, error: null, updated_at_ms: 0 };
     localStorage.clear();
     document.getElementById("cinematic-palette-vars")?.remove();
 });
@@ -533,6 +537,74 @@ describe("ControlPanel", () => {
         expect(await screen.findByRole("status")).toHaveTextContent(/is downloading/i);
     });
 
+    it("keeps a text-ready model usable and offers its matching image support", async () => {
+        vi.mocked(listAvailableModels).mockResolvedValueOnce([imageModel(false)]);
+        render(<ControlPanel status={null} compact />);
+        fireEvent.click(screen.getByRole("button", { name: /open settings/i }));
+        openTab("AI");
+        const ready = await screen.findByText("Qwen3-VL 2B");
+        expect(ready.closest("li")).toHaveTextContent("Ready");
+        expect(downloadModel).not.toHaveBeenCalled();
+        fireEvent.click(screen.getByRole("button", { name: "Add image support" }));
+        await waitFor(() => expect(downloadModel).toHaveBeenCalledWith("qwen3-vl-2b", "https://models.example.test/bundle.gguf", "qwen3-vl-2b.gguf"));
+        expect(screen.getByText("Qwen3-VL 2B").closest("li")).toHaveTextContent("Ready");
+        expect(saveOnboardingState).not.toHaveBeenCalled();
+    });
+
+    it("keeps text available when image support cannot start", async () => {
+        vi.mocked(listAvailableModels).mockResolvedValueOnce([imageModel(false)]);
+        vi.mocked(downloadModel).mockRejectedValueOnce(new Error("private path"));
+        render(<ControlPanel status={null} compact />);
+        fireEvent.click(screen.getByRole("button", { name: /open settings/i }));
+        openTab("AI");
+        fireEvent.click(await screen.findByRole("button", { name: "Add image support" }));
+        expect(await screen.findByText(/image support could not be downloaded.*text model remains ready/i)).toBeInTheDocument();
+        expect(screen.getByText("Qwen3-VL 2B").closest("li")).toHaveTextContent("Ready");
+        expect(screen.queryByText(/private path/)).toBeNull();
+    });
+
+    it("does not offer image support for a complete bundle", async () => {
+        vi.mocked(listAvailableModels).mockResolvedValueOnce([imageModel(true)]);
+        render(<ControlPanel status={null} compact />);
+        fireEvent.click(screen.getByRole("button", { name: /open settings/i }));
+        openTab("AI");
+        expect(await screen.findByText("Qwen3-VL 2B")).toBeInTheDocument();
+        expect(screen.queryByRole("button", { name: "Add image support" })).toBeNull();
+    });
+
+    it("refreshes readiness after image support finishes", async () => {
+        vi.mocked(listAvailableModels).mockResolvedValueOnce([imageModel(false)]).mockResolvedValueOnce([imageModel(true)]);
+        const view = render(<ControlPanel status={null} compact />);
+        fireEvent.click(screen.getByRole("button", { name: /open settings/i }));
+        openTab("AI");
+        await screen.findByRole("button", { name: "Add image support" });
+        modelDownload.status = { state: "completed", model_id: "qwen3-vl-2b", percent: 100, error: null, updated_at_ms: 5 };
+        view.rerender(<ControlPanel status={null} compact />);
+        await waitFor(() => expect(screen.queryByRole("button", { name: "Add image support" })).toBeNull());
+        expect(screen.getByText("Qwen3-VL 2B").closest("li")).toHaveTextContent("Ready");
+    });
+
+    it("reports image download progress and failure while keeping text ready", async () => {
+        vi.mocked(listAvailableModels).mockResolvedValueOnce([imageModel(false)]);
+        const view = render(<ControlPanel status={null} compact />);
+        fireEvent.click(screen.getByRole("button", { name: /open settings/i }));
+        openTab("AI");
+        await screen.findByRole("button", { name: "Add image support" });
+        modelDownload.status = { state: "downloading", model_id: "qwen3-vl-2b", percent: 42, error: null, updated_at_ms: 1 };
+        view.rerender(<ControlPanel status={null} compact />);
+        expect(screen.getByText(/image support.*42%/i)).toBeInTheDocument();
+        for (const percent of [0, 25, 75, 100]) {
+            modelDownload.status = { state: "downloading", model_id: "qwen3-vl-2b", percent, error: null, updated_at_ms: percent + 2 };
+            view.rerender(<ControlPanel status={null} compact />);
+            expect(screen.getByText(new RegExp(`image support.*${percent}%`, "i"))).toBeInTheDocument();
+        }
+        expect(screen.getByText("Qwen3-VL 2B").closest("li")).toHaveTextContent("Ready");
+        modelDownload.status = { state: "failed", model_id: "qwen3-vl-2b", percent: 42, error: "private path", updated_at_ms: 2 };
+        view.rerender(<ControlPanel status={null} compact />);
+        expect(screen.getByText(/image support.*could not.*text.*ready/i)).toBeInTheDocument();
+        expect(screen.queryByText(/private path/)).toBeNull();
+    });
+
     it("shows a read-only warning when capture cannot use its embedding model", async () => {
         render(<ControlPanel status={statusWithEmbedder("unavailable", true)} compact={true} />);
 
@@ -632,4 +704,8 @@ function statusWithEmbedder(backend: string, degraded: boolean): CaptureStatus {
             last_skip_timestamp_ms: null,
         },
     };
+}
+
+function imageModel(complete: boolean) {
+    return { id: "qwen3-vl-2b", name: "Qwen3-VL 2B", description: "Text model installed.", size_bytes: 1552463168, size_label: "1.6 GB", quality_label: "High", speed_label: "Fast", ram_gb: 4, recommended: true, required: false, filename: "qwen3-vl-2b.gguf", download_url: "already_downloaded", pixel_available: complete, bundle_download_url: complete ? null : "https://models.example.test/bundle.gguf" };
 }

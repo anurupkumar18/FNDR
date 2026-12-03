@@ -4,27 +4,16 @@
 //! passes image bytes through `MtmdBitmap::from_buffer` — it does **not** claim vision when
 //! only OCR or text-only models are available.
 
-use super::get_or_init_backend;
-use crate::models;
-use llama_cpp_2::context::params::LlamaContextParams;
-use llama_cpp_2::context::LlamaContext;
-use llama_cpp_2::llama_backend::LlamaBackend;
-use llama_cpp_2::llama_batch::LlamaBatch;
-use llama_cpp_2::model::params::LlamaModelParams;
-#[allow(deprecated)]
-use llama_cpp_2::model::Special;
-use llama_cpp_2::model::{LlamaChatMessage, LlamaChatTemplate, LlamaModel};
-use llama_cpp_2::mtmd::{
-    mtmd_default_marker, MtmdBitmap, MtmdContext, MtmdContextParams, MtmdInputText,
-};
-use llama_cpp_2::sampling::LlamaSampler;
-use parking_lot::Mutex;
+#[path = "pixel_worker.rs"]
+pub(super) mod pixel_worker;
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::HashSet;
-use std::num::NonZeroU32;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::path::PathBuf;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 
 /// Where the visual-semantics path was invoked from (product / analytics).
 /// `ScreenCapture` is the screen-capture pipeline using the same VLM as
@@ -78,7 +67,7 @@ impl ImageImportSource {
 /// Which MTMD model family is loaded in the singleton runtime.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MtmdModelFamily {
-    /// Qwen3-VL 2B — balanced quality and RAM for 8 GB M1 Mac, ~3.5 GB RAM
+    /// Qwen3-VL 2B with the matching pixel projector.
     Qwen3Vl2B,
 }
 
@@ -206,11 +195,26 @@ pub async fn extract_image_semantics(
     if !crate::telemetry::system_metrics::host_supports_lightweight_vlm() {
         return Err("vlm_blocked_low_ram".to_string());
     }
+    // Bound active and queued blocking calls; canceled async waiters cannot
+    // release a permit while the native owner is still processing their pixels.
+    static ADMISSION: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+    let permit = ADMISSION
+        .try_acquire()
+        .map_err(|_| "vision_busy".to_string())?;
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let _cancel_on_drop = CancelPixelRequest(Arc::clone(&cancelled));
     let filename = filename.to_string();
-    tracing::debug!(?source, %filename, "extract_image_semantics: scheduling blocking vision run");
+    tracing::debug!(
+        ?source,
+        "extract_image_semantics: scheduling blocking vision run"
+    );
     tokio::task::spawn_blocking(move || {
-        let runtime = MtmdVlmRuntime::instance(&app_data_dir)?;
-        runtime.run_blocking(&image_bytes, &filename)
+        let _permit = permit;
+        if cancelled.load(Ordering::SeqCst) {
+            return Err("vision_cancelled".into());
+        }
+        let runtime = pixel_worker::PixelWorker::instance(&app_data_dir)?;
+        runtime.run(image_bytes, filename, cancelled)
     })
     .await
     .map_err(|e| format!("vision task join: {e}"))?
@@ -1140,224 +1144,16 @@ fn lightweight_entities_from_text(text: &str, max_entities: usize) -> Vec<String
     out
 }
 
-// --- Runtime (singleton) ----------------------------------------------------
-
-struct LlamaMtmdPair {
-    llama: LlamaContext<'static>,
-    mtmd: MtmdContext,
+struct CancelPixelRequest(Arc<AtomicBool>);
+impl Drop for CancelPixelRequest {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
 }
 
-struct MtmdVlmRuntime {
-    model: &'static LlamaModel,
-    chat_template: LlamaChatTemplate,
-    _backend: Arc<LlamaBackend>,
-    inner: Mutex<LlamaMtmdPair>,
-    model_family: MtmdModelFamily,
-}
-
-/// [`LlamaContext`] is not `Send` in the Rust bindings, but this runtime is only used behind
-/// `Arc` + [`Mutex`] from blocking import tasks (same pattern as [`super::InferenceEngine`]).
-unsafe impl Send for MtmdVlmRuntime {}
-unsafe impl Sync for MtmdVlmRuntime {}
-
-static IMPORT_VISION: OnceLock<Mutex<Option<Arc<MtmdVlmRuntime>>>> = OnceLock::new();
-
-/// True when the pixel runtime (Qwen3-VL with its projector) is resident.
-/// A held lock means the runtime is loading or in use, which counts as loaded.
+/// True while the pixel owner is loading or retaining its native model.
 pub fn pixel_vlm_loaded() -> bool {
-    IMPORT_VISION
-        .get()
-        .is_some_and(|slot| slot.try_lock().map_or(true, |runtime| runtime.is_some()))
-}
-
-impl MtmdVlmRuntime {
-    fn instance(app_data_dir: &Path) -> Result<Arc<MtmdVlmRuntime>, String> {
-        let cell = IMPORT_VISION.get_or_init(|| Mutex::new(None));
-        let mut slot = cell.lock();
-        if let Some(ref arc) = *slot {
-            return Ok(Arc::clone(arc));
-        }
-        let arc = Arc::new(Self::load(app_data_dir)?);
-        *slot = Some(arc.clone());
-        Ok(arc)
-    }
-
-    fn load(app_data_dir: &Path) -> Result<Self, String> {
-        // Load Qwen3-VL 2B — the single supported MTMD model.
-        let (model_path, mmproj, model_family) = {
-            let qwen_model = models::resolve_model(Some("qwen3-vl-2b"), Some(app_data_dir))
-                .ok_or_else(|| "No MTMD model found: install Qwen3-VL-2B".to_string())?;
-            if let Err(e) = models::validate_qwen3_vl_2b_main_gguf_file(&qwen_model.path) {
-                return Err(format!("Qwen3-VL-2B main GGUF invalid: {e}"));
-            }
-            let mmproj =
-                models::resolve_qwen3_vl_2b_mmproj(Some(app_data_dir)).ok_or_else(|| {
-                    format!(
-                        "Qwen3-VL-2B model found but mmproj missing. Download one of: {}",
-                        models::QWEN3_VL_2B_MMPROJ_FILENAMES.join(", ")
-                    )
-                })?;
-            (qwen_model.path, mmproj, MtmdModelFamily::Qwen3Vl2B)
-        };
-
-        let backend = get_or_init_backend().map_err(|e| e.to_string())?;
-        let load_path = model_path.clone();
-
-        let backend_clone = Arc::clone(&backend);
-        let model_ref = std::thread::spawn(move || -> Result<&'static LlamaModel, String> {
-            let params = LlamaModelParams::default();
-            let model = LlamaModel::load_from_file(&backend_clone, &load_path, &params)
-                .map_err(|e| format!("load MTMD model: {e}"))?;
-            let model_ref: &'static LlamaModel = Box::leak(Box::new(model));
-            Ok(model_ref)
-        })
-        .join()
-        .map_err(|_| "model load thread panicked".to_string())??;
-
-        let chat_template = match model_ref.chat_template(None) {
-            Ok(t) => t,
-            Err(err) => {
-                tracing::warn!(
-                    model = ?model_family,
-                    "MTMD model chat template missing ({err}); using chatml fallback"
-                );
-                LlamaChatTemplate::new("chatml").map_err(|e| e.to_string())?
-            }
-        };
-
-        let n_ctx = NonZeroU32::new(model_family.context_size() * 8)
-            .expect("context_size * 8 is always nonzero");
-        let n_batch: u32 = 512;
-        let ctx_params = LlamaContextParams::default()
-            .with_n_ctx(Some(n_ctx))
-            .with_n_batch(n_batch)
-            .with_n_ubatch(256.min(n_batch));
-
-        let llama = model_ref
-            .new_context(&backend, ctx_params)
-            .map_err(|e| format!("llama context: {e}"))?;
-
-        let mmproj_str = mmproj.to_str().ok_or("mmproj path is not UTF-8")?;
-        let mut mparams = MtmdContextParams::default();
-        mparams.use_gpu = true;
-        mparams.print_timings = false;
-        let model_path_str = model_path.display().to_string();
-        let mtmd = MtmdContext::init_from_file(mmproj_str, model_ref, &mparams).map_err(|e| {
-            let detail = e.to_string();
-            let mut msg = format!("mtmd init: {detail}");
-            if detail.contains("returned null") {
-                msg.push_str(&format!(
-                    " Check the terminal for `mtmd_init_from_file: error:` (often `n_embd` mismatch). \
-                     That means `{model_path_str}` is not a matching GGUF for this mmproj — \
-                     replace both from the same Hugging Face repo (see README)."
-                ));
-            }
-            msg
-        })?;
-        if !mtmd.support_vision() {
-            return Err("Loaded mmproj does not report vision support.".to_string());
-        }
-
-        tracing::info!(
-            model = ?model_family,
-            mmproj = %mmproj.display(),
-            "MTMD import vision runtime ready"
-        );
-
-        Ok(Self {
-            model: model_ref,
-            chat_template,
-            _backend: backend,
-            inner: Mutex::new(LlamaMtmdPair { llama, mtmd }),
-            model_family,
-        })
-    }
-
-    fn run_blocking(
-        &self,
-        image_bytes: &[u8],
-        filename: &str,
-    ) -> Result<ImageSemanticInsight, String> {
-        let mut guard = self.inner.lock();
-        let LlamaMtmdPair { llama, mtmd } = &mut *guard;
-        llama.clear_kv_cache();
-
-        let marker = mtmd_default_marker();
-        let system = super::prompts::VISION_SYSTEM;
-        let user_body = format!(
-            "Imported file name (metadata only, not part of the image): {filename}\n\n\
-             Analyze the **image pixels** and respond with **JSON only** per your instructions."
-        );
-        let user_with_media = format!("{marker}\n{user_body}");
-
-        let messages = vec![
-            LlamaChatMessage::new("system".to_string(), system.to_string())
-                .map_err(|e| e.to_string())?,
-            LlamaChatMessage::new("user".to_string(), user_with_media)
-                .map_err(|e| e.to_string())?,
-        ];
-        let formatted = self
-            .model
-            .apply_chat_template(&self.chat_template, &messages, true)
-            .map_err(|e| format!("chat template: {e}"))?;
-
-        let bitmap = MtmdBitmap::from_buffer(mtmd, image_bytes)
-            .map_err(|e| format!("image bitmap (pixels): {e}"))?;
-
-        let chunks = mtmd
-            .tokenize(
-                MtmdInputText {
-                    text: formatted,
-                    add_special: true,
-                    parse_special: true,
-                },
-                &[&bitmap],
-            )
-            .map_err(|e| format!("mtmd tokenize: {e}"))?;
-
-        let n_batch = llama.n_batch().max(1) as i32;
-        let mut n_past = 0i32;
-        n_past = chunks
-            .eval_chunks(mtmd, llama, n_past, 0, n_batch, true)
-            .map_err(|e| format!("mtmd eval chunks: {e}"))?;
-
-        let mut sampler = LlamaSampler::chain_simple([
-            LlamaSampler::penalties(64, 1.05, 0.0, 0.0),
-            LlamaSampler::greedy(),
-        ]);
-
-        let max_new = 768i32;
-        let mut out = String::new();
-        let mut batch = LlamaBatch::new(llama.n_batch().max(512) as usize, 1);
-
-        for _ in 0..max_new {
-            let tok = sampler.sample(llama, -1);
-            sampler.accept(tok);
-            if self.model.is_eog_token(tok) {
-                break;
-            }
-            #[allow(deprecated)]
-            let piece = self
-                .model
-                .token_to_str(tok, Special::Plaintext)
-                .unwrap_or_default();
-            out.push_str(&piece);
-
-            batch.clear();
-            batch
-                .add(tok, n_past, &[0], true)
-                .map_err(|e| format!("gen batch: {e:?}"))?;
-            llama
-                .decode(&mut batch)
-                .map_err(|e| format!("gen decode: {e}"))?;
-            n_past += 1;
-        }
-
-        drop(chunks);
-        drop(bitmap);
-
-        parse_vision_json(&out, self.model_family.model_id_str())
-    }
+    pixel_worker::loaded()
 }
 
 /// JSON blob stored in `MemoryRecord::raw_evidence` for imports (extended fields).

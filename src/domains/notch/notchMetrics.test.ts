@@ -35,13 +35,14 @@ describe("notch metrics", () => {
         expect(notchMetrics.shadowPadding).toBe(rustConstant("SHADOW_PADDING"));
         expect(notchMetrics.hoverBump).toBe(rustConstant("HOVER_BUMP"));
         expect(notchMetrics.pillTopGap).toBe(rustConstant("PILL_TOP_GAP"));
+        expect(notchMetrics.islandTopGap).toBe(rustConstant("ISLAND_TOP_GAP"));
         expect(notchMetrics.pillClosedWidth).toBe(rustConstant("PILL_CLOSED_WIDTH"));
         expect(notchMetrics.pillClosedHeight).toBe(rustConstant("PILL_CLOSED_HEIGHT"));
     });
 
     it("never draws a panel larger than that envelope", () => {
         const closed = { width: 220, height: 38 };
-        for (const style of ["notch", "pill"] as const) {
+        for (const style of ["notch", "island", "pill"] as const) {
             for (const stage of ["closed", "peek", "open"] as const) {
                 // Content taller than the window can ever show, to exercise the clamp.
                 const body = bodySizeFor(stage, style, closed, notchMetrics.panelMaxHeight * 2);
@@ -68,6 +69,18 @@ describe("notch metrics", () => {
     it("keeps the pill a true capsule while collapsed", () => {
         expect(topRadiusFor("closed", "pill", 28)).toBe(14);
         expect(bottomRadiusFor("closed", "pill", 28)).toBe(14);
+    });
+
+    it("keeps the island's height while it peeks, like a compact Dynamic Island", () => {
+        const closed = { width: 70, height: 37 };
+        const peek = bodySizeFor("peek", "island", closed, 0);
+        expect(peek.height).toBe(37);
+        expect(peek.width).toBe(70 + notchMetrics.islandPeekFlankWidth * 2);
+        expect(topRadiusFor("peek", "island", 37)).toBe(18.5);
+        expect(bottomRadiusFor("open", "island", 37)).toBe(notchMetrics.islandOpenCornerRadius);
+        // A one-line state still opens to a full island, not a bar.
+        expect(bodySizeFor("open", "island", closed, 60).height).toBe(notchMetrics.islandOpenMinHeight);
+        expect(bodySizeFor("open", "notch", closed, 60).height).toBe(notchMetrics.openHeaderHeight);
     });
 
     it("only the notch pays a flare allowance", () => {

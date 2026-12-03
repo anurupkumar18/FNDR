@@ -40,6 +40,8 @@ test("Search & Ask keeps a cited conversation with a bottom composer", async ({ 
     await expect(page.locator(".ask-source").first()).toBeVisible();
     await page.locator(".ask-source").first().click();
     await expect(page.getByRole("heading", { name: "Memory Vault", exact: true })).toBeVisible();
+    await expect(page.getByRole("dialog", { name: /Expanded memory:/ })).toBeVisible();
+    await page.getByRole("button", { name: "Close memory details", exact: true }).click();
     await page.getByRole("button", { name: "Close Memory Vault", exact: true }).click();
     await expect(page.locator(".ask-answer")).toHaveCount(2);
     await page.screenshot({ path: info.outputPath("ask-conversation.png"), fullPage: true });

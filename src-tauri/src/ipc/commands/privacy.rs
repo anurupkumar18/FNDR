@@ -49,32 +49,23 @@ pub async fn set_verbatim_memory_enabled(
     state: State<'_, Arc<AppState>>,
     enabled: bool,
 ) -> Result<(), String> {
-    update_verbatim_enabled(&state.config, enabled, |config| {
-        config.save().map_err(|error| error.to_string())
+    state.update_privacy_config(|config| {
+        let changed = config.verbatim.enabled != enabled;
+        config.verbatim.enabled = enabled;
+        changed
     })?;
     if !enabled {
+        let mutation = state.begin_privacy_mutation();
         let verbatim = state.config.read().verbatim.clone();
-        crate::verbatim::sweep(
+        let result = crate::verbatim::sweep(
             &state.store,
             &verbatim,
             chrono::Utc::now().timestamp_millis(),
         )
-        .await?;
+        .await;
+        mutation.finish();
+        result?;
     }
-    Ok(())
-}
-
-fn update_verbatim_enabled(
-    config: &parking_lot::RwLock<crate::config::Config>,
-    enabled: bool,
-    save: impl FnOnce(&crate::config::Config) -> Result<(), String>,
-) -> Result<(), String> {
-    let mut current = config.write();
-    let mut next = current.clone();
-    next.verbatim.enabled = enabled;
-    // A failed save must not widen what memory keeps for this session.
-    save(&next)?;
-    *current = next;
     Ok(())
 }
 
@@ -91,27 +82,24 @@ pub async fn set_blocklist(
     state: State<'_, Arc<AppState>>,
     apps: Vec<String>,
 ) -> Result<(), String> {
-    {
-        let mut config = state.inner().config.write();
-        config.blocklist = apps;
-        config.blocklist = config
-            .blocklist
+    state.update_privacy_config(|config| {
+        let next = apps
             .iter()
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty())
-            .fold(Vec::new(), |mut acc, value| {
+            .fold(Vec::new(), |mut acc: Vec<String>, value| {
                 if !acc
                     .iter()
-                    .any(|existing: &String| existing.eq_ignore_ascii_case(&value))
+                    .any(|existing| existing.eq_ignore_ascii_case(&value))
                 {
                     acc.push(value);
                 }
                 acc
             });
-        config
-            .save()
-            .map_err(|e: Box<dyn std::error::Error>| e.to_string())?;
-    }
+        let changed = config.blocklist != next;
+        config.blocklist = next;
+        changed
+    })?;
     cancel_screen_guide_after_blocklist_change(state.inner());
     Ok(())
 }
@@ -119,40 +107,46 @@ pub async fn set_blocklist(
 /// Delete all data
 #[tauri::command]
 pub async fn delete_all_data(state: State<'_, Arc<AppState>>) -> Result<(), String> {
-    // 1. Clear memory records
-    state
-        .inner()
-        .store
-        .delete_all()
-        .await
-        .map_err(|e: Box<dyn std::error::Error>| e.to_string())?;
-    // 2. Clear both graph table pairs and prune old Lance versions.
-    state
-        .inner()
-        .graph
-        .clear_all()
-        .await
-        .map_err(|error| error.to_string())?;
-    state
-        .inner()
-        .store
-        .compact_and_prune_erased_data()
-        .await
-        .map_err(|error| error.to_string())?;
-    state.invalidate_memory_derived_caches();
+    let mutation = state.begin_privacy_mutation();
+    let result = async {
+        // 1. Clear memory records
+        state
+            .inner()
+            .store
+            .delete_all()
+            .await
+            .map_err(|e: Box<dyn std::error::Error>| e.to_string())?;
+        // 2. Clear both graph table pairs and prune old Lance versions.
+        state
+            .inner()
+            .graph
+            .clear_all()
+            .await
+            .map_err(|error| error.to_string())?;
+        state
+            .inner()
+            .store
+            .compact_and_prune_erased_data()
+            .await
+            .map_err(|error| error.to_string())?;
+        state.invalidate_memory_derived_caches();
 
-    // 3. Delete persisted capture artifacts
-    for artifact_dir in ["frames", "screenshots", "meetings"] {
-        let path = state.inner().store.data_dir().join(artifact_dir);
-        if path.exists() {
-            if let Err(e) = std::fs::remove_dir_all(&path) {
-                tracing::warn!("Failed to remove {} dir: {}", artifact_dir, e);
+        // 3. Delete persisted capture artifacts
+        for artifact_dir in ["frames", "screenshots", "meetings"] {
+            let path = state.inner().store.data_dir().join(artifact_dir);
+            if path.exists() {
+                if let Err(e) = std::fs::remove_dir_all(&path) {
+                    tracing::warn!("Failed to remove {} dir: {}", artifact_dir, e);
+                }
             }
         }
-    }
 
-    tracing::info!("All FNDR data deleted");
-    Ok(())
+        tracing::info!("All FNDR data deleted");
+        Ok(())
+    }
+    .await;
+    mutation.finish();
+    result
 }
 
 #[derive(Debug, Clone, serde::Serialize, PartialEq, Eq)]
@@ -199,7 +193,8 @@ pub async fn delete_memories_in_range(
     end_ms: i64,
     dry_run: bool,
 ) -> Result<EraseRangeReport, String> {
-    let report = erase_memories_in_range(
+    let mutation = (!dry_run).then(|| state.begin_privacy_mutation());
+    let result = erase_memories_in_range(
         &state.store,
         &state.graph,
         start_ms,
@@ -207,7 +202,11 @@ pub async fn delete_memories_in_range(
         dry_run,
         Some(&*state.state_store),
     )
-    .await?;
+    .await;
+    if let Some(mutation) = mutation {
+        mutation.finish();
+    }
+    let report = result?;
     if report.deleted > 0 {
         state.invalidate_memory_derived_caches();
     }
@@ -330,32 +329,29 @@ pub async fn dismiss_privacy_alert(
 pub async fn add_to_blocklist(site: String, state: State<'_, Arc<AppState>>) -> Result<(), String> {
     let site_key = privacy_site_key(&site);
 
-    // 1. Remove from pending alerts
-    {
-        let mut pending = state.pending_privacy_alerts.write();
-        pending.retain(|a| !privacy_site_matches(&a.domain_or_title, &site_key));
-    }
-
-    // 2. Add to config blocklist
-    {
-        let mut config = state.config.write();
-        if !config
+    state.update_privacy_config(|config| {
+        let changed = !config
             .blocklist
             .iter()
-            .any(|b| b.eq_ignore_ascii_case(&site_key))
-        {
+            .any(|b| b.eq_ignore_ascii_case(&site_key));
+        if changed {
             config.blocklist.push(site_key.clone());
         }
         config
             .dismissed_privacy_alerts
             .retain(|value| !privacy_site_matches(value, &site_key));
-        config.save().map_err(|e| e.to_string())?;
-    }
+        changed
+    })?;
+    state
+        .pending_privacy_alerts
+        .write()
+        .retain(|a| !privacy_site_matches(&a.domain_or_title, &site_key));
     // Treat a newly persisted exclusion as an immediate privacy boundary.
     // In-flight OCR/model/speech from the formerly allowed context must not
     // survive while the slower retroactive memory deletion runs below.
     cancel_screen_guide_after_blocklist_change(state.inner());
 
+    let mutation = state.begin_privacy_mutation();
     // 3. Retroactively delete memories with this site if we grabbed it during the alert period
     let deleted_ids: Vec<String> = match state
         .store
@@ -391,6 +387,7 @@ pub async fn add_to_blocklist(site: String, state: State<'_, Arc<AppState>>) -> 
         }
     }
 
+    mutation.finish();
     emit_privacy_alerts(state.inner());
     Ok(())
 }
@@ -460,24 +457,51 @@ mod agent_notes_settings_tests {
     }
 
     #[test]
-    fn verbatim_switch_persists_and_a_failed_save_keeps_the_previous_value() {
+    fn privacy_save_failure_preserves_policy_and_generation() {
         let config = RwLock::new(Config::default());
-        assert!(config.read().verbatim.enabled, "on by default");
-        let saved = std::cell::Cell::new(true);
-        update_verbatim_enabled(&config, false, |next| {
-            saved.set(next.verbatim.enabled);
-            Ok(())
-        })
-        .unwrap();
-        assert!(!saved.get() && !config.read().verbatim.enabled);
-        assert_eq!(config.read().verbatim.retention_days, 7);
-
-        let result = update_verbatim_enabled(&config, true, |_| Err("read-only".to_string()));
-        assert_eq!(result.unwrap_err(), "read-only");
-        assert!(
-            !config.read().verbatim.enabled,
-            "a failed save keeps the previous value"
+        let policy = crate::privacy::policy::PolicyRuntime::default();
+        let before = policy.snapshot().unwrap();
+        let result = crate::privacy::update_policy_config(
+            &config,
+            &policy,
+            |next| {
+                next.blocklist = vec!["PrivateApp".into()];
+                next.verbatim.enabled = false;
+                true
+            },
+            |_| Err("read-only".into()),
         );
+        assert_eq!(result.unwrap_err(), "read-only");
+        assert!(config.read().verbatim.enabled);
+        assert!(!config.read().blocklist.contains(&"PrivateApp".into()));
+        assert!(policy.is_current(&before));
+    }
+
+    #[test]
+    fn privacy_save_runs_outside_publication_gate_and_restore_invalidates() {
+        let config = RwLock::new(Config::default());
+        let policy = crate::privacy::policy::PolicyRuntime::default();
+        let before = policy.snapshot().unwrap();
+        for enabled in [false, true] {
+            crate::privacy::update_policy_config(
+                &config,
+                &policy,
+                |next| {
+                    let changed = next.verbatim.enabled != enabled;
+                    next.verbatim.enabled = enabled;
+                    changed
+                },
+                |_| {
+                    // This would deadlock if persistence held the publication gate.
+                    assert!(policy.snapshot().is_ok());
+                    Ok(())
+                },
+            )
+            .unwrap();
+        }
+        assert!(config.read().verbatim.enabled);
+        assert_eq!(config.read().verbatim.retention_days, 7);
+        assert!(!policy.is_current(&before));
     }
 }
 
@@ -660,19 +684,16 @@ mod erasure_tests {
             .unwrap()
             .is_empty());
         let nodes = store.get_all_nodes().await.unwrap();
-        assert!(!nodes.iter().any(|node| node.id == "memory:inside"));
-        assert!(nodes.iter().any(|node| node.id == "memory:outside"));
+        assert!(nodes.is_empty(), "unattributed legacy graph cache is reset");
         let insight_nodes = insight.all_nodes().await.unwrap();
         assert!(!insight_nodes.iter().any(|node| node.id == only_inside.id));
-        assert_eq!(
-            insight_nodes
-                .iter()
-                .find(|node| node.id == shared.id)
-                .unwrap()
-                .source_memory_ids,
-            vec!["outside"]
-        );
+        assert!(!insight_nodes.iter().any(|node| node.id == shared.id));
         assert!(insight.all_edges().await.unwrap().is_empty());
+        let retained = store.get_memory_by_id("outside").await.unwrap().unwrap();
+        graph.ingest_memory(&retained).await.unwrap();
+        let rebuilt = store.get_all_nodes().await.unwrap();
+        assert!(rebuilt.iter().any(|node| node.id == "memory:outside"));
+        assert!(!rebuilt.iter().any(|node| node.id == "memory:inside"));
         let tasks = store.list_tasks().await.unwrap();
         assert!(
             tasks

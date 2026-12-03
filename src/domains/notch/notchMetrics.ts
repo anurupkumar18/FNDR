@@ -1,9 +1,11 @@
 /**
  * Every tunable of the notch HUD's silhouette, in one place.
  *
- * The panel wears one of two silhouettes per display: `notch` sits on a real
- * camera housing with inverted top corners flaring into the menu bar, `pill` is
- * a detached Dynamic-Island-style capsule for displays without one. Nothing
+ * The panel wears one of three silhouettes per display: `notch` sits on a real
+ * camera housing with inverted top corners flaring into the menu bar, `island`
+ * grows out of a camera island that floats inside the menu bar (the way an
+ * iPhone's Dynamic Island does), and `pill` is a detached capsule for displays
+ * without a camera cutout. Nothing
  * here knows about React — `notchShape.ts` turns these numbers into a path and
  * `NotchHud.tsx` animates between the three stages.
  *
@@ -12,7 +14,7 @@
  * fixed window. `notchMetrics.test.ts` fails if the two drift apart.
  */
 
-export type NotchStyle = "notch" | "pill";
+export type NotchStyle = "notch" | "island" | "pill";
 
 /** Closed → hovered → opened. The panel only ever grows in that order. */
 export type NotchStage = "closed" | "peek" | "open";
@@ -28,6 +30,8 @@ export const notchMetrics = {
     pillClosedHeight: 28,
     /** The pill is detached from the screen edge; a real notch never is. */
     pillTopGap: 6,
+    /** Measured top of the Mac17,13 camera island; mirrored in notch.rs. */
+    islandTopGap: 9,
 
     /** Largest footprint the panel ever takes — the window is sized for this. */
     panelMaxWidth: 560,
@@ -59,6 +63,23 @@ export const notchMetrics = {
     /** Pill peek is free to be whatever reads best; it has no hardware to match. */
     pillPeekWidth: 260,
     pillPeekHeight: 34,
+    /**
+     * Island peek keeps the island's height and grows sideways, like an
+     * iPhone's compact Dynamic Island: one glyph either side of the camera.
+     */
+    islandPeekFlankWidth: 64,
+    islandOpenCornerRadius: 36,
+    /** Black kept clear either side of the camera in the open panel's top row. */
+    islandCameraClearance: 12,
+    /** Content inset in the open island, enough to clear its rounded corners. */
+    islandContentInset: 24,
+    /**
+     * The open island never gets squatter than this, so a one-line state
+     * ("Didn't hear anything") still reads as an expanded island, not a bar.
+     */
+    islandOpenMinHeight: 176,
+    /** Breathing room under the open island's last row. */
+    islandContentBottomPadding: 22,
 
     /** Open panel: width is fixed, height tracks whatever the panel is showing. */
     openWidth: 520,
@@ -100,11 +121,13 @@ export const fallbackGeometry = {
     closed_height: notchMetrics.pillClosedHeight,
     is_physical_notch: false,
     window_width: notchMetrics.panelMaxWidth + notchMetrics.shadowPadding * 2 + notchMetrics.hoverBump,
+    is_island: false,
+    top_gap: notchMetrics.pillTopGap,
     window_height:
         notchMetrics.panelMaxHeight +
         notchMetrics.shadowPadding +
         notchMetrics.hoverBump +
-        notchMetrics.pillTopGap,
+        Math.max(notchMetrics.pillTopGap, notchMetrics.islandTopGap),
     screen_width: 1440,
     screen_height: 900,
 };
@@ -118,11 +141,20 @@ export function flareAllowance(topRadius: number, style: NotchStyle): number {
     return style === "notch" ? topRadius * 2 : 0;
 }
 
-export function styleFor(isPhysicalNotch: boolean): NotchStyle {
-    return isPhysicalNotch ? "notch" : "pill";
+export function styleFor(isPhysicalNotch: boolean, isIsland = false): NotchStyle {
+    if (!isPhysicalNotch) return "pill";
+    return isIsland ? "island" : "notch";
+}
+
+/** Width of the open panel's top-row gap that the camera island sits in. */
+export function islandKeepOut(closedWidth: number): number {
+    return closedWidth + notchMetrics.islandCameraClearance * 2;
 }
 
 export function topRadiusFor(stage: NotchStage, style: NotchStyle, closedHeight: number): number {
+    if (style === "island") {
+        return stage === "open" ? notchMetrics.islandOpenCornerRadius : closedHeight / 2;
+    }
     if (style === "pill") {
         switch (stage) {
             case "closed":
@@ -144,7 +176,7 @@ export function topRadiusFor(stage: NotchStage, style: NotchStyle, closedHeight:
 }
 
 export function bottomRadiusFor(stage: NotchStage, style: NotchStyle, closedHeight: number): number {
-    if (style === "pill") {
+    if (style !== "notch") {
         return topRadiusFor(stage, style, closedHeight);
     }
     switch (stage) {
@@ -184,6 +216,12 @@ export function bodySizeFor(
         case "closed":
             return closed;
         case "peek":
+            if (style === "island") {
+                return {
+                    width: closed.width + notchMetrics.islandPeekFlankWidth * 2,
+                    height: closed.height,
+                };
+            }
             return style === "notch"
                 ? {
                       width: closed.width + notchMetrics.peekFlankWidth * 2,
@@ -191,7 +229,13 @@ export function bodySizeFor(
                   }
                 : { width: notchMetrics.pillPeekWidth, height: notchMetrics.pillPeekHeight };
         case "open":
-            return { width: notchMetrics.openWidth, height: openPanelHeight(openContentHeight) };
+            return {
+                width: notchMetrics.openWidth,
+                height:
+                    style === "island"
+                        ? Math.max(openPanelHeight(openContentHeight), notchMetrics.islandOpenMinHeight)
+                        : openPanelHeight(openContentHeight),
+            };
     }
 }
 

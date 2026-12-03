@@ -9,7 +9,7 @@ use half::f16;
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
 
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 
 /// Marks (M*) count as letters, so Bengali vowel signs and Arabic harakat stay
 /// inside their words; by default SQLite splits on them.
@@ -91,6 +91,47 @@ pub struct FilesStore {
     pub(crate) db: Connection,
 }
 
+/// Roll back a batch on all early returns and unwinds.
+pub(crate) struct SqlSavepoint<'a> {
+    db: &'a Connection,
+    name: &'static str,
+    open: bool,
+}
+
+impl<'a> SqlSavepoint<'a> {
+    pub(crate) fn begin(db: &'a Connection, name: &'static str) -> rusqlite::Result<Self> {
+        db.execute_batch(&format!("SAVEPOINT {name}"))?;
+        Ok(Self {
+            db,
+            name,
+            open: true,
+        })
+    }
+
+    pub(crate) fn commit(mut self) -> rusqlite::Result<()> {
+        self.db.execute_batch(&format!("RELEASE {}", self.name))?;
+        self.open = false;
+        Ok(())
+    }
+
+    pub(crate) fn rollback(mut self) -> rusqlite::Result<()> {
+        self.db
+            .execute_batch(&format!("ROLLBACK TO {}; RELEASE {}", self.name, self.name))?;
+        self.open = false;
+        Ok(())
+    }
+}
+
+impl Drop for SqlSavepoint<'_> {
+    fn drop(&mut self) {
+        if self.open {
+            let _ = self
+                .db
+                .execute_batch(&format!("ROLLBACK TO {}; RELEASE {}", self.name, self.name));
+        }
+    }
+}
+
 impl FilesStore {
     pub fn open(path: &Path) -> rusqlite::Result<Self> {
         Self::init(Connection::open(path)?)
@@ -101,10 +142,18 @@ impl FilesStore {
     }
 
     fn init(db: Connection) -> rusqlite::Result<Self> {
+        let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if version > SCHEMA_VERSION {
+            return Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
+                Some(format!(
+                    "Files index schema version {version} is newer than supported version {SCHEMA_VERSION}"
+                )),
+            ));
+        }
         db.execute_batch(
             "PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL;",
         )?;
-        let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         if version == 0 {
             db.execute_batch(&format!(
                 "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -135,8 +184,39 @@ impl FilesStore {
                  );
                  CREATE INDEX segments_file ON segments(file);
                  CREATE VIRTUAL TABLE fts USING fts5(name, body, original UNINDEXED, tokenize = \"{TOKENIZER}\");
-                 PRAGMA user_version = {SCHEMA_VERSION};"
+                 PRAGMA user_version = 1;"
             ))?;
+        }
+        if version <= 1 {
+            let transaction = db.unchecked_transaction()?;
+            transaction.execute_batch(
+                "ALTER TABLE files ADD COLUMN resource_uuid TEXT;
+                 ALTER TABLE segments ADD COLUMN observation_id TEXT;
+                 CREATE TABLE observations(
+                     id TEXT PRIMARY KEY,
+                     file INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+                     revision_json TEXT NOT NULL,
+                     observed_at_ms INTEGER NOT NULL,
+                     acquisition TEXT NOT NULL
+                 );",
+            )?;
+            let ids: Vec<i64> = {
+                let mut statement = transaction.prepare("SELECT id FROM files")?;
+                let rows = statement.query_map([], |row| row.get(0))?;
+                rows.collect::<rusqlite::Result<_>>()?
+            };
+            for id in ids {
+                transaction.execute(
+                    "UPDATE files SET resource_uuid = ? WHERE id = ?",
+                    params![uuid::Uuid::new_v4().to_string(), id],
+                )?;
+            }
+            transaction.execute(
+                "INSERT INTO meta(key, value) VALUES('index_namespace', ?)",
+                [uuid::Uuid::new_v4().to_string()],
+            )?;
+            transaction.execute_batch("PRAGMA user_version = 2;")?;
+            transaction.commit()?;
         }
         Ok(Self { db })
     }
@@ -156,56 +236,48 @@ impl FilesStore {
     }
 
     /// Records a file the crawl found. A new file, or one whose size or
-    /// modification time changed, is queued and its old segments go. A file
-    /// that moved (same device and inode, new path) keeps its pieces.
+    /// modification time or source identity changed, is queued and its old
+    /// segments go. A move is a new resource unless identity can be verified.
     /// Returns the file's id and whether it needs reading.
     pub fn upsert_file(&self, facts: &FileFacts) -> rusqlite::Result<(i64, bool)> {
-        let existing: Option<(i64, i64, f64)> = self
+        let existing: Option<(i64, i64, f64, i64, i64)> = self
             .db
             .query_row(
-                "SELECT id, size, mtime FROM files WHERE path = ?",
+                "SELECT id, size, mtime, inode, device FROM files WHERE path = ?",
                 [&facts.path],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
             )
             .optional()?;
-        if let Some((id, size, mtime)) = existing {
-            if size == facts.size && (mtime - facts.mtime).abs() < 1e-3 {
+        if let Some((id, size, mtime, inode, device)) = existing {
+            let replaced = inode != facts.inode as i64 || device != facts.device as i64;
+            if !replaced && size == facts.size && mtime == facts.mtime {
                 return Ok((id, false));
             }
             self.clear_segments(id)?;
             self.db.execute(
-                "UPDATE files SET kind = ?, size = ?, mtime = ?, inode = ?, device = ?, state = 'pending', detail = NULL, info = NULL WHERE id = ?",
-                params![facts.kind.as_str(), facts.size, facts.mtime, facts.inode as i64, facts.device as i64, id],
+                "UPDATE files SET kind = ?, size = ?, mtime = ?, inode = ?, device = ?, state = 'pending', detail = NULL, info = NULL, resource_uuid = CASE WHEN ? THEN ? ELSE resource_uuid END WHERE id = ?",
+                params![facts.kind.as_str(), facts.size, facts.mtime, facts.inode as i64, facts.device as i64, replaced, uuid::Uuid::new_v4().to_string(), id],
             )?;
             return Ok((id, true));
         }
-        let moved: Option<(i64, String)> = self
-            .db
-            .query_row(
-                "SELECT id, path FROM files WHERE device = ? AND inode = ? AND size = ? AND abs(mtime - ?) < 0.001",
-                params![facts.device as i64, facts.inode as i64, facts.size, facts.mtime],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?;
-        if let Some((id, old_path)) = moved {
-            if !Path::new(&old_path).exists() {
-                self.db.execute(
-                    "UPDATE files SET path = ? WHERE id = ?",
-                    params![facts.path, id],
-                )?;
-                self.reindex_name(id, &facts.path)?;
-                return Ok((id, false));
-            }
-        }
         self.db.execute(
-            "INSERT INTO files(path, kind, size, mtime, inode, device) VALUES(?, ?, ?, ?, ?, ?)",
+            "INSERT INTO files(path, kind, size, mtime, inode, device, resource_uuid) VALUES(?, ?, ?, ?, ?, ?, ?)",
             params![
                 facts.path,
                 facts.kind.as_str(),
                 facts.size,
                 facts.mtime,
                 facts.inode as i64,
-                facts.device as i64
+                facts.device as i64,
+                uuid::Uuid::new_v4().to_string()
             ],
         )?;
         Ok((self.db.last_insert_rowid(), true))
@@ -274,13 +346,16 @@ impl FilesStore {
     }
 
     pub fn clear_segments(&self, file: i64) -> rusqlite::Result<()> {
+        let transaction = SqlSavepoint::begin(&self.db, "clear_file_segments")?;
         self.db.execute(
             "DELETE FROM fts WHERE rowid IN (SELECT id FROM segments WHERE file = ?)",
             [file],
         )?;
         self.db
-            .execute("DELETE FROM segments WHERE file = ?", [file])
-            .map(|_| ())
+            .execute("DELETE FROM segments WHERE file = ?", [file])?;
+        self.db
+            .execute("DELETE FROM observations WHERE file = ?", [file])?;
+        transaction.commit()
     }
 
     pub fn add_segment(&self, file: i64, segment: &NewSegment<'_>) -> rusqlite::Result<i64> {
@@ -313,22 +388,6 @@ impl FilesStore {
         let id = self.db.last_insert_rowid();
         self.insert_words(id, &name_words(path), "")?;
         Ok(id)
-    }
-
-    fn reindex_name(&self, file: i64, path: &str) -> rusqlite::Result<()> {
-        let name_segment: Option<i64> = self
-            .db
-            .query_row(
-                "SELECT id FROM segments WHERE file = ? AND kind = 'name'",
-                [file],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if let Some(id) = name_segment {
-            self.db.execute("DELETE FROM fts WHERE rowid = ?", [id])?;
-            self.insert_words(id, &name_words(path), "")?;
-        }
-        Ok(())
     }
 
     fn insert_words(&self, segment: i64, name: &str, text: &str) -> rusqlite::Result<()> {
@@ -515,6 +574,65 @@ mod tests {
     }
 
     #[test]
+    fn legacy_index_migrates_without_inventing_revision_or_contract() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy.sqlite");
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             CREATE TABLE files(id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, kind TEXT NOT NULL, size INTEGER NOT NULL, mtime REAL NOT NULL, inode INTEGER NOT NULL, device INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'pending', detail TEXT, info TEXT, indexed_at REAL);
+             CREATE TABLE segments(id INTEGER PRIMARY KEY, file INTEGER NOT NULL, kind TEXT NOT NULL, modality TEXT NOT NULL, loc REAL, loc_end REAL, excerpt TEXT, vec BLOB);
+             INSERT INTO files(id,path,kind,size,mtime,inode,device) VALUES(1,'/legacy.md','doc',1,1,1,1);
+             INSERT INTO segments(id,file,kind,modality) VALUES(1,1,'chunk','none');
+             PRAGMA user_version = 1;",
+        ).unwrap();
+        drop(db);
+        let store = FilesStore::open(&path).unwrap();
+        let namespace = store.meta("index_namespace").unwrap().unwrap();
+        assert!(uuid::Uuid::parse_str(&namespace).is_ok());
+        let (resource, observation): (String, Option<String>) = store.db.query_row(
+            "SELECT f.resource_uuid, s.observation_id FROM files f JOIN segments s ON s.file = f.id", [], |row| Ok((row.get(0)?, row.get(1)?))
+        ).unwrap();
+        assert!(uuid::Uuid::parse_str(&resource).is_ok());
+        assert!(observation.is_none());
+        assert!(store.meta("vector_contract").unwrap().is_none());
+        drop(store);
+        let reopened = FilesStore::open(&path).unwrap();
+        assert_eq!(
+            reopened.meta("index_namespace").unwrap().as_deref(),
+            Some(namespace.as_str())
+        );
+    }
+
+    #[test]
+    fn future_schema_is_rejected_without_changing_the_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("future.sqlite");
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(&format!(
+            "PRAGMA user_version = {}; CREATE TABLE future_data(value TEXT); INSERT INTO future_data VALUES ('kept');",
+            SCHEMA_VERSION + 1
+        ))
+        .unwrap();
+        drop(db);
+
+        let error = match FilesStore::open(&path) {
+            Ok(_) => panic!("future schema should be rejected"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("newer than supported"));
+        let db = Connection::open(&path).unwrap();
+        let version: i64 = db
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        let value: String = db
+            .query_row("SELECT value FROM future_data", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION + 1);
+        assert_eq!(value, "kept");
+    }
+
+    #[test]
     fn folder_counts_cover_the_folder_and_nothing_beside_it() {
         let store = FilesStore::open_in_memory().unwrap();
         let (read, _) = store
@@ -642,27 +760,63 @@ mod tests {
     }
 
     #[test]
-    fn a_moved_file_keeps_its_pieces() {
+    fn an_unverified_move_does_not_reuse_resource_identity() {
         let dir = tempfile::tempdir().unwrap();
         let store = FilesStore::open_in_memory().unwrap();
         let old = dir.path().join("old.md").to_string_lossy().to_string();
         let (id, _) = store.upsert_file(&facts(&old, 5, 3.0, 42)).unwrap();
-        store.add_name(id, &old).unwrap();
-        // The old path no longer exists on disk, so the same inode at a new path is a move.
         let new = dir.path().join("new.md").to_string_lossy().to_string();
-        assert_eq!(
-            store.upsert_file(&facts(&new, 5, 3.0, 42)).unwrap(),
-            (id, false)
-        );
-        let hits: i64 = store
+        let (new_id, queued) = store.upsert_file(&facts(&new, 5, 3.0, 42)).unwrap();
+        assert!(queued);
+        assert_ne!(id, new_id);
+        let resource = |id| {
+            store
+                .db
+                .query_row(
+                    "SELECT resource_uuid FROM files WHERE id = ?",
+                    [id],
+                    |row| row.get::<_, String>(0),
+                )
+                .unwrap()
+        };
+        assert_ne!(resource(id), resource(new_id));
+    }
+
+    #[test]
+    fn same_path_replacement_changes_resource_even_when_size_and_time_match() {
+        let store = FilesStore::open_in_memory().unwrap();
+        let (id, _) = store.upsert_file(&facts("/d/a.md", 5, 3.0, 42)).unwrap();
+        let before: String = store
             .db
             .query_row(
-                "SELECT count(*) FROM fts WHERE fts MATCH 'new'",
-                [],
+                "SELECT resource_uuid FROM files WHERE id = ?",
+                [id],
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(hits, 1);
+        assert_eq!(
+            store.upsert_file(&facts("/d/a.md", 5, 3.0, 43)).unwrap(),
+            (id, true)
+        );
+        let after: String = store
+            .db
+            .query_row(
+                "SELECT resource_uuid FROM files WHERE id = ?",
+                [id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_ne!(before, after);
+    }
+
+    #[test]
+    fn fresh_indexes_have_distinct_namespaces() {
+        let first = FilesStore::open_in_memory().unwrap();
+        let second = FilesStore::open_in_memory().unwrap();
+        assert_ne!(
+            first.meta("index_namespace").unwrap(),
+            second.meta("index_namespace").unwrap()
+        );
     }
 
     #[test]

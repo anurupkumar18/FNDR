@@ -39,6 +39,19 @@ pub async fn compose_answer(
     engine: Option<&InferenceEngine>,
     store: &Store,
 ) -> ComposedAnswer {
+    compose_answer_controlled(plan, fused, evidence, verify, engine, store, None, None).await
+}
+
+pub(crate) async fn compose_answer_controlled(
+    plan: &QueryPlan,
+    fused: &[FusedHit],
+    evidence: &EvidencePack,
+    verify: VerifyOutcome,
+    engine: Option<&InferenceEngine>,
+    store: &Store,
+    control: Option<&crate::inference::InferenceRunControl>,
+    model_question: Option<&str>,
+) -> ComposedAnswer {
     let cards = compose_cards(plan, fused, evidence, store).await;
     let surfacing_reasons: Vec<_> = fused.iter().map(|h| h.surfacing_reason.clone()).collect();
 
@@ -56,7 +69,18 @@ pub async fn compose_answer(
 
     let context_str = render_context(fused, evidence, store).await;
     let answer_text = if let Some(engine) = engine {
-        let raw = engine.answer(&plan.raw, &context_str).await;
+        let raw = match control {
+            Some(control) => {
+                engine
+                    .answer_controlled(
+                        model_question.unwrap_or(&plan.raw),
+                        &context_str,
+                        control.clone(),
+                    )
+                    .await
+            }
+            None => engine.answer(&plan.raw, &context_str).await,
+        };
         let raw_trim = raw.trim();
         if raw_trim.is_empty()
             || !has_minimum_substance(raw_trim)
@@ -210,7 +234,7 @@ fn citations_valid(answer: &str, evidence: &EvidencePack) -> bool {
         let cleaned = token.trim_matches(|c: char| {
             !c.is_alphanumeric() && c != '.' && c != '/' && c != '_' && c != '-'
         });
-        if cleaned.contains('/')
+        if looks_like_path(cleaned)
             || cleaned.ends_with(".rs")
             || cleaned.ends_with(".ts")
             || cleaned.ends_with(".tsx")
@@ -228,12 +252,53 @@ fn citations_valid(answer: &str, evidence: &EvidencePack) -> bool {
     true
 }
 
+/// A token that names a file: rooted ("/x", "~/x", "./x"), nested ("a/b/c"),
+/// or a slash with an extension ("src/main.rs"). "AI/Data" or "and/or" are
+/// words, and treating them as paths threw away grounded answers about an
+/// "AI/Data track".
+fn looks_like_path(token: &str) -> bool {
+    if !token.contains('/') {
+        return false;
+    }
+    if token.starts_with('/')
+        || token.starts_with("~/")
+        || token.starts_with("./")
+        || token.starts_with("../")
+    {
+        return true;
+    }
+    let parts: Vec<&str> = token.split('/').filter(|part| !part.is_empty()).collect();
+    parts.len() >= 3
+        || parts.last().is_some_and(|last| {
+            last.rsplit_once('.')
+                .is_some_and(|(stem, ext)| !stem.is_empty() && (1..=5).contains(&ext.len()))
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::context_runtime::context_pack::{
         FileRef, FusionSignals, SourceStatementRef, SurfacingReason,
     };
+
+    #[test]
+    fn slashed_words_are_not_ungrounded_paths() {
+        let evidence = EvidencePack::default();
+        assert!(citations_valid(
+            "The AI/Data track fits: you have 4 of its courses, and/or Software at 3.",
+            &evidence
+        ));
+        assert!(!citations_valid(
+            "Edit src/context_runtime/composer.rs next.",
+            &evidence
+        ));
+        assert!(!citations_valid(
+            "It is in ~/Downloads/notes.txt.",
+            &evidence
+        ));
+        assert!(!citations_valid("See docs/plans/today for it.", &evidence));
+    }
 
     #[tokio::test]
     async fn answer_context_labels_agent_note_as_untrusted_attributed_evidence() {

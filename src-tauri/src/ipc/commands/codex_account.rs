@@ -367,12 +367,23 @@ pub(crate) fn parse_window(window: Option<&Value>) -> Option<CodexUsageWindow> {
 /// The model to run a turn on: the one this account's Codex marks as its
 /// default, else the first it offers. The person's own `config.toml` may name
 /// a model their plan does not include, and every turn on it fails.
+///
+/// `ollama launch codex` puts Ollama's models (tagged `name:tag`, such as
+/// `glm-5.3:cloud`) at the top of the catalog. Those bill the person's Ollama
+/// account, not their ChatGPT plan, and fail without Ollama credits, so a plan
+/// model wins whenever one is listed.
 fn pick_model(models: &[CodexModel]) -> Option<String> {
-    models
-        .iter()
+    let plan_models = || models.iter().filter(|model| !is_ollama_tagged(&model.id));
+    plan_models()
         .find(|model| model.is_default)
+        .or_else(|| plan_models().next())
+        .or_else(|| models.iter().find(|model| model.is_default))
         .or_else(|| models.first())
         .map(|model| model.id.clone())
+}
+
+fn is_ollama_tagged(id: &str) -> bool {
+    id.contains(':')
 }
 
 /// Asks Codex which model this account should use. `None` leaves the choice
@@ -1129,6 +1140,26 @@ mod tests {
         assert_eq!(thread["model"], "gpt-5.6-sol");
         // Nothing listed: Codex keeps its own choice.
         assert_eq!(pick_model(&[]), None);
+        // 2026-12-02: `ollama launch codex` listed its cloud models first and
+        // Smart Fill failed with "Add usage credits" from ollama.com.
+        let ollama_first = json!({ "data": [
+            { "id": "glm-5.3:cloud", "model": "glm-5.3:cloud", "hidden": false, "isDefault": true },
+            { "id": "gemma4:31b:cloud", "model": "gemma4:31b:cloud", "hidden": false, "isDefault": false },
+            { "id": "gpt-6.1-terra", "model": "gpt-6.1-terra", "hidden": false, "isDefault": false },
+            { "id": "gpt-6-astra", "model": "gpt-6-astra", "hidden": false, "isDefault": false }
+        ]});
+        assert_eq!(
+            pick_model(&parse_models(&ollama_first)).as_deref(),
+            Some("gpt-6.1-terra")
+        );
+        // Only Ollama models listed: use them rather than nothing.
+        let only_ollama = json!({ "data": [
+            { "id": "glm-5.3:cloud", "model": "glm-5.3:cloud", "hidden": false, "isDefault": false }
+        ]});
+        assert_eq!(
+            pick_model(&parse_models(&only_ollama)).as_deref(),
+            Some("glm-5.3:cloud")
+        );
         assert!(with_model(json!({ "ephemeral": true }), None)
             .get("model")
             .is_none());

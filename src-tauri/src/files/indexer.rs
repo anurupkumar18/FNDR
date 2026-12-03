@@ -10,9 +10,10 @@
 use super::crawl::{self, CrawlReport};
 use super::extract;
 use super::reader::{PageRange, Reader};
-use super::store::{FileState, FilesStore, NewSegment, PendingFile};
+use super::store::{FileState, FilesStore, NewSegment, PendingFile, SqlSavepoint};
 use super::{prompts, search_text, FileKind, IndexOptions, Modality, SegmentKind};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
@@ -94,6 +95,8 @@ pub struct IndexRun {
     pub failed: usize,
     /// Queued files of kinds no reader here can open (pictures, PDFs, sound and video need macOS's).
     pub waiting: usize,
+    /// Changed sources are requeued for a later stable read.
+    pub retry: usize,
 }
 
 /// How reading one file ended.
@@ -135,27 +138,86 @@ fn read_files(
 ) -> rusqlite::Result<IndexRun> {
     let mut run = IndexRun::default();
     for file in files {
+        let path = Path::new(&file.path);
+        let before = match source_stamp(path) {
+            Ok(stamp) => stamp,
+            Err(error) => {
+                store.set_state(
+                    file.id,
+                    FileState::Failed,
+                    Some(&format!("unreadable: {error}")),
+                    None,
+                )?;
+                run.failed += 1;
+                continue;
+            }
+        };
+        let metadata = match std::fs::metadata(path) {
+            Ok(metadata) => metadata,
+            Err(_) => {
+                run.waiting += 1;
+                continue;
+            }
+        };
+        let facts = crawl::facts(file.path.clone(), file.kind, &metadata);
+        let (_, changed) = store.upsert_file(&facts)?;
+        if changed {
+            store.add_name(file.id, &file.path)?;
+            run.retry += 1;
+            continue;
+        }
+        let transaction = SqlSavepoint::begin(&store.db, "file_read")?;
+        let highest: i64 =
+            store
+                .db
+                .query_row("SELECT coalesce(max(id), 0) FROM segments", [], |row| {
+                    row.get(0)
+                })?;
         let scratch = tools.scratch.join(file.id.to_string());
         let _ = std::fs::create_dir_all(&scratch);
         let result = read_file(store, tools, options, &file, &scratch, later);
         let _ = std::fs::remove_dir_all(&scratch);
+        if source_stamp(path).ok().as_ref() != Some(&before) {
+            transaction.rollback()?;
+            store.clear_segments(file.id)?;
+            store.add_name(file.id, &file.path)?;
+            store.set_state(
+                file.id,
+                FileState::Pending,
+                Some("source changed while reading"),
+                None,
+            )?;
+            run.retry += 1;
+            continue;
+        }
         match result {
             Ok(Outcome::Done(info)) => {
                 store.set_state(file.id, FileState::Done, None, Some(&info))?;
+                record_observation(store, file.id, highest)?;
+                transaction.commit()?;
                 run.done += 1;
             }
             Ok(Outcome::Partial(info)) => {
                 store.set_state(file.id, FileState::Partial, None, Some(&info))?;
+                record_observation(store, file.id, highest)?;
+                transaction.commit()?;
                 run.partial += 1;
             }
             Ok(Outcome::Skipped(why)) => {
+                transaction.rollback()?;
                 store.set_state(file.id, FileState::Skipped, Some(&why), None)?;
                 run.skipped += 1;
             }
-            Ok(Outcome::Waiting) => run.waiting += 1,
-            Err(Failure::Store(error)) => return Err(error),
+            Ok(Outcome::Waiting) => {
+                transaction.rollback()?;
+                run.waiting += 1;
+            }
+            Err(Failure::Store(error)) => {
+                transaction.rollback()?;
+                return Err(error);
+            }
             Err(Failure::Read(why)) if later => {
-                // A long file that can't be read further keeps what it has and counts as done.
+                transaction.rollback()?;
                 let mut info = store.info(file.id)?;
                 strip_progress(&mut info);
                 store.set_state(
@@ -167,12 +229,84 @@ fn read_files(
                 run.done += 1;
             }
             Err(Failure::Read(why)) => {
+                transaction.rollback()?;
                 store.set_state(file.id, FileState::Failed, Some(&why), None)?;
                 run.failed += 1;
             }
         }
     }
     Ok(run)
+}
+
+#[derive(PartialEq, Eq)]
+struct SourceStamp {
+    size: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+}
+
+fn source_stamp(path: &Path) -> std::io::Result<SourceStamp> {
+    let metadata = std::fs::metadata(path)?;
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+    Ok(SourceStamp {
+        size: metadata.len(),
+        modified: metadata.modified().ok(),
+        #[cfg(unix)]
+        identity: (
+            metadata.dev(),
+            metadata.ino(),
+            metadata.ctime(),
+            metadata.ctime_nsec(),
+        ),
+    })
+}
+
+/// The digest covers the indexed extracted text for this batch, not source bytes.
+fn record_observation(store: &FilesStore, file: i64, highest: i64) -> rusqlite::Result<()> {
+    use crate::storage::schema::EvidenceRevision;
+    let id = uuid::Uuid::new_v4().to_string();
+    let mut hash = Sha256::new();
+    let mut count = 0;
+    {
+        let mut statement = store.db.prepare(
+            "SELECT coalesce(fts.original, fts.body) FROM segments s JOIN fts ON fts.rowid = s.id WHERE s.file = ? AND s.id > ? ORDER BY s.id",
+        )?;
+        let rows = statement.query_map(rusqlite::params![file, highest], |row| {
+            row.get::<_, String>(0)
+        })?;
+        for row in rows {
+            let text = row?;
+            hash.update((text.len() as u64).to_be_bytes());
+            hash.update(text.as_bytes());
+            count += 1;
+        }
+    }
+    let revision = if count > 0 {
+        EvidenceRevision::ExtractionTextSha256 {
+            digest: format!("{:x}", hash.finalize()),
+            extractor_contract: "files-indexed-segments-v1".into(),
+            input_scope: "utf8_text_u64be_byte_lengths_in_segment_order".into(),
+        }
+    } else {
+        EvidenceRevision::ExtractionObservation {
+            observation_id: id.clone(),
+            extractor_contract: "files-reader-v1".into(),
+            coverage: "indexed_batch".into(),
+        }
+    };
+    let serialized = serde_json::to_string(&revision)
+        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+    store.db.execute(
+        "INSERT INTO observations(id, file, revision_json, observed_at_ms, acquisition) VALUES(?, ?, ?, ?, ?)",
+        rusqlite::params![id, file, serialized, chrono::Utc::now().timestamp_millis(), "files_indexing"],
+    )?;
+    store.db.execute(
+        "UPDATE segments SET observation_id = ? WHERE file = ? AND id > ?",
+        rusqlite::params![id, file, highest],
+    )?;
+    Ok(())
 }
 
 enum Failure {
@@ -1128,6 +1262,86 @@ mod tests {
             .as_deref()
             .unwrap()
             .contains("\u{AB}retry\u{BB}_with_\u{AB}backoff\u{BB}"));
+    }
+
+    #[test]
+    fn changed_during_read_rolls_back_the_batch_and_requeues() {
+        struct ChangingEmbedder {
+            path: PathBuf,
+        }
+        impl Embedder for ChangingEmbedder {
+            fn embed_texts(&mut self, texts: &[String]) -> Result<Vec<Vec<f32>>, String> {
+                std::fs::write(&self.path, "Changed source with different length.").unwrap();
+                Ok(texts.iter().map(|text| BagOfWords::vector(text)).collect())
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("draft.md");
+        std::fs::write(&path, "Old content about rare purple oranges.").unwrap();
+        let store = FilesStore::open_in_memory().unwrap();
+        let options = IndexOptions::default();
+        sync(
+            &store,
+            &[dir.path().to_path_buf()],
+            &options,
+            Path::new("/nonexistent-home"),
+        )
+        .unwrap();
+        let scratch = dir.path().join("scratch");
+        let mut embedder = ChangingEmbedder { path };
+        let mut tools = Tools {
+            embedder: &mut embedder,
+            reader: None,
+            scratch: &scratch,
+        };
+        let run = index_pending(&store, &mut tools, &options, 1).unwrap();
+        assert_eq!(run.retry, 1);
+        assert_eq!(store.counts().unwrap().vectors, 0);
+        assert_eq!(store.pending(1).unwrap().len(), 1);
+        let observations: i64 = store
+            .db
+            .query_row("SELECT count(*) FROM observations", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(observations, 0);
+        assert!(search(&store, "purple oranges").is_empty());
+    }
+
+    #[test]
+    fn indexed_text_has_a_scoped_observation_in_the_search_hit() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "lease.md",
+            "Tenants need written consent for pets.",
+        );
+        let store = FilesStore::open_in_memory().unwrap();
+        let options = IndexOptions::default();
+        sync(
+            &store,
+            &[dir.path().to_path_buf()],
+            &options,
+            Path::new("/nonexistent-home"),
+        )
+        .unwrap();
+        let scratch = dir.path().join("scratch");
+        let mut tools = Tools {
+            embedder: &mut BagOfWords,
+            reader: None,
+            scratch: &scratch,
+        };
+        assert_eq!(
+            index_pending(&store, &mut tools, &options, 1).unwrap().done,
+            1
+        );
+        let hit = search(&store, "written consent").remove(0);
+        let provenance = hit.provenance.unwrap();
+        assert!(
+            matches!(provenance.revision, crate::storage::schema::EvidenceRevision::ExtractionTextSha256 { ref input_scope, .. } if input_scope == "utf8_text_u64be_byte_lengths_in_segment_order")
+        );
+        assert_eq!(
+            hit.evidence_availability,
+            super::super::searcher::EvidenceAvailability::CurrentOnly
+        );
     }
 
     #[test]

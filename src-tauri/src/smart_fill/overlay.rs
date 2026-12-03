@@ -1,10 +1,43 @@
 //! The glow that follows the caret while Smart Fill works.
 //!
-//! One small transparent window, click-through, never focused and hidden from
-//! screenshots, moved to the caret of the field being written. The page it
+//! One small transparent window, click-through, never focused and visible in
+//! recordings, moved to the caret of the field being written. The page it
 //! shows (`smart-fill.html`) draws the glow from the phase events sent here.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+
+// One atomic word binds visibility and generation. Even a complete show/hide
+// between frame acquisition and publication invalidates that frame.
+static VISIBILITY: AtomicU64 = AtomicU64::new(0);
+
+fn transition(state: &AtomicU64, showing: bool) {
+    let _ = state.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |old| {
+        // Saturation remains permanently unavailable instead of wrapping ABA.
+        Some(
+            (old & !1)
+                .checked_add(2)
+                .map_or(u64::MAX, |epoch| epoch | u64::from(showing)),
+        )
+    });
+}
+
+pub(crate) fn capture_stamp() -> Option<u64> {
+    let stamp = VISIBILITY.load(Ordering::SeqCst);
+    (stamp & 1 == 0).then_some(stamp)
+}
+
+pub(crate) fn capture_stamp_is_current(stamp: u64) -> bool {
+    stamp & 1 == 0 && VISIBILITY.load(Ordering::SeqCst) == stamp
+}
+
+pub(super) fn hide_for_capture(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window(OVERLAY_LABEL) {
+        if window.hide().is_ok() {
+            transition(&VISIBILITY, false);
+        }
+    }
+}
 
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, LogicalPosition, Manager};
@@ -36,7 +69,7 @@ pub fn create(app: &AppHandle) {
         .transparent(true)
         .always_on_top(true)
         .visible_on_all_workspaces(true)
-        .content_protected(true)
+        .content_protected(false)
         .resizable(false)
         .skip_taskbar(true)
         .shadow(false)
@@ -121,7 +154,10 @@ fn emit(app: &AppHandle, phase: &str, message: Option<String>) {
 pub fn begin(app: &AppHandle, caret: Option<ScreenRect>) {
     place(app, caret);
     if let Some(window) = app.get_webview_window(OVERLAY_LABEL) {
-        let _ = window.show();
+        transition(&VISIBILITY, true);
+        if window.show().is_err() {
+            transition(&VISIBILITY, false);
+        }
     }
     emit(app, "thinking", None);
 }
@@ -151,7 +187,10 @@ pub fn finish(app: &AppHandle, phase: &'static str, message: Option<String>) {
             if !already_shown {
                 place(app, None);
             }
-            let _ = window.show();
+            transition(&VISIBILITY, true);
+            if window.show().is_err() {
+                transition(&VISIBILITY, false);
+            }
         }
     }
     emit(app, phase, message.clone());
@@ -167,7 +206,27 @@ pub fn finish(app: &AppHandle, phase: &'static str, message: Option<String>) {
             return;
         }
         if let Some(window) = handle.get_webview_window(OVERLAY_LABEL) {
-            let _ = window.hide();
+            if window.hide().is_ok() {
+                transition(&VISIBILITY, false);
+            }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn transient_overlay_invalidates_an_earlier_frame() {
+        let state = AtomicU64::new(0);
+        let initial = state.load(Ordering::SeqCst);
+        transition(&state, true);
+        assert_eq!(state.load(Ordering::SeqCst) & 1, 1);
+        transition(&state, false);
+        assert_eq!(state.load(Ordering::SeqCst) & 1, 0);
+        assert_ne!(state.load(Ordering::SeqCst), initial);
+        state.store(u64::MAX - 1, Ordering::SeqCst);
+        transition(&state, false);
+        assert_eq!(state.load(Ordering::SeqCst), u64::MAX);
+    }
 }

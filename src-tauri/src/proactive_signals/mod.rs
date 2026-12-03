@@ -9,6 +9,7 @@ pub mod calendar;
 #[cfg(test)]
 mod eval;
 pub mod eventkit;
+pub(crate) mod meeting_delta;
 pub mod meeting_prep;
 pub mod stuck;
 pub mod thread_digest;
@@ -65,6 +66,65 @@ pub fn claim_once_today(store: &StateStore, issue: &str, day: &str) -> Result<bo
         return Ok(false);
     }
     sent.record(issue, day);
+    store.save_json(SENT_STATE_KEY, &sent)?;
+    Ok(true)
+}
+
+/// Tracks the local calendar day on which a briefing was sent.
+#[derive(Default)]
+pub struct BriefingClock {
+    sent_day: Option<chrono::NaiveDate>,
+}
+
+impl BriefingClock {
+    pub fn due(&self, day: chrono::NaiveDate, hour: u32) -> bool {
+        self.sent_day != Some(day) && ((8..=10).contains(&hour) || (18..=20).contains(&hour))
+    }
+
+    pub fn mark_sent(&mut self, day: chrono::NaiveDate) {
+        self.sent_day = Some(day);
+    }
+}
+
+async fn resolve_unclaimed_meeting<T, F, Fut>(
+    store: &StateStore,
+    issue: &str,
+    day: &str,
+    resolve: F,
+) -> Option<T>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Option<T>>,
+{
+    let sent = store
+        .load_json::<SentToday>(SENT_STATE_KEY)
+        .ok()?
+        .unwrap_or_default();
+    if !sent.allows(issue, day) {
+        return None;
+    }
+    resolve().await
+}
+
+fn claim_meeting_if_ready(
+    store: &StateStore,
+    issue: &str,
+    thread: Option<&str>,
+    day: &str,
+) -> Result<bool, String> {
+    let Some(thread) = thread else {
+        return Ok(false);
+    };
+    let _lock = SENT_MUTATION.lock();
+    let mut sent = store
+        .load_json::<SentToday>(SENT_STATE_KEY)?
+        .unwrap_or_default();
+    let thread_issue = format!("meeting_thread:{thread}");
+    if !sent.allows(issue, day) || !sent.allows(&thread_issue, day) {
+        return Ok(false);
+    }
+    sent.record(issue, day);
+    sent.record(&thread_issue, day);
     store.save_json(SENT_STATE_KEY, &sent)?;
     Ok(true)
 }
@@ -151,13 +211,21 @@ pub async fn run_due(app: &AppHandle, state: &AppState, clock: &mut SignalClock)
                     .map(|(event, meeting)| (format!("calendar:{event}"), meeting)),
             );
         }
-        for meeting in claim_due_meetings(meetings, now_ms, &claim) {
-            let Some(thread) = meeting_prep::related_thread(state, &meeting.title).await else {
+        for (issue, meeting) in meetings
+            .into_iter()
+            .filter(|(_, meeting)| meeting_prep::prep_due(meeting, now_ms))
+        {
+            let Some(thread) = resolve_unclaimed_meeting(&state.state_store, &issue, &day, || {
+                meeting_prep::related_thread(state, &meeting.title)
+            })
+            .await
+            else {
                 continue;
             };
-            // A recording of a calendar meeting is the same meeting: one
-            // toast per related thread a day.
-            if !claim(&format!("meeting_thread:{}", thread.key)) {
+            // Claim the event and its thread together only after context exists.
+            if !claim_meeting_if_ready(&state.state_store, &issue, Some(&thread.key), &day)
+                .unwrap_or(false)
+            {
                 continue;
             }
             let (title, body) = meeting_prep::prep_toast(&thread.title);
@@ -189,6 +257,66 @@ pub async fn run_due(app: &AppHandle, state: &AppState, clock: &mut SignalClock)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn briefing_recovers_after_sleeping_through_midnight() {
+        let first = chrono::NaiveDate::from_ymd_opt(2026, 11, 29).unwrap();
+        let next = chrono::NaiveDate::from_ymd_opt(2026, 11, 30).unwrap();
+        let mut clock = BriefingClock::default();
+        assert!(clock.due(first, 9));
+        clock.mark_sent(first);
+        assert!(!clock.due(first, 19));
+        assert!(!clock.due(next, 7));
+        assert!(clock.due(next, 9));
+        clock.mark_sent(next);
+        assert!(!clock.due(next, 19));
+    }
+
+    #[test]
+    fn missing_meeting_context_does_not_consume_event_or_thread_claim() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::new(dir.path()).unwrap();
+        assert!(!claim_meeting_if_ready(&store, "event:1", None, "2026-11-30").unwrap());
+        assert!(claim_meeting_if_ready(&store, "event:1", Some("thread:1"), "2026-11-30").unwrap());
+        assert!(
+            !claim_meeting_if_ready(&store, "event:1", Some("thread:1"), "2026-11-30").unwrap()
+        );
+        assert!(
+            !claim_meeting_if_ready(&store, "event:2", Some("thread:1"), "2026-11-30").unwrap()
+        );
+        assert!(claim_meeting_if_ready(&store, "event:2", Some("thread:2"), "2026-11-30").unwrap());
+    }
+
+    #[test]
+    fn claimed_meeting_skips_lookup_and_missing_context_remains_retryable() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::new(dir.path()).unwrap();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let calls = std::cell::Cell::new(0);
+            let day = "2026-11-30";
+            assert!(resolve_unclaimed_meeting(&store, "event:1", day, || async {
+                calls.set(calls.get() + 1);
+                None::<String>
+            })
+            .await
+            .is_none());
+            let thread = resolve_unclaimed_meeting(&store, "event:1", day, || async {
+                calls.set(calls.get() + 1);
+                Some("thread:1".to_string())
+            })
+            .await
+            .unwrap();
+            assert!(claim_meeting_if_ready(&store, "event:1", Some(&thread), day).unwrap());
+            assert!(resolve_unclaimed_meeting(&store, "event:1", day, || async {
+                calls.set(calls.get() + 1);
+                Some("thread:1".to_string())
+            })
+            .await
+            .is_none());
+            assert_eq!(calls.get(), 2);
+        });
+    }
 
     #[test]
     fn a_signal_needs_its_switch_and_no_private_mode() {

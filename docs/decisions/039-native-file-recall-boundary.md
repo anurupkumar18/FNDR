@@ -53,3 +53,9 @@ The initial discovery draft proposed new LanceDB tables and deferred media. Disc
 The build ships two additional native helpers. The model helper has its own pinned llama.cpp build and reference tests. Any change that alters its vector output requires a vector-contract version bump and a file-only reindex. FNDR's screen-memory embedding model and storage contract stay independent.
 
 The model helper currently targets macOS 14, while the app and reader target 13. Files compatibility on macOS 13 and Intel remains unverified. Helper startup and request/reply operations have a 120-second deadline, including blocked pipe writes; a timeout kills and reaps the child. Query failures fall back to words and retry with a fresh helper next time.
+
+## Search responsiveness, 2026-11-29
+
+Full Search reuses the same words-first request orchestration as Quick Find and the notch. It requests word matches immediately, waits 250 ms after typing stops before semantic refinement, and reuses the All and Code requests for their rows and counts. A selected file kind retains its own complete filtered search. Failed refinement preserves word results for the same query; stale responses cannot replace a newer query.
+
+The query helper has independent ownership from the cached index/search snapshots. Starting or waiting on the model never holds the index mutex, so word-only queries can finish during semantic work. Search rechecks enabled state, index existence and generation after inference, and current source policy still filters every result. Forget releases the index lock before waiting for helper cleanup; idle cleanup skips a busy helper. The existing helper timeout remains the indexing/query transport boundary rather than a promise of interactive latency.

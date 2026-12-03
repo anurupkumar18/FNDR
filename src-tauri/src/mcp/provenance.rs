@@ -179,6 +179,7 @@ pub(super) fn sample(id: &str, source_type: &str, app: &str, title: &str) -> Sea
         window_title: title.to_string(),
         snippet: format!("Snippet of {title}"),
         clean_text: format!("Body of {title}"),
+        target_policy: crate::storage::schema::TargetPolicyProjection::from_raw("{}"),
         ..SearchResult::default()
     }
 }

@@ -143,6 +143,59 @@ pub fn next_event(
         .min_by_key(|event| event.starts_at)
 }
 
+/// Bounds the next-meeting brief by a verified scheduled occurrence, never
+/// inferred attendance. The upper bound is exclusive.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BriefWindow {
+    pub kind: BriefWindowKind,
+    pub from_ms: i64,
+    pub through_ms: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BriefWindowKind {
+    PreviousScheduledOccurrence,
+    Recent,
+}
+
+pub const BRIEF_HISTORY_MS: i64 = 30 * 24 * 60 * 60_000;
+const RECENT_WORK_MS: i64 = 72 * 60 * 60_000;
+
+/// EventKit's identifier associates recurring occurrences within one calendar.
+/// Same-title meetings are deliberately insufficient. A declined or cancelled
+/// occurrence cannot establish the cutoff, nor can an event still in progress.
+pub fn brief_window(current: &CalendarEvent, events: &[CalendarEvent], now_ms: i64) -> BriefWindow {
+    let latest_end = now_ms.min(current.starts_at);
+    let previous = events
+        .iter()
+        .filter(|prior| !current.id.is_empty() && prior.id == current.id)
+        .filter(|prior| prior.calendar_id == current.calendar_id)
+        .filter(|prior| !prior.declined && !prior.all_day)
+        .filter(|prior| {
+            prior
+                .title
+                .as_deref()
+                .is_some_and(|title| !title.trim().is_empty())
+        })
+        .filter(|prior| prior.starts_at >= now_ms.saturating_sub(BRIEF_HISTORY_MS))
+        .filter(|prior| prior.starts_at < current.starts_at && prior.ends_at > prior.starts_at)
+        .filter(|prior| prior.ends_at <= latest_end)
+        .max_by_key(|prior| (prior.ends_at, prior.starts_at));
+    BriefWindow {
+        kind: if previous.is_some() {
+            BriefWindowKind::PreviousScheduledOccurrence
+        } else {
+            BriefWindowKind::Recent
+        },
+        from_ms: previous
+            .map(|prior| prior.ends_at)
+            .unwrap_or_else(|| now_ms.saturating_sub(RECENT_WORK_MS)),
+        through_ms: now_ms.saturating_add(1),
+    }
+}
+
 /// The calendar meetings prep is due for now. Nothing is read when the
 /// switch is off, in Private Mode, or without access; a failed read is
 /// logged without any event text and gives nothing.
@@ -221,6 +274,65 @@ pub(crate) mod tests {
         assert!(next_event(Vec::new(), &work, NOW).is_none());
         let started = vec![event("on", "work", "Just began", -10)];
         assert_eq!(next_event(started, &work, NOW).unwrap().id, "on");
+    }
+
+    #[test]
+    fn cutoff_requires_same_calendar_and_identity_not_a_similar_title() {
+        let current = event("series", "work", "FNDR sync", 15);
+        let mut previous = event("series", "work", "FNDR sync", -120);
+        previous.ends_at = NOW - 90 * MIN;
+        let mut similar = previous.clone();
+        similar.id = "unrelated".into();
+        similar.ends_at = NOW - 10 * MIN;
+        let mut other_calendar = similar.clone();
+        other_calendar.id = "series".into();
+        other_calendar.calendar_id = "personal".into();
+        let window = brief_window(&current, &[previous.clone(), similar, other_calendar], NOW);
+        assert_eq!(window.kind, BriefWindowKind::PreviousScheduledOccurrence);
+        assert_eq!(window.from_ms, previous.ends_at);
+        assert_eq!(window.through_ms, NOW + 1);
+    }
+
+    #[test]
+    fn invalid_prior_occurrences_fall_back_to_an_explicit_recent_window() {
+        let current = event("series", "work", "FNDR sync", 15);
+        let prior = event("series", "work", "FNDR sync", -120);
+        let mut declined = prior.clone();
+        declined.declined = true;
+        let mut all_day = prior.clone();
+        all_day.all_day = true;
+        let mut stale = prior.clone();
+        stale.starts_at = NOW - BRIEF_HISTORY_MS - 1;
+        stale.ends_at = stale.starts_at + MIN;
+        let ongoing = event("series", "work", "FNDR sync", -5);
+        let mut invalid = prior.clone();
+        invalid.ends_at = invalid.starts_at;
+        let mut untitled = prior.clone();
+        untitled.title = Some(" ".into());
+        let window = brief_window(
+            &current,
+            &[
+                declined,
+                all_day,
+                stale,
+                ongoing,
+                invalid,
+                untitled,
+                current.clone(),
+            ],
+            NOW,
+        );
+        assert_eq!(window.kind, BriefWindowKind::Recent);
+        assert_eq!(window.from_ms, NOW - RECENT_WORK_MS);
+    }
+
+    #[test]
+    fn latest_ended_prior_occurrence_wins_independent_of_order() {
+        let current = event("series", "work", "FNDR sync", 15);
+        let older = event("series", "work", "Old title", -240);
+        let newer = event("series", "work", "Renamed sync", -120);
+        let window = brief_window(&current, &[newer.clone(), older], NOW);
+        assert_eq!(window.from_ms, newer.ends_at);
     }
 
     /// A calendar on a fake Mac. It returns every event it holds, whatever

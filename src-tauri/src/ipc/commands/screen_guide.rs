@@ -24,7 +24,6 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tauri::tray::TrayIconBuilder;
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 
@@ -32,7 +31,6 @@ pub const SCREEN_GUIDE_OVERLAY_LABEL: &str = "screen-guide-overlay";
 const SCREEN_GUIDE_SHORTCUT_EVENT: &str = "screen-guide://shortcut";
 const SCREEN_GUIDE_SUBMIT_EVENT: &str = "screen-guide://submit";
 const SCREEN_GUIDE_STATE_EVENT: &str = "screen-guide://state";
-const SCREEN_GUIDE_NOTCH_ID: &str = "fndr-screen-guide-notch";
 const MAX_SCREEN_GUIDE_QUESTION_CHARS: usize = 800;
 const MAX_SCREEN_GUIDE_HISTORY_CHARS: usize = 1_200;
 const MAX_SCREEN_GUIDE_OCR_CHARS: usize = 4_000;
@@ -1356,16 +1354,8 @@ fn update_screen_guide_notch_with_enabled<R: tauri::Runtime>(
     enabled: bool,
     phase: ScreenGuideUiPhase,
 ) {
-    let Some(tray) = app.tray_by_id(SCREEN_GUIDE_NOTCH_ID) else {
-        return;
-    };
     let (title, tooltip) = screen_guide_notch_copy(enabled, phase);
-    if let Err(err) = tray.set_title(title) {
-        tracing::warn!("Screen Guide notch title update failed: {err}");
-    }
-    if let Err(err) = tray.set_tooltip(Some(tooltip)) {
-        tracing::warn!("Screen Guide notch tooltip update failed: {err}");
-    }
+    crate::privacy::recording::set_screen_guide_status(app, title.map(|title| (title, tooltip)));
 }
 
 fn publish_screen_guide_state<R: tauri::Runtime>(
@@ -1467,44 +1457,6 @@ fn reset_screen_guide_state_after_terminal<R: tauri::Runtime>(
     };
     if should_reset {
         reset_screen_guide_state(app);
-    }
-}
-
-/// The ⌘ mark, black on transparency, 22 pt at 2x: raw RGBA of
-/// `icons/tray-template.png` (regenerate both together).
-const MENU_BAR_TEMPLATE_RGBA: &[u8] = include_bytes!("../../../icons/tray-template.rgba");
-const MENU_BAR_ICON_SIZE: u32 = 44;
-
-/// Create the passive OS-managed companion beside the Mac notch. The icon is
-/// always present while FNDR runs; only bounded state glyphs and fixed copy are
-/// shown so questions, answers, file names, and errors never enter menu-bar UI.
-pub fn create_screen_guide_notch_companion<R: tauri::Runtime>(app: &AppHandle<R>) -> bool {
-    if app.tray_by_id(SCREEN_GUIDE_NOTCH_ID).is_some() {
-        return true;
-    }
-
-    let mut builder = TrayIconBuilder::with_id(SCREEN_GUIDE_NOTCH_ID)
-        .tooltip("FNDR — Screen Guide is off")
-        .show_menu_on_left_click(false);
-    // A template image is drawn from its alpha alone, so it must be the
-    // glyph on transparency. The app icon's opaque background showed as a
-    // white square in the menu bar.
-    let icon = tauri::image::Image::new(
-        MENU_BAR_TEMPLATE_RGBA,
-        MENU_BAR_ICON_SIZE,
-        MENU_BAR_ICON_SIZE,
-    );
-    builder = builder.icon(icon).icon_as_template(true);
-
-    match builder.build(app) {
-        Ok(_) => {
-            update_screen_guide_notch(app, ScreenGuideUiPhase::Idle);
-            true
-        }
-        Err(err) => {
-            tracing::warn!("Screen Guide notch companion could not start: {err}");
-            false
-        }
     }
 }
 
@@ -4854,18 +4806,6 @@ fn cancel_screen_guide_for_privacy_reason<R: tauri::Runtime>(
 
 #[cfg(test)]
 mod tests {
-
-    #[test]
-    fn menu_bar_icon_is_a_glyph_on_transparency() {
-        let size = MENU_BAR_ICON_SIZE as usize;
-        assert_eq!(MENU_BAR_TEMPLATE_RGBA.len(), size * size * 4);
-        let alpha = |x: usize, y: usize| MENU_BAR_TEMPLATE_RGBA[(y * size + x) * 4 + 3];
-        assert_eq!(alpha(0, 0), 0, "corners are transparent, not a square");
-        assert!(
-            MENU_BAR_TEMPLATE_RGBA.chunks(4).any(|px| px[3] > 200),
-            "the glyph is drawn"
-        );
-    }
 
     use super::*;
 

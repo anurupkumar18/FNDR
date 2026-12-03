@@ -1,0 +1,163 @@
+{
+  "date": "2026-11-30",
+  "baseline_revision": "6dbf7f54",
+  "host_scope": "Apple Silicon development host, 48 GB memory; not an 8 GB qualification",
+  "asset_manifest": {
+    "repository": "Qwen/Qwen3-VL-2B-Instruct-GGUF",
+    "revision": "52d6c8ffea26cc873ac5ad116f8631268d7eb503",
+    "projector": {
+      "sha256": "f9a68fabba69c3b81e153367b2c7521030b0fa8bb0de400c9599c8e6725f9c82",
+      "size_bytes": 445053216
+    },
+    "main": {
+      "sha256": "089d75c52f4b7ffc56ba998ffc50aae89fcafc755f9e7208aacca281dca6c2ae",
+      "size_bytes": 1107409952
+    }
+  },
+  "lexical_probe": [
+    {
+      "stage": "owned-eval",
+      "reloads": 1,
+      "exit": 0,
+      "elapsed_seconds": 3.080532583000604
+    },
+    {
+      "stage": "owned-decode",
+      "reloads": 1,
+      "exit": 0,
+      "elapsed_seconds": 2.5816000839695334
+    },
+    {
+      "stage": "owned-repeat",
+      "reloads": 8,
+      "exit": 0,
+      "elapsed_seconds": 24.76359450002201
+    },
+    {
+      "stage": "shared-repeat",
+      "reloads": 3,
+      "exit": 0,
+      "elapsed_seconds": 8.646130791981705
+    }
+  ],
+  "public_baseline": {
+    "revision": "6dbf7f54",
+    "exit": -6,
+    "elapsed_seconds": 5.365
+  },
+  "candidate_initial_validation": [
+    {
+      "stage": "pixel-catalog-tests",
+      "exit": 0,
+      "elapsed_seconds": 11.427
+    },
+    {
+      "stage": "pixel-download-tests",
+      "exit": 0,
+      "elapsed_seconds": 10.654
+    },
+    {
+      "stage": "pixel-candidate-build",
+      "exit": 0,
+      "elapsed_seconds": 32.116
+    },
+    {
+      "stage": "pixel-production-candidate",
+      "exit": 0,
+      "elapsed_seconds": 5.789
+    },
+    {
+      "stage": "pixel-native-lifecycle",
+      "exit": 0,
+      "elapsed_seconds": 23.186
+    }
+  ],
+  "full_parsed_output_sha256": "5c8a16dc5f92105e7b067dc92422df3850116f015bf6ff5a9b08f0b589748327",
+  "baseline_released_rss_kib": 5321088,
+  "candidate_released_rss_kib": 93792,
+  "output_quality_limit": "Synthetic image has two rectangles; preserved baseline output incorrectly describes three. Parity does not certify vision accuracy.",
+  "candidate_final_validation": [
+    {
+      "stage": "pixel-final-units",
+      "exit": 0,
+      "elapsed_seconds": 42.231
+    },
+    {
+      "stage": "pixel-final-catalog",
+      "exit": 0,
+      "elapsed_seconds": 10.48
+    },
+    {
+      "stage": "pixel-final-download",
+      "exit": 0,
+      "elapsed_seconds": 10.48
+    },
+    {
+      "stage": "pixel-final-native",
+      "exit": 0,
+      "elapsed_seconds": 27.849
+    },
+    {
+      "stage": "pixel-final-example-build",
+      "exit": 0,
+      "elapsed_seconds": 30.883
+    },
+    {
+      "stage": "pixel-final-production",
+      "exit": 0,
+      "elapsed_seconds": 3.799
+    },
+    {
+      "stage": "pixel-final-main-check",
+      "exit": 0,
+      "elapsed_seconds": 22.146
+    },
+    {
+      "stage": "pixel-final-text-units",
+      "exit": 0,
+      "elapsed_seconds": 10.546
+    },
+    {
+      "stage": "pixel-final-production-two",
+      "exit": 0,
+      "elapsed_seconds": 5.094
+    }
+  ],
+  "candidate_final_teardown_rss_kib": 93280,
+  "rss_scope": "Process RSS after explicit global native-model teardown; not AI-ready steady-state residency.",
+  "bundle_removal_validation": [
+    {
+      "stage": "pixel-bundle-removal-tests",
+      "exit": 0,
+      "elapsed_seconds": 21.052
+    },
+    {
+      "stage": "pixel-bundle-main-check",
+      "exit": 0,
+      "elapsed_seconds": 6.296
+    }
+  ],
+  "unqualified": [
+    "Packaged app lifecycle",
+    "Long-run RSS plateau",
+    "8 GB concurrent text/pixel operation",
+    "Vision accuracy"
+  ],
+  "addon_progress_validation": [
+    {
+      "stage": "pixel-addon-progress-tests",
+      "exit": 0,
+      "elapsed_seconds": 42.603
+    },
+    {
+      "stage": "pixel-addon-main-check",
+      "exit": 0,
+      "elapsed_seconds": 19.484
+    }
+  ],
+  "download_progress_scope": {
+    "fresh_bundle_bytes": 1552463168,
+    "main_only_addon_bytes": 445053216,
+    "existing_verified_files_credited": 0
+  }
+}

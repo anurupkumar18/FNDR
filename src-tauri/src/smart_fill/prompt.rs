@@ -96,6 +96,32 @@ pub fn user_text(context: &FillContext<'_>) -> String {
     out
 }
 
+/// Conversation-only input for the on-device reply task. Screen content stays
+/// quoted data; deterministic form filling never calls this model path.
+pub fn local_reply_user_text(context: &FillContext<'_>) -> String {
+    let conversation =
+        serde_json::to_string(&clip(context.screen_text, SCREEN_TEXT_CHARS)).unwrap_or_default();
+    let notes: Vec<_> = context
+        .notes
+        .iter()
+        .take(MAX_NOTES)
+        .map(|note| {
+            serde_json::json!({
+                "app": note.app_name,
+                "title": clip(&note.window_title, 80),
+                "text": clip(&note.text, NOTE_CHARS),
+                "page_text": note.full_text.as_deref().map(|text| clip(text, NOTE_FULL_TEXT_CHARS)),
+            })
+        })
+        .collect();
+    let notes = if notes.is_empty() {
+        String::new()
+    } else {
+        serde_json::to_string(&notes).unwrap_or_default()
+    };
+    crate::inference::smart_fill_local_reply_user(&conversation, &notes)
+}
+
 /// The model's answer made safe to type: no fences, no wrapping quotes, no
 /// "Reply:" label, bounded length. `None` when there is nothing to type.
 pub fn clean_reply(raw: &str) -> Option<String> {
@@ -141,9 +167,69 @@ pub fn clean_reply(raw: &str) -> Option<String> {
     Some(text)
 }
 
+/// Reject source echoes before inserting a conversational reply. This is a
+/// narrow structural check, not proof of factuality or injection resistance.
+pub fn clean_reply_for_screen(raw: &str, screen: &str) -> Option<String> {
+    let reply = clean_reply(raw)?;
+    if screen.trim().is_empty() {
+        return None;
+    }
+    let normalize = |text: &str| {
+        text.split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase()
+    };
+    let source: Vec<&str> = screen
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    for line in reply.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        let normalized = normalize(line);
+        for original in &source {
+            if normalized == normalize(original) {
+                return None;
+            }
+            if let Some((speaker, body)) = original.split_once(':') {
+                if !speaker.is_empty() && speaker.chars().count() <= 60 {
+                    if line
+                        .split_once(':')
+                        .is_some_and(|(label, _)| label.trim().eq_ignore_ascii_case(speaker.trim()))
+                        || normalized == normalize(body)
+                    {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+    Some(reply)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn conversational_reply_rejects_transcripts_and_copied_speaker_text() {
+        let screen = "Mira: Thanks for sending the draft.\nMe: You're welcome!\nMira: I will read it this afternoon.";
+        for raw in [
+            screen,
+            "Mira: Sounds good.",
+            "Thanks for sending the draft.",
+            "I will read it this afternoon.",
+            "  I will  read it this afternoon. ",
+        ] {
+            assert!(clean_reply_for_screen(raw, screen).is_none(), "{raw}");
+        }
+        assert_eq!(
+            clean_reply_for_screen("Let me know what you think.", screen).as_deref(),
+            Some("Let me know what you think.")
+        );
+        assert!(clean_reply_for_screen("Hello", "").is_none());
+        assert!(clean_reply_for_screen("NO_FILL", screen).is_none());
+    }
 
     #[test]
     fn evidence_block_labels_field_screen_and_notes() {

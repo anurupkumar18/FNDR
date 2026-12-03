@@ -71,6 +71,49 @@ body,
     opacity: 0.4;
 }
 
+/* Island: the camera sits in the middle column of these rows, so content
+   only ever flanks it (compact peek, and the open panel's top row). */
+.notch-peek.is-island {
+    padding: 0;
+}
+
+.notch-island-row {
+    display: grid;
+    align-items: center;
+    box-sizing: border-box;
+    padding: 0 14px;
+}
+
+.notch-island-row > :first-child {
+    justify-self: start;
+}
+
+.notch-island-row > :last-child {
+    justify-self: end;
+}
+
+.notch-island-bar {
+    flex: none;
+    padding: 0;
+    margin-bottom: 4px;
+}
+
+.notch-island-bar .notch-mode-toggle {
+    width: 112px;
+    margin: 0;
+}
+
+.notch-island-title,
+.notch-island-status {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 12px;
+    letter-spacing: 0.01em;
+    color: rgba(255, 255, 255, 0.72);
+    white-space: nowrap;
+}
+
 .notch-mark {
     width: 9px;
     height: 9px;

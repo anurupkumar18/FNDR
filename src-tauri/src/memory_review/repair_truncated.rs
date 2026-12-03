@@ -13,8 +13,8 @@
 //! model is called and nothing is invented. Running it twice changes nothing
 //! the second time.
 
+use super::pipeline::refresh_review_vectors;
 use crate::embedding::Embedder;
-use crate::memory_embedding_document::refresh_text_vectors;
 use crate::storage::{MemoryRecord, Store};
 use crate::summariser::narration_filter::{
     clean_or_fallback_display_summary, is_placeholder_summary, narration_filter_hits,
@@ -249,6 +249,7 @@ pub async fn repair_truncated_summaries(
         ..Default::default()
     };
     for mut record in records {
+        let before = record.clone();
         let relabelled = relabel_activity(&mut record);
         summary.relabelled += usize::from(relabelled);
         let reworded = reword_narration(&mut record);
@@ -269,16 +270,24 @@ pub async fn repair_truncated_summaries(
         // The activity label is not part of the embedded text.
         if text_change.is_none() {
             summary.vectors_kept += 1;
-        } else if refresh_text_vectors(&mut record, embedder) {
+        } else if refresh_review_vectors(&mut record, embedder) {
             summary.reembedded += 1;
         } else {
             summary.vectors_kept += 1;
         }
-        store
-            .replace_memory_preserving_chunks(&record)
+        super::pipeline::append_review_history(
+            &before,
+            &mut record,
+            chrono::Utc::now().timestamp_millis(),
+            "same_record_text_repair_v1",
+        )?;
+        if store
+            .replace_review_if_unchanged(&before, &record)
             .await
-            .map_err(|err| err.to_string())?;
-        summary.repaired += 1;
+            .map_err(|err| err.to_string())?
+        {
+            summary.repaired += 1;
+        }
     }
     Ok(summary)
 }

@@ -26,17 +26,54 @@ pub struct ParsedQuery {
     pub app: Option<String>,
 }
 
+/// A whole quoted query, code query, or unqualified filename is literal.
+/// Explicit observation language outside a filename still permits a time filter.
+pub fn literal_source_query(query: &str) -> bool {
+    let text = query.trim();
+    let lower = text.to_lowercase();
+    if lower.starts_with("code:") || (text.starts_with('"') && text.ends_with('"')) {
+        return true;
+    }
+    let literal_file = [".pdf", ".md", ".txt", ".docx", ".png", ".jpg", ".mp4"]
+        .iter()
+        .any(|suffix| lower.ends_with(suffix));
+    let padded = format!(" {lower} ");
+    let observed = [
+        " saw ", " seen ", " read ", " viewed ", " opened ", " from ", " on ", " last ",
+    ]
+    .iter()
+    .any(|word| padded.contains(word));
+    literal_file && !observed
+}
+
 pub fn parse_query_filters(
     query: &str,
     now: DateTime<Local>,
     known_apps: &[String],
 ) -> ParsedQuery {
     let mut spans: Vec<(usize, usize)> = Vec::new();
-
-    let time_found = find_time(query, now);
-    // "notes on Monday" with the monday.com app stored: the same words read
-    // as a day and an app. Read them as the day, and never cut them twice.
-    let app = find_app(query, known_apps, time_found.map(|(span, _)| span)).map(|(span, app)| {
+    if literal_source_query(query) {
+        return ParsedQuery {
+            text: query.trim().to_string(),
+            time: None,
+            app: None,
+        };
+    }
+    // Preserve byte offsets while excluding quoted literals from inferred filters.
+    static QUOTED: Lazy<Regex> = Lazy::new(|| Regex::new(r#""[^"]*""#).expect("quoted literal"));
+    let masked = QUOTED.replace_all(query, |capture: &regex::Captures<'_>| {
+        " ".repeat(capture[0].len())
+    });
+    let time_candidate = find_time(&masked, now);
+    let time_found = time_candidate.filter(|(span, _)| is_observation_time(&masked, *span));
+    // A literal "on Monday" is still a date phrase, not the monday.com app.
+    let protected_time = time_found.map(|(span, _)| span).or_else(|| {
+        time_candidate.and_then(|(span, _)| {
+            let phrase = masked[span.0..span.1].trim_start().to_ascii_lowercase();
+            (phrase.starts_with("on ") || phrase.starts_with("from ")).then_some(span)
+        })
+    });
+    let app = find_app(&masked, known_apps, protected_time).map(|(span, app)| {
         spans.push(span);
         app
     });
@@ -61,6 +98,40 @@ pub fn parse_query_filters(
         time,
         app,
     }
+}
+
+/// A date in the subject may describe an event rather than capture time.
+fn is_observation_time(query: &str, (start, end): (usize, usize)) -> bool {
+    static FUTURE_ACTION: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(r"(?i)\b(?:will|shall|going to|want to|intend to|hope to|plan to|planning to|scheduled to)\s+(?:(?:probably|maybe|also|soon)\s+)?(?:read|see|view|open|work|write|draft|send|say|capture|record)\b").expect("future action")
+    });
+    static OBSERVED: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(r"(?i)\b(?:saw|seen|viewed|opened|worked|working|wrote|drafted|sent|said|captured|recorded)\b").expect("observation intent")
+    });
+    static READ_ACTION: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(r"(?i)\b(?:i|we|you|they|he|she|did)\s+read\b").expect("read action")
+    });
+    static SCHEDULED: Lazy<Regex> =
+        Lazy::new(|| Regex::new(r"(?i)\b(?:scheduled|upcoming)\b").expect("scheduled event"));
+    if FUTURE_ACTION.is_match(query) {
+        return false;
+    }
+    let outside = format!("{} {}", &query[..start], &query[end..]);
+    let explicit = OBSERVED.is_match(&outside)
+        || READ_ACTION.is_match(&outside)
+        || query[..start]
+            .split_whitespace()
+            .last()
+            .is_some_and(|word| word.eq_ignore_ascii_case("read"));
+    if SCHEDULED.is_match(&outside) && !explicit {
+        return false;
+    }
+    outside.trim().is_empty()
+        || query[start..end]
+            .trim_start()
+            .to_ascii_lowercase()
+            .starts_with("from ")
+        || explicit
 }
 
 const NUMBER_WORDS: [&str; 14] = [
@@ -428,15 +499,19 @@ mod tests {
                 "the pandas error",
                 day_range(9, 28),
             ),
-            ("notes on Sep 30", "notes", day_range(9, 30)),
+            ("notes I read on Sep 30", "notes I read", day_range(9, 30)),
             ("notes from September 29", "notes", day_range(9, 29)),
             ("what I read on Thursday", "what I read", day_range(10, 1)),
             (
-                "standup notes last Saturday",
-                "standup notes",
+                "standup notes I saw last Saturday",
+                "standup notes I saw",
                 day_range(9, 26),
             ),
-            ("standup notes Saturday", "standup notes", day_range(10, 3)),
+            (
+                "standup notes I saw Saturday",
+                "standup notes I saw",
+                day_range(10, 3),
+            ),
         ];
         for (query, text, range) in cases {
             let parsed = parse(query);
@@ -455,7 +530,12 @@ mod tests {
                 at(3, 5),
                 at(3, 12),
             ),
-            ("the call this afternoon", "the call", at(3, 12), at(3, 17)),
+            (
+                "the call I saw this afternoon",
+                "the call I saw",
+                at(3, 12),
+                at(3, 17),
+            ),
             (
                 "the article I read last night",
                 "the article I read",
@@ -539,12 +619,58 @@ mod tests {
             "send the readout by Friday",
             "the grant report due October 9",
             "the invoice due today",
+            "team lunch on Friday",
+            "the call this afternoon",
+            "notes on Sep 30",
+            "standup notes Saturday",
+            "I will read Tuesday",
+            "I want to read Tuesday",
+            "I will probably read Tuesday",
+            "I read next Tuesday",
+            "read receipt Friday",
+            "scheduled discussion from yesterday",
         ] {
             let parsed = parse(query);
             assert_eq!(parsed.time, None, "{query}");
             assert_eq!(parsed.app, None, "{query}");
             assert_eq!(parsed.text, query, "{query}");
         }
+    }
+
+    #[test]
+    fn quoted_and_literal_filenames_do_not_become_observation_dates() {
+        for query in [
+            "today.md",
+            "Tuesday report.pdf",
+            "\"Tuesday report.pdf\"",
+            "code: Tuesday in Chrome",
+        ] {
+            let parsed = parse(query);
+            assert_eq!(parsed.time, None, "{query}");
+            assert_eq!(parsed.app, None, "{query}");
+        }
+        let parsed = parse("I saw \"Tuesday report.pdf\" yesterday");
+        assert_eq!(parsed.time, Some(day_range(10, 2)));
+        assert_eq!(parsed.text, "I saw \"Tuesday report.pdf\"");
+    }
+
+    #[test]
+    fn observed_dates_survive_future_words_in_the_subject() {
+        for query in [
+            "I read the deployment plan yesterday",
+            "I saw the upcoming meeting agenda yesterday",
+            "I read Next.js docs yesterday",
+        ] {
+            assert_eq!(parse(query).time, Some(day_range(10, 2)), "{query}");
+        }
+        assert_eq!(
+            parse("PDF embeddings read Tuesday").time,
+            Some(day_range(9, 29))
+        );
+        assert_eq!(
+            parse("PDF embeddings read Tuesday in Preview").time,
+            Some(day_range(9, 29))
+        );
     }
 
     #[test]
@@ -695,17 +821,33 @@ mod tests {
     #[test]
     fn an_app_whose_name_is_a_time_word_does_not_break_parsing() {
         let parsed = parse_query_filters("notes on Monday", now(), &tricky_apps());
-        assert!(parsed.time.is_some() || parsed.app.is_some());
-        assert!(!parsed.text.is_empty());
+        assert!(parsed.time.is_none());
+        assert!(parsed.app.is_none());
+        assert_eq!(parsed.text, "notes on Monday");
+    }
+
+    #[test]
+    fn ambiguous_event_date_remains_content_even_with_an_app_filter() {
+        for query in ["notes on Monday from Slack", "notes from Slack on Monday"] {
+            let parsed = parse_query_filters(query, now(), &tricky_apps());
+            assert_eq!(parsed.time, None, "{query}");
+            assert_eq!(parsed.app.as_deref(), Some("Slack"), "{query}");
+            assert_eq!(parsed.text, "notes on Monday", "{query}");
+        }
+        let named_app = parse_query_filters("notes in Monday", now(), &tricky_apps());
+        assert_eq!(named_app.app.as_deref(), Some("monday.com"));
     }
 
     #[test]
     fn overlapping_weekday_alias_does_not_hide_a_separate_app_filter() {
-        for query in ["notes on Monday from Slack", "notes from Slack on Monday"] {
+        for query in [
+            "notes I saw on Monday from Slack",
+            "notes I saw from Slack on Monday",
+        ] {
             let parsed = parse_query_filters(query, now(), &tricky_apps());
             assert_eq!(parsed.time, Some(day_range(9, 28)), "{query}");
             assert_eq!(parsed.app.as_deref(), Some("Slack"), "{query}");
-            assert_eq!(parsed.text, "notes", "{query}");
+            assert_eq!(parsed.text, "notes I saw", "{query}");
         }
     }
 }

@@ -289,7 +289,7 @@ impl QueryProfile {
     /// True when the raw query is an abstract concept (lowercase, no
     /// capitalised proper-noun heuristics, 1-3 tokens). Abstract concept
     /// queries need MORE semantic weight, not less.
-    fn is_abstract_concept_query(&self) -> bool {
+    pub(crate) fn is_abstract_concept_query(&self) -> bool {
         if !self.is_short_intent_query() {
             return false;
         }
@@ -1427,6 +1427,11 @@ fn bm25_like_score(
 
     score += phrase_alignment(profile, text) * 0.9;
     score
+}
+
+/// Share of the query's content words a memory's title, text and snippet hold.
+pub(crate) fn query_term_coverage(profile: &QueryProfile, result: &SearchResult) -> f32 {
+    term_coverage(profile, &merged_candidate_text(result))
 }
 
 fn term_coverage(profile: &QueryProfile, text: &str) -> f32 {

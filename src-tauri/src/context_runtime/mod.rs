@@ -16,7 +16,9 @@ use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use tauri::Emitter;
 
+pub mod answer_run;
 pub mod chunk_route;
+pub mod claim_support;
 pub mod composer;
 pub mod context_pack;
 pub mod entity_route;
@@ -160,15 +162,47 @@ struct SessionContextState {
     last_generated_at: i64,
 }
 
+/// Caller must hold `Store::source_projection_guard` until child writes finish.
+/// Exact membership is required: a consolidated-away ID is not a new source.
+pub(crate) async fn current_projection_source(
+    state: &AppState,
+    memory_id: &str,
+    stamp: &crate::privacy::policy::PolicyStamp,
+) -> Result<Option<MemoryRecord>, String> {
+    let mut rows = state
+        .store
+        .get_memories_by_ids(&[memory_id.to_string()])
+        .await
+        .map_err(|e| e.to_string())?;
+    let Some(record) = rows.remove(memory_id).filter(|row| row.id == memory_id) else {
+        return Ok(None);
+    };
+    let permitted = context_memory_is_visible(&record, &state.config.read().blocklist)
+        && !state.is_incognito.load(std::sync::atomic::Ordering::SeqCst);
+    if !permitted || !state.privacy_policy.is_current(stamp) {
+        return Ok(None);
+    }
+    Ok(Some(record))
+}
+
 pub async fn sync_memory_record(
     state: &AppState,
     record: &MemoryRecord,
     source_hint: Option<&str>,
 ) -> Result<ActivityEvent, String> {
-    if record.is_leaf_row() {
-        return Err("Leaf memories cannot become derived activity.".to_string());
-    }
-    let _ = state.graph.ingest_memory(record).await;
+    let stamp = state.privacy_policy.snapshot()?;
+    // Parent deletion, replacement and projection share admission. No model work
+    // or guarded parent mutator may be called from this child-write section.
+    let _write = state.store.source_projection_guard().await;
+    let current = current_projection_source(state, &record.id, &stamp)
+        .await?
+        .ok_or_else(|| "Memory is no longer available for derived activity.".to_string())?;
+    let record = &current;
+    state
+        .graph
+        .ingest_memory(record)
+        .await
+        .map_err(|e| e.to_string())?;
 
     let event = build_activity_event(state, record, source_hint).await?;
     state
@@ -210,14 +244,16 @@ pub async fn sync_memory_record(
         let handle_opt = state.app_handle.read().as_ref().cloned();
         if let Some(handle) = handle_opt {
             for session_id in subs {
-                if let Ok(delta) = build_context_delta(state, &session_id, None).await {
-                    let _ = handle.emit("context://delta", delta);
+                if let Ok(delta) = build_context_delta_admitted(state, &session_id, None).await {
+                    state.privacy_policy.publish_if_current(&stamp, || {
+                        let _ = handle.emit("context://delta", delta);
+                    })?;
                 }
             }
         }
     }
 
-    Ok(event)
+    state.privacy_policy.publish_if_current(&stamp, || event)
 }
 
 pub async fn sync_memory_records(
@@ -491,6 +527,7 @@ pub async fn build_context_pack(
     state: &AppState,
     request: ContextRequest,
 ) -> Result<ContextPack, String> {
+    let stamp = state.privacy_policy.snapshot()?;
     let budget_tokens = normalize_budget(request.budget_tokens);
     let mut excluded = Vec::new();
     let mut candidates = if request.query.trim().is_empty() {
@@ -539,6 +576,14 @@ pub async fn build_context_pack(
         if let Some(event) = ensure_event_for_result(state, result).await? {
             candidate_events.push(event);
         }
+    }
+    // Retrieval and lazy activity creation finish before admission; everything
+    // below is child reads/writes and cannot recurse into parent mutation.
+    let _write = state.store.source_projection_guard().await;
+    if state.is_incognito.load(std::sync::atomic::Ordering::SeqCst)
+        || !state.privacy_policy.is_current(&stamp)
+    {
+        return Err("Privacy changed while preparing context.".into());
     }
     let mut events = Vec::new();
     let mut seen_event_ids = HashSet::new();
@@ -714,7 +759,7 @@ pub async fn build_context_pack(
         )?;
     }
 
-    Ok(pack)
+    state.privacy_policy.publish_if_current(&stamp, || pack)
 }
 
 pub async fn build_code_context(
@@ -764,6 +809,23 @@ pub async fn build_code_context(
 }
 
 pub async fn build_context_delta(
+    state: &AppState,
+    session_id: &str,
+    since_timestamp: Option<i64>,
+) -> Result<ContextDelta, String> {
+    let stamp = state.privacy_policy.snapshot()?;
+    let _write = state.store.source_projection_guard().await;
+    if state.is_incognito.load(std::sync::atomic::Ordering::SeqCst)
+        || !state.privacy_policy.is_current(&stamp)
+    {
+        return Err("Privacy changed while preparing context.".into());
+    }
+    let delta = build_context_delta_admitted(state, session_id, since_timestamp).await?;
+    state.privacy_policy.publish_if_current(&stamp, || delta)
+}
+
+// Requires source_projection_guard. Called from proactive sync without relocking.
+async fn build_context_delta_admitted(
     state: &AppState,
     session_id: &str,
     since_timestamp: Option<i64>,
@@ -1322,6 +1384,7 @@ pub async fn compile_knowledge_pages(
         .list_activity_events(260, project_filter)
         .await
         .map_err(|e| e.to_string())?;
+    let events = retain_context_events(state, events).await?;
     if events.is_empty() {
         return Ok(Vec::new());
     }
@@ -1931,13 +1994,13 @@ async fn extract_entities(
 }
 
 async fn push_entity(
-    state: &AppState,
+    _state: &AppState,
     entities: &mut Vec<EntityRef>,
     seen: &mut HashSet<String>,
     entity_type: &str,
     candidate: &str,
     aliases: Vec<String>,
-    project: Option<&str>,
+    _project: Option<&str>,
 ) -> Result<(), String> {
     let trimmed = candidate.trim();
     if trimmed.is_empty() {
@@ -1948,22 +2011,8 @@ async fn push_entity(
         return Ok(());
     }
 
-    if let Some(alias) = state
-        .store
-        .resolve_entity_alias(&alias_key, project)
-        .await
-        .map_err(|e| e.to_string())?
-    {
-        entities.push(EntityRef {
-            canonical_id: alias.canonical_id,
-            canonical_name: alias.canonical_name,
-            entity_type: alias.entity_type,
-            confidence: alias.confidence,
-            aliases,
-        });
-        return Ok(());
-    }
-
+    // Legacy alias rows have no source dependencies. Reusing their names or
+    // confidence can reintroduce erased/private content into a fresh source.
     entities.push(EntityRef {
         canonical_id: canonical_entity_id(entity_type, trimmed),
         canonical_name: trimmed.to_string(),
@@ -2700,6 +2749,7 @@ fn memory_to_evidence(record: &MemoryRecord, source_type: String) -> EvidenceRef
         snippet: trim_chars(&record.clean_text, 220),
         timestamp: record.timestamp,
         privacy_class: classify_privacy(record),
+        ..Default::default()
     }
 }
 
@@ -3344,6 +3394,17 @@ pub(crate) async fn retrieve_fused(
     time_filter: Option<&str>,
     app_filter: Option<&str>,
 ) -> FusedRetrieval {
+    retrieve_fused_controlled(state, query, limit, time_filter, app_filter, None).await
+}
+
+pub(crate) async fn retrieve_fused_controlled(
+    state: &AppState,
+    query: &str,
+    limit: usize,
+    time_filter: Option<&str>,
+    app_filter: Option<&str>,
+    control: Option<&crate::inference::InferenceRunControl>,
+) -> FusedRetrieval {
     let plan = query_plan::plan(query, &query_plan::PlanHints::default());
     let weights = context_pack::FusionWeights::for_intent(plan.intent);
 
@@ -3369,7 +3430,17 @@ pub(crate) async fn retrieve_fused(
     let search_config = state.config.read().search.clone().normalized();
     // A loaded local model widens short abstract queries before they are
     // embedded, as Search did before it moved onto `retrieve` (VS-25).
-    let expansion = crate::search::llm_query_expansion(inference.as_deref(), query).await;
+    let expansion = match (control, inference.as_deref()) {
+        (Some(control), Some(engine))
+            if crate::search::QueryProfile::from_query(query).is_abstract_concept_query() =>
+        {
+            engine
+                .expand_search_query_controlled(query, control.clone())
+                .await
+        }
+        (Some(_), _) => Vec::new(),
+        (None, _) => crate::search::llm_query_expansion(inference.as_deref(), query).await,
+    };
     let mut ctx = retrieval_routes::RouteCtx::new(&state.store, &search_config)
         .with_limits(
             limit.max(ROUTE_CANDIDATE_POOL),
@@ -3410,27 +3481,48 @@ pub async fn run_query(
     limit: usize,
     mode: ComposeMode,
 ) -> Result<context_pack::ComposedAnswer, String> {
+    run_query_controlled(state, query, query, limit, mode, None).await
+}
+
+pub(crate) async fn run_query_controlled(
+    state: &AppState,
+    question: &str,
+    retrieval_query: &str,
+    limit: usize,
+    mode: ComposeMode,
+    control: Option<&crate::inference::InferenceRunControl>,
+) -> Result<context_pack::ComposedAnswer, String> {
+    if let Some(control) = control {
+        control.check()?;
+    }
     // Through `retrieve`, so Ask reads time and app phrases as filters the
     // same way Search and agents do (VS-11).
     let request = RetrieveRequest {
-        query: query.to_string(),
+        query: retrieval_query.to_string(),
         limit,
         ..Default::default()
     };
     let (
         _,
         FusedRetrieval {
-            plan,
+            mut plan,
             weights,
             route_hits,
             fused,
             inference,
             ..
         },
-    ) = retrieve::retrieve_with_fused(state, &request).await;
+    ) = retrieve::retrieve_with_fused_controlled(state, &request, control).await;
+    if let Some(control) = control {
+        control.check()?;
+    }
+    plan.raw = question.to_string();
     let debug_trace = search_debug_trace(&plan, &route_hits, &fused, &weights);
     let blocklist = state.config.read().blocklist.clone();
     let evidence = evidence_pack::collect_evidence(&fused, &state.store, &blocklist).await;
+    if let Some(control) = control {
+        control.check()?;
+    }
     let outcome = verifier::verify(&plan, &fused, &evidence);
 
     let answer = match mode {
@@ -3447,13 +3539,15 @@ pub async fn run_query(
             }
         }
         ComposeMode::Answer => {
-            let mut answer = composer::compose_answer(
+            let mut answer = composer::compose_answer_controlled(
                 &plan,
                 &fused,
                 &evidence,
                 outcome,
                 inference.as_deref(),
                 &state.store,
+                control,
+                Some(retrieval_query),
             )
             .await;
             answer.debug_trace = Some(debug_trace);
@@ -3461,6 +3555,27 @@ pub async fn run_query(
         }
     };
 
+    if let Some(control) = control {
+        control.check()?;
+        let ids = fused
+            .iter()
+            .map(|hit| hit.memory_id.clone())
+            .collect::<Vec<_>>();
+        let records = state
+            .store
+            .get_memories_by_ids(&ids)
+            .await
+            .map_err(|error| error.to_string())?;
+        let blocklist = state.config.read().blocklist.clone();
+        if ids.iter().any(|id| {
+            records
+                .get(id)
+                .is_none_or(|record| !retrieve::memory_is_visible(record, &blocklist))
+        }) {
+            return Err("The answer's sources are no longer available.".into());
+        }
+        control.check()?;
+    }
     Ok(answer)
 }
 
@@ -3556,6 +3671,72 @@ mod tests {
         }
     }
 
+    #[test]
+    fn conversation_fixture_compares_independent_and_contextual_retrieval() {
+        use sha2::{Digest, Sha256};
+        use std::sync::{atomic::AtomicBool, Arc};
+        use std::time::{Duration, Instant};
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let state = context_visibility_state(dir.path());
+        rt.block_on(async {
+            let cases = [
+                ("auth", "authentication", "reject expired tokens before session lookup"),
+                ("billing", "billing", "calculate invoice totals before applying credits"),
+                ("release", "deployment", "wait for the staging checks before rollout"),
+            ];
+            let rows = cases.iter().map(|(id, topic, reason)| {
+                let mut record = context_visibility_record(id);
+                record.window_title = format!("{topic} implementation {id}.rs");
+                record.text = format!("{topic} implementation in {id}.rs.\nReason: {reason}.");
+                record.clean_text = record.text.clone();
+                record.snippet = record.text.clone();
+                record.url = Some(format!("https://example.test/{id}.rs"));
+                record.raw_evidence = serde_json::json!({"source_evidence": {
+                    "version": 1, "source_sha256": format!("{:x}", Sha256::digest(record.text.as_bytes())), "issues": [],
+                    "statements": [{"kind": "observation", "line": 2, "quote": record.text}]
+                }}).to_string();
+                record
+            }).collect::<Vec<_>>();
+            state.store.add_batch_preserving_ids(&rows).await.unwrap();
+            let control = || crate::inference::InferenceRunControl {
+                cancelled: Arc::new(AtomicBool::new(false)), deadline: Instant::now() + Duration::from_secs(60),
+            };
+            let baseline = run_query(&state, "Why?", 12, ComposeMode::Cards).await.unwrap();
+            let baseline_top = baseline.cards.first().map(|card| card.id.clone());
+            let mut independent_top1 = 0;
+            let mut contextual_top1 = 0;
+            let mut answered = 0;
+            let mut correct_observations = 0;
+            let mut emitted_observations = 0;
+            for (id, topic, reason) in cases {
+                independent_top1 += usize::from(baseline_top.as_deref() == Some(id));
+                let (_, scope) = answer_run::scoped_query(&format!("{topic}?"), None).unwrap();
+                let (query, _) = answer_run::scoped_query("Why?", Some(&scope)).unwrap();
+                let result = run_query_controlled(&state, "Why?", &query, 12, ComposeMode::Cards, Some(&control())).await.unwrap();
+                contextual_top1 += usize::from(result.cards.first().is_some_and(|card| card.id == id));
+                let ids = result.cards.iter().map(|card| card.id.clone()).collect::<Vec<_>>();
+                let records = state.store.get_memories_by_ids(&ids).await.unwrap();
+                let observations = claim_support::observations(&result.evidence, &result.cards, &records, topic, "Why?", &[]);
+                answered += usize::from(!observations.is_empty());
+                emitted_observations += observations.len();
+                correct_observations += observations.iter().filter(|observation| observation.memory_ids.iter().any(|source| source == id) && observation.quote.contains(reason)).count();
+            }
+            println!("independent top-1: {independent_top1}/3; contextual top-1: {contextual_top1}/3; observation answerability: {answered}/3; source precision: {correct_observations}/{emitted_observations}");
+            assert_eq!(answered, cases.len(), "selected observations did not answer all frozen cases");
+            assert_eq!(correct_observations, emitted_observations, "an unrelated source observation was emitted");
+            assert_eq!(contextual_top1, cases.len(), "contextual top-1 failed on the frozen cases");
+            assert!(contextual_top1 > independent_top1, "follow-up scope did not improve top-1 on the frozen cases");
+            let (_, scope) = answer_run::scoped_query("authentication?", None).unwrap();
+            let query = answer_run::scoped_query("Open the implementation.", Some(&scope)).unwrap().0;
+            let result = run_query_controlled(&state, "Open the implementation.", &query, 12, ComposeMode::Cards, Some(&control())).await.unwrap();
+            assert_eq!(result.cards.first().map(|card| card.id.as_str()), Some("auth"));
+            assert!(result.cards.first().and_then(|card| card.reopen_target.as_ref()).is_some());
+            let switched = answer_run::scoped_query("billing?", Some(&scope)).unwrap();
+            assert_eq!(switched.0, "billing?");
+        });
+    }
+
     fn context_visibility_event(id: &str, memory_id: &str, summary: &str) -> ActivityEvent {
         ActivityEvent {
             id: id.into(),
@@ -3575,6 +3756,211 @@ mod tests {
             next_steps: vec![summary.into()],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn projection_reloads_current_parent_and_refuses_deleted_private_or_redirected_sources() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let state = context_visibility_state(dir.path());
+        rt.block_on(async {
+            let mut stale = context_visibility_record("current");
+            stale.snippet = "STALE_PAYLOAD".into();
+            let mut current = stale.clone();
+            current.snippet = "Current retained observation".into();
+            current.consolidated_from = vec!["redirected".into()];
+            let mut private = context_visibility_record("private");
+            private.app_name = "PrivateWorkspace".into();
+            let deleted = context_visibility_record("deleted");
+            state
+                .store
+                .add_batch_preserving_ids(&[current, private.clone(), deleted.clone()])
+                .await
+                .unwrap();
+            state.store.delete_memory_by_id(&deleted.id).await.unwrap();
+            state.config.write().blocklist = vec!["privateworkspace".into()];
+            for refused in [
+                private,
+                deleted,
+                context_visibility_record("missing"),
+                context_visibility_record("redirected"),
+            ] {
+                assert!(sync_memory_record(&state, &refused, None).await.is_err());
+            }
+            assert!(state
+                .store
+                .list_activity_events(20, None)
+                .await
+                .unwrap()
+                .is_empty());
+            assert!(state.store.get_all_nodes().await.unwrap().is_empty());
+            let event = sync_memory_record(&state, &stale, None).await.unwrap();
+            assert!(event.summary.starts_with("Current retained observation"));
+            let events = state.store.list_activity_events(20, None).await.unwrap();
+            assert_eq!(events.len(), 1);
+            assert!(!serde_json::to_string(&events)
+                .unwrap()
+                .contains("STALE_PAYLOAD"));
+            assert!(
+                !serde_json::to_string(&state.store.get_all_nodes().await.unwrap())
+                    .unwrap()
+                    .contains("STALE_PAYLOAD")
+            );
+        });
+    }
+
+    #[test]
+    fn projection_does_not_reuse_unattributed_alias_content() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let state = context_visibility_state(dir.path());
+        rt.block_on(async {
+            let mut old = context_visibility_event("old", "missing", "PRIVATE_OLD");
+            old.entities.push(EntityRef {
+                canonical_id: "private-canonical".into(),
+                canonical_name: "PRIVATE_ALIAS".into(),
+                entity_type: "project".into(),
+                aliases: vec!["Atlas".into()],
+                ..Default::default()
+            });
+            state
+                .store
+                .upsert_entity_aliases(&build_alias_records(&old))
+                .await
+                .unwrap();
+            state.store.upsert_activity_events(&[old]).await.unwrap();
+            let row = context_visibility_record("visible");
+            state
+                .store
+                .add_batch_preserving_ids(&[row.clone()])
+                .await
+                .unwrap();
+            let event = sync_memory_record(&state, &row, None).await.unwrap();
+            assert!(!serde_json::to_string(&event).unwrap().contains("PRIVATE_"));
+            let pages = compile_knowledge_pages(&state, Some("Atlas"))
+                .await
+                .unwrap();
+            assert!(!serde_json::to_string(&pages).unwrap().contains("PRIVATE_"));
+        });
+    }
+
+    #[test]
+    fn projection_erasure_clears_owned_and_unattributed_derivatives_and_survivor_rebuilds() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let state = std::sync::Arc::new(context_visibility_state(dir.path()));
+        rt.block_on(async {
+            let mut erased = context_visibility_record("erased-source");
+            erased.snippet = "ERASED_SECRET".into();
+            erased.project = "ErasedProject".into();
+            let survivor = context_visibility_record("survivor");
+            state
+                .store
+                .add_batch_preserving_ids(&[erased.clone(), survivor.clone()])
+                .await
+                .unwrap();
+            for row in [&erased, &survivor] {
+                sync_memory_record(&state, row, None).await.unwrap();
+                state.enqueue_graph_from_flushed_memory(row);
+            }
+            crate::ipc::commands::commit_graph_updates_now(state.clone())
+                .await
+                .unwrap();
+            build_context_delta(&state, "erasure-session", Some(0))
+                .await
+                .unwrap();
+            assert!(!state
+                .store
+                .list_context_deltas(10, None)
+                .await
+                .unwrap()
+                .is_empty());
+            state.store.delete_memory_by_id(&erased.id).await.unwrap();
+            assert!(sync_memory_record(&state, &erased, None).await.is_err());
+            state.enqueue_graph_from_flushed_memory(&erased);
+            crate::ipc::commands::commit_graph_updates_now(state.clone())
+                .await
+                .unwrap();
+            let events = state.store.list_activity_events(20, None).await.unwrap();
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].memory_id, survivor.id);
+            assert!(state
+                .store
+                .list_context_deltas(10, None)
+                .await
+                .unwrap()
+                .is_empty());
+            assert!(state
+                .store
+                .get_project_context("ErasedProject")
+                .await
+                .unwrap()
+                .is_none());
+            assert!(state.store.get_all_nodes().await.unwrap().is_empty());
+            let graph = crate::graph::graph_store::GraphStore::new(state.store.clone());
+            assert!(graph
+                .all_nodes()
+                .await
+                .unwrap()
+                .iter()
+                .all(|n| !n.source_memory_ids.contains(&erased.id)));
+            assert!(state
+                .store
+                .get_memories_by_ids(&[survivor.id.clone()])
+                .await
+                .unwrap()
+                .contains_key(&survivor.id));
+            sync_memory_record(&state, &survivor, None).await.unwrap();
+            assert!(!state.store.get_all_nodes().await.unwrap().is_empty());
+            assert!(state
+                .store
+                .get_project_context("Atlas")
+                .await
+                .unwrap()
+                .is_some());
+            let json = serde_json::to_string(&state.store.get_all_nodes().await.unwrap()).unwrap();
+            assert!(!json.contains("ERASED_SECRET"));
+        });
+    }
+
+    #[test]
+    fn projection_waiting_for_admission_cannot_pass_a_prior_delete() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let state = context_visibility_state(dir.path());
+        rt.block_on(async {
+            let row = context_visibility_record("queued-source");
+            state
+                .store
+                .add_batch_preserving_ids(&[row.clone()])
+                .await
+                .unwrap();
+            let guard = state.store.source_projection_guard().await;
+            let deletion = state.store.delete_memory_by_id(&row.id);
+            tokio::pin!(deletion);
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(5), &mut deletion)
+                    .await
+                    .is_err()
+            );
+            let projection = sync_memory_record(&state, &row, None);
+            tokio::pin!(projection);
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(5), &mut projection)
+                    .await
+                    .is_err()
+            );
+            drop(guard);
+            deletion.await.unwrap();
+            assert!(projection.await.is_err());
+            assert!(state.store.get_all_nodes().await.unwrap().is_empty());
+            assert!(state
+                .store
+                .list_activity_events(20, None)
+                .await
+                .unwrap()
+                .is_empty());
+        });
     }
 
     #[test]

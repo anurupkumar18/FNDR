@@ -5,9 +5,7 @@
 pub mod pack;
 pub(crate) mod work_names;
 
-use crate::inference::extraction_evidence::{
-    has_source_evidence, render_source_statements, source_evidence_sets_from_raw,
-};
+use crate::inference::extraction_evidence::{has_source_evidence, render_source_statements};
 use crate::storage::{MemoryRecord, Store};
 use crate::tasks::extract_from_memory::{
     extract_task_candidates, is_internal_extraction_issue, TaskCandidate,
@@ -235,7 +233,10 @@ fn build_thread(
     for record in &group {
         evidence.push(record.id.clone());
         let source_backed = has_source_evidence(&record.raw_evidence);
-        for snapshot in source_evidence_sets_from_raw(&record.raw_evidence) {
+        for snapshot in crate::memory_review::source::current_source_evidence(record)
+            .ok()
+            .flatten()
+        {
             let text = render_source_statements(&snapshot);
             if !text.trim().is_empty() {
                 candidates.push(PackItem {
@@ -493,6 +494,8 @@ mod tests {
     #[test]
     fn source_backed_resume_packs_observations_without_suggesting_tasks() {
         let mut observed = record("observed-chat", "Draft", 1_800_000_000_000);
+        observed.app_name = "Chat".into();
+        observed.window_title = "Draft review".into();
         let quote = "Mira: I will review the draft after approval.";
         observed.next_steps = vec!["INVENTED_PENDING_TASK".into()];
         observed.errors = vec!["The preview reported a validation failure.".into()];
@@ -522,6 +525,30 @@ mod tests {
             !packed.contains("INVENTED_PENDING_TASK"),
             "stale next steps must not re-enter the resume pack"
         );
+    }
+
+    #[test]
+    fn resume_omits_unattributed_merged_source_history() {
+        let mut visible = record("visible", "Draft", 1_800_000_000_000);
+        visible.app_name = "Chat".into();
+        visible.window_title = "Draft review".into();
+        let evidence = |quote: &str| serde_json::json!({"version":1,"source_sha256":"a".repeat(64),"issues":[],"statements":[{"kind":"observation","line":1,"quote":quote}]});
+        visible.raw_evidence =
+            serde_json::json!({"source_evidence":evidence("Current allowed observation.")})
+                .to_string();
+        let mut merged = visible.clone();
+        merged.id = "merged".into();
+        merged.consolidated_from = vec!["private-parent".into()];
+        merged.raw_evidence = serde_json::json!({"source_evidence":evidence("Current source"),"source_evidence_history":[evidence("PRIVATE older observation.")]}).to_string();
+        let thread = build_thread(
+            vec![visible, merged],
+            &Default::default(),
+            1_800_000_060_000,
+            1000,
+        );
+        let packed = serde_json::to_string(&thread.pack).unwrap();
+        assert!(packed.contains("Current allowed observation."));
+        assert!(!packed.contains("PRIVATE older observation."));
     }
 
     #[test]

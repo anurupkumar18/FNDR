@@ -911,12 +911,7 @@ impl RealEmbedder {
             .map_err(|e| format!("Tokenization failed: {e}"))?;
 
         let batch_size = texts.len();
-        let seq_len = encodings
-            .iter()
-            .map(|e| e.get_ids().len())
-            .max()
-            .unwrap_or(0)
-            .min(self.contract.max_sequence_length);
+        let seq_len = inference_sequence_length(&encodings, self.contract);
 
         if seq_len == 0 {
             return Ok(vec![vec![0.0f32; self.contract.dimensions]; batch_size]);
@@ -1056,6 +1051,35 @@ impl RealEmbedder {
         );
         Ok(embeddings)
     }
+}
+
+/// MiniLM masks padding before attention and pooling. Omit only the trailing
+/// columns masked in every row; retain all token ids, positions and truncation.
+/// Other model contracts keep their original tensor shapes until measured.
+fn inference_sequence_length(
+    encodings: &[tokenizers::Encoding],
+    contract: TextEmbeddingContract,
+) -> usize {
+    let trim_padding = matches!(
+        contract.version,
+        crate::inference::model_config::EmbeddingContractVersion::V4MiniLm384
+    );
+    encodings
+        .iter()
+        .map(|encoding| {
+            if trim_padding {
+                encoding
+                    .get_attention_mask()
+                    .iter()
+                    .rposition(|mask| *mask != 0)
+                    .map_or(0, |last| last + 1)
+            } else {
+                encoding.get_ids().len()
+            }
+        })
+        .max()
+        .unwrap_or(0)
+        .min(contract.max_sequence_length)
 }
 
 #[derive(Debug, Clone)]
@@ -1391,6 +1415,44 @@ fn normalize(vec: &mut [f32]) {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn minilm_trims_only_shared_trailing_padding() {
+        fn encoding(mask: Vec<u32>) -> tokenizers::Encoding {
+            tokenizers::Encoding::new(
+                vec![0; mask.len()],
+                vec![0; mask.len()],
+                vec![String::new(); mask.len()],
+                vec![None; mask.len()],
+                vec![(0, 0); mask.len()],
+                vec![0; mask.len()],
+                mask,
+                Vec::new(),
+                Default::default(),
+            )
+        }
+        let rows = vec![
+            encoding(vec![1, 1, 0, 0, 0, 0]),
+            encoding(vec![0, 1, 0, 1, 0, 0]),
+        ];
+        let contract = active_embedding_contract();
+        assert_eq!(inference_sequence_length(&rows, contract), 4);
+        assert_eq!(inference_sequence_length(&[], contract), 0);
+        assert_eq!(
+            inference_sequence_length(&[encoding(vec![0; 6])], contract),
+            0
+        );
+        assert_eq!(
+            inference_sequence_length(&[encoding(vec![1; 600])], contract),
+            512
+        );
+        for other in [
+            embedding_v5_contract(),
+            crate::inference::model_config::embedding_v6_contract(256).unwrap(),
+        ] {
+            assert_eq!(inference_sequence_length(&rows, other), 6);
+        }
+    }
 
     #[test]
     fn query_admission_preserves_legacy_text_and_cloned_handle_state() {

@@ -33,6 +33,7 @@ import {
     setAppleModelEnabled,
 } from "@/shared/ipc/onboarding";
 import { useTauriEvent } from "@/shared/hooks/useTauriEvent";
+import { useModelDownloadStatus } from "@/shared/hooks/useModelDownloadStatus";
 import { STORAGE_KEYS } from "@/shared/utils/config";
 import {
     applyPalette,
@@ -61,6 +62,7 @@ import {
     type ActivityTraceStatus,
 } from "@/shared/activity/activityTrace";
 import { PrivacyPanel } from "./PrivacyPanel";
+import { MemoryReviewControls } from "./MemoryReviewControls";
 import { ActionApprovalPanel } from "@/domains/actions/ActionApprovalPanel";
 import "./ControlPanel.css";
 
@@ -216,6 +218,10 @@ export function ControlPanel({
     const [profileMessage, setProfileMessage] = useState<string | null>(null);
     const [models, setModels] = useState<ModelInfo[]>([]);
     const [modelsMessage, setModelsMessage] = useState<string | null>(null);
+    const [startingImageModel, setStartingImageModel] = useState<string | null>(null);
+    const imageStartRef = useRef<string | null>(null);
+    const refreshedDownloadRef = useRef<string | null>(null);
+    const modelDownload = useModelDownloadStatus();
     const [appleModel, setAppleModel] = useState<AppleModelStatus | null>(null);
     const [appleModelBusy, setAppleModelBusy] = useState(false);
     const [appleModelError, setAppleModelError] = useState<string | null>(null);
@@ -555,6 +561,42 @@ export function ControlPanel({
     const settingsTabs = SETTINGS_TABS.map((tab) =>
         tab.id === "privacy" ? { ...tab, badge: privacyAlertCount } : tab,
     );
+
+    useEffect(() => {
+        const key = `${modelDownload.model_id}:${modelDownload.updated_at_ms}`;
+        if (modelDownload.state !== "completed" || modelDownload.error || !modelDownload.model_id
+            || !models.some((model) => model.id === modelDownload.model_id && model.pixel_available === false)
+            || refreshedDownloadRef.current === key) return;
+        refreshedDownloadRef.current = key;
+        let active = true;
+        void listAvailableModels().then((next) => {
+            if (active) {
+                setModels(next);
+                if (next.some((model) => model.id === modelDownload.model_id && model.pixel_available === true)) {
+                    setModelsMessage("Image support is ready.");
+                }
+            }
+        }).catch(() => {
+            if (active) setModelsMessage("Image support finished downloading. Reopen Settings to check its status.");
+        });
+        return () => { active = false; };
+    }, [modelDownload.state, modelDownload.error, modelDownload.model_id, modelDownload.updated_at_ms, models]);
+
+    const handleAddImageSupport = async (model: ModelInfo) => {
+        if (imageStartRef.current || !model.bundle_download_url) return;
+        imageStartRef.current = model.id;
+        setStartingImageModel(model.id);
+        setModelsMessage(null);
+        try {
+            await downloadModel(model.id, model.bundle_download_url, model.filename);
+            setModelsMessage(null);
+        } catch {
+            setModelsMessage("Image support could not be downloaded. The text model remains ready. Try again.");
+        } finally {
+            imageStartRef.current = null;
+            setStartingImageModel(null);
+        }
+    };
 
     const handleGetModel = async (model: ModelInfo) => {
         setModelsMessage(null);
@@ -963,6 +1005,10 @@ export function ControlPanel({
                                 </section>
                             </SettingsTabPanel>
                             <SettingsTabPanel idPrefix={TABS_ID} id="ai" active={settingsTab === "ai"} direction={tabDirection}>
+                                {settingsTab === "ai" && <section className="panel-section" aria-labelledby="settings-review-title">
+                                    <h3 id="settings-review-title">Memory review</h3>
+                                    <MemoryReviewControls enabled={isOpen} />
+                                </section>}
                                 <section className="panel-section settings-section--agent-access" aria-labelledby="settings-trust-title">
                                     <h3 id="settings-trust-title">Agent access</h3>
                                     <p className="section-hint">Choose whether connected assistants can save notes on this Mac.</p>
@@ -1041,6 +1087,26 @@ export function ControlPanel({
                                             <li>No local models are ready. Finish model setup to enable AI features.</li>
                                         )}
                                     </ul>
+                                    {readyModels.filter((model) => model.pixel_available === false && model.bundle_download_url).map((model) => {
+                                        const isDownload = modelDownload.model_id === model.id;
+                                        const busy = isDownload && ["preparing", "downloading", "finalizing"].includes(modelDownload.state);
+                                        const failed = isDownload && modelDownload.state === "failed";
+                                        return (
+                                            <div key={`${model.id}-image`} className="model-download-option">
+                                                <span>Image support for {model.name}. The text model is ready.</span>
+                                                {busy ? (
+                                                    <span role="status">Downloading image support · {Math.round(Math.min(100, Math.max(0, modelDownload.percent)))}%</span>
+                                                ) : startingImageModel === model.id ? (
+                                                    <span role="status">Starting image support…</span>
+                                                ) : (
+                                                    <button type="button" className="ui-action-btn btn-secondary" disabled={startingImageModel !== null} onClick={() => void handleAddImageSupport(model)}>
+                                                        Add image support
+                                                    </button>
+                                                )}
+                                                {failed && <span role="status">Image support could not be downloaded. The text model remains ready. Try again.</span>}
+                                            </div>
+                                        );
+                                    })}
                                     {models.filter((model) => !model.required && model.download_url !== "already_downloaded").map((model) => (
                                         <div key={model.id} className="model-download-option">
                                             <span><strong>{model.name}</strong> · {model.size_label} · {model.description}</span>

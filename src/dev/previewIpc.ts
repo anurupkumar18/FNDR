@@ -580,6 +580,9 @@ const previewRuntimeMetrics: RuntimeMetricsSnapshot = {
 };
 
 const previewReviewStatus: MemoryReviewWorkerStatus = {
+    configured_enabled: true, last_scan_at_ms: previewNow - 45_000,
+    pending_in_last_scan: 3, retry_in_last_scan: 0, quarantined_in_last_scan: 0,
+    completed_in_last_scan: 1, unchanged_in_last_scan: 2,
     queue_depth: 3,
     last_review_at_ms: previewNow - 45_000,
     last_error_kind: null,
@@ -871,6 +874,7 @@ function searchPreviewCards(
  */
 export function createPreviewIpcHandler(): PreviewIpcHandler {
     const files = createPreviewFilesHandler(emitPreviewEventIfAvailable);
+    const reviewStatus = { ...previewReviewStatus };
     let previewCaptureStatus: CaptureStatus = {
         ...captureStatus,
         pipeline: { ...captureStatus.pipeline },
@@ -996,25 +1000,28 @@ export function createPreviewIpcHandler(): PreviewIpcHandler {
         created_at_ms: Date.now(),
         expires_at_ms: Date.now() + 60_000,
     };
-    const previewOutputDoc = () => ({
+    const previewOutputDoc = (payload: unknown) => {
+        const args = payloadRecord(payload);
+        const start = Number(args?.startMs) || Date.now();
+        const end = Number(args?.endMs) || start;
+        const day = (value: number) => new Date(value).toLocaleDateString("en-US", { month: "short", day: "numeric" });
+        const range = day(start) === day(end) ? day(start) : `${day(start)} to ${day(end)}`;
+        return {
         id: "preview-output",
         kind: "standup" as const,
-        title: "Standup, Thursday",
-        start_ms: Date.now() - 86_400_000,
-        end_ms: Date.now(),
+        title: `Standup · ${range}`,
+        start_ms: start,
+        end_ms: end,
         generated_at_ms: Date.now(),
         model_polished: false,
-        sections: [
-            { heading: "Yesterday", lines: [
-                { text: "Reviewed the Home hierarchy and the accessibility checklist in Figma.", project: "FNDR", citations: [{ kind: "memory" as const, id: "1", memory_id: "preview-1" }] },
-                { text: "Merged the retrieval gate change and checked Recall at 5 stayed at 1.00.", project: "FNDR", citations: [{ kind: "memory" as const, id: "2", memory_id: "preview-2" }, { kind: "memory" as const, id: "3", memory_id: "preview-3" }] },
-            ] },
-            { heading: "Today", lines: [
-                { text: "Run the keyboard-only pass on the new panels.", project: "FNDR", citations: [{ kind: "memory" as const, id: "4", memory_id: "preview-4" }] },
-            ] },
-            { heading: "Blockers", lines: [] },
-        ],
-    });
+        policy_stamp: { session: "preview", generation: 0 },
+        coverage: "text_unavailable" as const,
+        sections: [{ heading: "Recorded observations", lines: [
+            { text: "Source recorded in Editor at 2026-11-30 09:00: Review the Atlas export plan.", project: null, citations: [{ kind: "memory" as const, id: "1", memory_id: "preview-1" }] },
+            { text: "Saved capture in Browser at 2026-11-30 10:30", project: null, citations: [{ kind: "memory" as const, id: "2", memory_id: "preview-2" }] },
+        ] }],
+    };
+    };
     const previewMcpStatus = () => ({
         running: true,
         endpoint: "http://127.0.0.1:49152/mcp",
@@ -1264,8 +1271,10 @@ export function createPreviewIpcHandler(): PreviewIpcHandler {
                         "Text you copy out of FNDR is as private as the place you paste it.",
                     ],
                 };
+            case "privacy_policy_stamp":
+                return { session: "preview", generation: 0 };
             case "generate_daily_output":
-                return previewOutputDoc();
+                return previewOutputDoc(payload);
             case "render_daily_output":
                 return "Standup, Thursday\n\nYesterday\n- Reviewed the Home hierarchy [1]\n";
             case "output_destination_status":
@@ -1482,7 +1491,12 @@ export function createPreviewIpcHandler(): PreviewIpcHandler {
                 }
                 return `Preview-only summary for “${query}”: ${snippets.slice(0, 2).join(" ")}`;
             }
-            case "fndr_answer": {
+            case "fndr_answer_register":
+                return "preview-ticket";
+            case "fndr_answer_stop":
+                return null;
+            case "fndr_answer":
+            case "fndr_answer_run": {
                 const query = requiredString(payload, "query", command);
                 const hasPreviewEvidence = /accessibility|browser|contrast|design|fndr|home|keyboard|permission|preview|roadmap|ui|ux/i.test(query);
                 const matchingCards = hasPreviewEvidence
@@ -1506,6 +1520,7 @@ export function createPreviewIpcHandler(): PreviewIpcHandler {
                             reason: "No preview memory matched this question.",
                         },
                         surfacing_reasons: [],
+                        policy_stamp: { session: "preview", generation: 0 },
                     };
                     return refusal;
                 }
@@ -1523,6 +1538,8 @@ export function createPreviewIpcHandler(): PreviewIpcHandler {
                         urls: [],
                     },
                     cards,
+                    conversation_scope: { user_intent: query, app: null, time: null },
+                    policy_stamp: { session: "preview", generation: 0 },
                     verify_outcome: { kind: "grounded", confidence: 0.94 },
                     surfacing_reasons: cards.map((card) => ({
                         headline: `Matched ${card.title}`,
@@ -1550,7 +1567,7 @@ export function createPreviewIpcHandler(): PreviewIpcHandler {
                     id, node_type: nodeType, label, confidence: 0.9, source_memory_ids: sourceIds,
                     created_at: createdAt, updated_at: createdAt, stale: false, metadata: {},
                 });
-                return {
+                return { value: {
                     nodes: [
                         ...projects.map((project) => node(`project:${project}`, "project", project, [])),
                         ...previewCards.map((card) => node(`memory:${card.id}`, "memory", card.title, [card.id])),
@@ -1564,7 +1581,7 @@ export function createPreviewIpcHandler(): PreviewIpcHandler {
                         })),
                     louvain: {},
                     cluster_0_name: "",
-                };
+                }, policy_stamp: { session: "preview", generation: 0 }, coverage: "incomplete" };
             }
             case "fndr_get_related_memories": {
                 const memoryId =
@@ -1923,7 +1940,16 @@ export function createPreviewIpcHandler(): PreviewIpcHandler {
             case "get_runtime_metrics":
                 return clonePreview(previewRuntimeMetrics);
             case "get_memory_review_status":
-                return { ...previewReviewStatus };
+                return { ...reviewStatus };
+            case "set_memory_review_enabled": {
+                const enabled = payloadRecord(payload)?.enabled;
+                if (typeof enabled !== "boolean") throw new Error("Preview review setting requires enabled.");
+                reviewStatus.configured_enabled = enabled;
+                reviewStatus.worker_enabled = enabled;
+                return { ...reviewStatus };
+            }
+            case "retry_memory_reviews":
+                return { reset: 0, processed: 0, deferred: false };
             case "get_privacy_proof":
                 return clonePreview(previewPrivacyProof);
             case "get_meeting_status":

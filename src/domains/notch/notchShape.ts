@@ -17,6 +17,7 @@ import type { NotchStyle } from "./notchMetrics";
 
 /** n = 2 is a plain circular corner; ~5 matches Apple's continuous corner. */
 const CONTINUOUS_CORNER_EXPONENT = 5;
+const CIRCULAR_CORNER_EXPONENT = 2;
 /** Segments per corner. 18 is smooth at the 60pt radius the open panel uses. */
 const CORNER_STEPS = 18;
 
@@ -47,12 +48,13 @@ function continuousCorner(
     radius: number,
     sx: number,
     sy: number,
-    swap: boolean
+    swap: boolean,
+    cornerExponent = CONTINUOUS_CORNER_EXPONENT
 ): string {
     if (radius <= 0) {
         return "";
     }
-    const exponent = 2 / CONTINUOUS_CORNER_EXPONENT;
+    const exponent = 2 / cornerExponent;
     const segments: string[] = [];
     for (let step = 1; step <= CORNER_STEPS; step += 1) {
         const theta = (Math.PI / 2) * (step / CORNER_STEPS);
@@ -100,22 +102,27 @@ function notchPath({ width, height, topRadius, bottomRadius }: NotchPathOptions)
         .join(" ");
 }
 
-/** The detached island: a rounded rectangle with continuous corners all round. */
-function pillPath({ width, height, topRadius, bottomRadius }: NotchPathOptions): string {
+/**
+ * The detached shapes: a rounded rectangle with continuous corners all round.
+ * The camera island is a true stadium like the hardware it grows from, so its
+ * corners are circular rather than continuous.
+ */
+function pillPath({ width, height, topRadius, bottomRadius, style }: NotchPathOptions): string {
     const limit = Math.min(width, height) / 2;
     const top = Math.max(0, Math.min(topRadius, limit));
     const bottom = Math.max(0, Math.min(bottomRadius, limit));
+    const n = style === "island" ? CIRCULAR_CORNER_EXPONENT : CONTINUOUS_CORNER_EXPONENT;
 
     return [
         `M ${point(top, 0)}`,
         `L ${point(width - top, 0)}`,
-        continuousCorner(width - top, top, top, 1, -1, true),
+        continuousCorner(width - top, top, top, 1, -1, true, n),
         `L ${point(width, height - bottom)}`,
-        continuousCorner(width - bottom, height - bottom, bottom, 1, 1, false),
+        continuousCorner(width - bottom, height - bottom, bottom, 1, 1, false, n),
         `L ${point(bottom, height)}`,
-        continuousCorner(bottom, height - bottom, bottom, -1, 1, true),
+        continuousCorner(bottom, height - bottom, bottom, -1, 1, true, n),
         `L ${point(0, top)}`,
-        continuousCorner(top, top, top, -1, -1, false),
+        continuousCorner(top, top, top, -1, -1, false, n),
         "Z",
     ]
         .filter(Boolean)

@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { getNodeDetail, type InsightGraphNode } from "@/shared/ipc/tauri";
+import { type InsightGraphNode } from "@/shared/ipc/tauri";
 import type { GraphEdgeView, GraphNodeView, RelationshipReason } from "./graph/types";
 
 export interface KnowledgeGraphSidePanelProps {
@@ -9,9 +9,11 @@ export interface KnowledgeGraphSidePanelProps {
     onSelectNode: (node: GraphNodeView) => void;
     onOpenContext?: (node: InsightGraphNode) => void;
     onFilterRelated?: (node: InsightGraphNode) => void;
-    /** Optional async fetcher override (testing). Defaults to getNodeDetail. */
+    /** Caller supplies an already policy-guarded fetcher. */
     fetchDetail?: (id: string) => Promise<InsightGraphNode | null>;
 }
+
+const noDetail = async (): Promise<InsightGraphNode | null> => null;
 
 function metaField(node: InsightGraphNode, key: string): string | null {
     const md = node.metadata;
@@ -35,7 +37,7 @@ export function KnowledgeGraphSidePanel({
     onSelectNode,
     onOpenContext,
     onFilterRelated,
-    fetchDetail = getNodeDetail,
+    fetchDetail = noDetail,
 }: KnowledgeGraphSidePanelProps) {
     const [detail, setDetail] = useState<InsightGraphNode | null>(null);
     const [previewError, setPreviewError] = useState(false);

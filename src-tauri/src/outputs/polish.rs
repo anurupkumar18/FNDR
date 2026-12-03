@@ -14,7 +14,7 @@ use std::future::Future;
 
 /// Only sections that tell what was done are reworded. Times, tasks and
 /// blockers keep their exact words.
-const POLISHED_HEADINGS: [&str; 2] = ["Yesterday", "Completed"];
+const POLISHED_HEADINGS: [&str; 2] = ["Selected period", "Completed"];
 /// Rewording may not grow a line by more than this factor.
 const MAX_GROWTH_PERCENT: usize = 150;
 
@@ -202,7 +202,7 @@ mod tests {
             model_polished: false,
             sections: vec![
                 Section {
-                    heading: "Yesterday".to_string(),
+                    heading: "Selected period".to_string(),
                     lines: vec![
                         line(SOURCE, "m1"),
                         line("Wrote the Birch migration plan today", "m2"),

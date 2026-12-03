@@ -25,6 +25,8 @@ Full documentation index (architecture, decisions, product notes, agent defaults
 - **Memory Vault**: full-screen browse surface for all memories, the global insight graph (Louvain-clustered layout), and per-project graph scopes (`src/domains/memory-vault/MemoryCardsPanel` + sidebar entry).
 - **Capture pipeline**: screen → OCR / text extraction → chunking → embedding → storage.
 - **Hybrid search**: vector + keyword retrieval with reranking as implemented in Rust.
+- **Privacy generation**: session-scoped monotonic policy state used to invalidate in-flight evidence consumers across block/restore, private-mode and destructive data changes. A final publication gate complements current source authorization; pending erasures deny admission, and abandoned erasures fail closed until restart. It is not a persistent permission grant. See ADR 043.
+- **Model admission**: one shared scheduling policy for local embeddings and text inference, with independent queues per resident backend. Foreground requests pass queued background work, FIFO is preserved within each class, and a waiting background request runs after four foreground admissions. Existing cancellation/deadlines remove queued work; an active native decode is not preemptible. See ADR 042.
 - **Files search**: optional local file finding in explicitly chosen folders. Its SQLite/FTS5 stores, 768-dimensional EmbeddingGemma 2 vectors, settings, indexing worker, and model helper are independent of screen memory. Available from onboarding, Settings, Quick Find, the notch, and Search. Debug builds enable it with empty roots; release builds require opt-in. See ADR 039.
 - **Parent-child RAG**: retrieval pattern where child chunks are searched first for precision, then matched chunks' parent records are fetched for full-context card synthesis. Governed by ADR 008.
 - **Sidecar**: Python helpers under `src-tauri/sidecars/` for transcription, agent, graph, TTS, etc.
@@ -49,6 +51,8 @@ Full documentation index (architecture, decisions, product notes, agent defaults
 - **Document path**: POSIX path decoded from a native app’s Accessibility `AXDocument` `file://` URL; used as the reopen file target ahead of LLM `files_touched`. Browsers keep http(s) URLs only.
 - **Reopen specific share**: vault-health aggregate of memories whose stored `reopen_kind` is `browser_url`, `file_path`, or `app_deep_link` (a page, file, or deep link target, not app-only).
 - **Reopen outcome**: typed result of one reopen attempt (`Opened`, `Missing`, `AppOnly`, and the rest of `ReopenOutcome`); session counters in Engine diagnostics only, reset when the app quits.
+
+- **Memory review history**: prior derived descriptions and structured outputs retained beside the source in `raw_evidence.review_history`. It is inspectable through the memory inspector, never source evidence. Conditional updates preserve intervening edits and deletions; see ADR 046.
 
 ## Default quality bar
 

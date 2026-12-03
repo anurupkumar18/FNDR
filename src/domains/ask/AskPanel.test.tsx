@@ -3,7 +3,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { AskPanel } from "./AskPanel";
 import { fndrAnswer, type ComposedAnswer, type MemoryCard } from "@/shared/ipc/tauri";
 
-vi.mock("@/shared/ipc/tauri", () => ({ fndrAnswer: vi.fn(), reopenMemory: vi.fn() }));
+vi.mock("@/shared/ipc/tauri", () => ({ fndrAnswer: vi.fn(), fndrAnswerStop: vi.fn().mockResolvedValue(undefined), listenPrivacyPolicyChanges: vi.fn().mockResolvedValue(() => {}), reopenMemory: vi.fn() }));
 
 const source: MemoryCard = {
     id: "demo-wed-chunking-paper",
@@ -52,7 +52,7 @@ describe("AskPanel", () => {
         expect(screen.getByText("First question")).toBeInTheDocument();
         expect(screen.getByText("Second question")).toBeInTheDocument();
         expect(screen.getByText("First grounded reply.")).toBeInTheDocument();
-        expect(screen.getByText("Each message searches local memories independently.")).toBeInTheDocument();
+        expect(screen.getByText("Follow-up questions can use the previous question’s topic.")).toBeInTheDocument();
     });
 
     it("starts a new chat without accepting a late reply from the previous one", async () => {
@@ -149,7 +149,9 @@ describe("AskPanel", () => {
         });
         fireEvent.click(screen.getByRole("button", { name: "Search & Ask" }));
         await screen.findByText(/512-token parents/);
-        expect(screen.getByRole("button", { name: "Open source" })).toBeInTheDocument();
+        fireEvent.click(screen.getByText("Related results (1)"));
+        fireEvent.click(screen.getByRole("button", { name: /Related memory · Preview/ }));
+        expect(screen.getByRole("button", { name: "Open original" })).toBeInTheDocument();
     });
 
     it("shows a grounded answer with clickable cited sources", async () => {
@@ -161,8 +163,12 @@ describe("AskPanel", () => {
         });
         fireEvent.click(screen.getByRole("button", { name: "Search & Ask" }));
         expect(await screen.findByText(/512-token parents with 128-token children\./)).toBeInTheDocument();
-        expect(screen.getByText("Grounded in 1 memory")).toBeInTheDocument();
-        fireEvent.click(screen.getByRole("button", { name: /Chunking paper results/ }));
+        expect(screen.getByText("Related memory: 1")).toBeInTheDocument();
+        fireEvent.click(screen.getByText("Related results (1)"));
+        fireEvent.click(screen.getByRole("button", { name: /Related memory · Preview/ }));
+        expect(screen.getByText("No retained source quote was returned with this result.")).toBeInTheDocument();
+        expect(onOpen).not.toHaveBeenCalled();
+        fireEvent.click(screen.getByRole("button", { name: "Open memory" }));
         expect(onOpen).toHaveBeenCalledWith("demo-wed-chunking-paper");
     });
 
@@ -180,23 +186,12 @@ describe("AskPanel", () => {
         });
         fireEvent.click(screen.getByRole("button", { name: "Search & Ask" }));
 
-        expect(screen.getByLabelText("Ask FNDR activity")).toHaveTextContent(
-            "Requesting an answer from local memory",
-        );
-        expect(screen.getByLabelText("Ask FNDR activity")).toHaveTextContent(
-            "FNDR answer service",
-        );
-        expect(screen.getAllByRole("status")).toHaveLength(1);
-
-        resolveAnswer(answer({
-            cards: [{ ...source, matched_routes: ["Vector", "Keyword"] }],
-        }));
-
-        expect(await screen.findByText("Grounded answer returned")).toBeInTheDocument();
-        fireEvent.click(screen.getByRole("button", { name: "Show Ask FNDR activity details" }));
-        expect(screen.getByText(/1 memory · Vector \+ Keyword/)).toBeInTheDocument();
-        expect(screen.getAllByText(/Request boundary/).length).toBeGreaterThan(0);
-        expect(screen.getAllByText(/Verified result/).length).toBeGreaterThan(0);
+        expect(screen.getByRole("status")).toHaveTextContent("Searching memories");
+        expect(screen.queryByLabelText("Ask FNDR activity")).toBeNull();
+        expect(screen.getByRole("button", { name: "Stop" })).toBeInTheDocument();
+        await act(async () => resolveAnswer(answer({ cards: [{ ...source, matched_routes: ["Vector", "Keyword"] }] })));
+        expect(await screen.findByText(/512-token parents/)).toBeInTheDocument();
+        expect(screen.queryByLabelText("Ask FNDR activity")).toBeNull();
     });
 
     it("shows an honest refusal when evidence is missing", async () => {
@@ -212,8 +207,54 @@ describe("AskPanel", () => {
             target: { value: "What's my bank balance?" },
         });
         fireEvent.click(screen.getByRole("button", { name: "Search & Ask" }));
-        expect(await screen.findByText("Not in your memories")).toBeInTheDocument();
-        expect(screen.getByText(/only answers from what it captured on this Mac/)).toBeInTheDocument();
+        expect(await screen.findByText("No answer established")).toBeInTheDocument();
+        expect(screen.queryByText("Not in your memories")).toBeNull();
+    });
+
+    it("keeps unrelated retrieved candidates collapsed and qualifies a model refusal", async () => {
+        vi.mocked(fndrAnswer).mockResolvedValue(answer({ answer: "I couldn't find that in your memories.", verify_outcome: { kind: "partial_answer", missing: [] }, cards: [{ ...source, app_name: "com.apple.MobileSMS" }] }));
+        render(<AskPanel isVisible onClose={() => {}} onOpenMemoryById={() => {}} />);
+        fireEvent.change(screen.getByLabelText("Search or ask FNDR"), { target: { value: "What happened?" } });
+        fireEvent.click(screen.getByRole("button", { name: "Search & Ask" }));
+        expect(await screen.findByText("I couldn’t establish an answer from these search results.")).toBeInTheDocument();
+        expect(screen.getByText("No answer established")).toBeInTheDocument();
+        expect(screen.queryByText("Sources")).toBeNull();
+        const disclosure = screen.getByText("Related results (1)");
+        expect(disclosure.closest("details")).not.toHaveAttribute("open");
+        fireEvent.click(disclosure);
+        expect(screen.getByRole("button", { name: /Related memory · Messages/ })).toBeInTheDocument();
+        expect(document.body).not.toHaveTextContent("com.apple.MobileSMS");
+    });
+
+    it("peeks at the exact returned source without inventing citation links", async () => {
+        vi.mocked(fndrAnswer).mockResolvedValue(answer({ evidence: { files: [], commands: [], decisions: [], errors: [], todos: [], urls: [], source_statements: [{ memory_ids: [source.id], kind: "observation", quote: "Original retained line.", source_sha256: "a".repeat(64), line: 35 }] } }));
+        const open = vi.fn();
+        render(<AskPanel isVisible onClose={() => {} } onOpenMemoryById={open} />);
+        fireEvent.change(screen.getByLabelText("Search or ask FNDR"), { target: { value: "What was recorded?" } });
+        fireEvent.click(screen.getByRole("button", { name: "Search & Ask" }));
+        await screen.findByText(/512-token parents/);
+        expect(screen.queryByRole("button", { name: /Show source/ })).toBeNull();
+        fireEvent.click(screen.getByText("Related results (1)"));
+        fireEvent.click(screen.getByRole("button", { name: /Related memory · Preview/ }));
+        expect(screen.getByRole("region", { name: "Source details" })).toHaveTextContent("Original retained line.");
+        expect(screen.getByRole("region", { name: "Source details" })).toHaveTextContent("Line 35");
+        expect(open).not.toHaveBeenCalled();
+    });
+
+    it("distinguishes saved descriptions from source quotes and hides bundle-only titles", async () => {
+        vi.mocked(fndrAnswer).mockResolvedValue(answer({ cards: [source, { ...source, id: "second", title: "Another useful description" }, { ...source, id: "third", title: "com.apple.MobileSMS", app_name: "com.apple.MobileSMS" }] }));
+        render(<AskPanel isVisible onClose={() => {}} onOpenMemoryById={() => {}} />);
+        fireEvent.change(screen.getByLabelText("Search or ask FNDR"), { target: { value: "What happened?" } });
+        fireEvent.click(screen.getByRole("button", { name: "Search & Ask" }));
+        await screen.findByText(/512-token parents/);
+        fireEvent.click(screen.getByText("Related results (3)"));
+        expect(screen.getByRole("button", { name: /Saved description: Chunking paper results/ })).toBeInTheDocument();
+        expect(screen.getByRole("button", { name: /Saved description: Another useful description/ })).toBeInTheDocument();
+        expect(screen.getByRole("button", { name: /Related memory · Messages capture/ })).toBeInTheDocument();
+        expect(document.body).not.toHaveTextContent("com.apple.MobileSMS");
+        fireEvent.click(screen.getByRole("button", { name: /Saved description: Chunking paper results/ }));
+        expect(screen.getByRole("region", { name: "Source details" })).toHaveTextContent("Saved description: Chunking paper results");
+        expect(screen.getByRole("region", { name: "Source details" })).toHaveTextContent("No retained source quote");
     });
 
     it("does not call the backend for a blank question", () => {

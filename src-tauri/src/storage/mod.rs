@@ -1,6 +1,7 @@
 //! Storage module
 
 mod lance_store;
+pub(crate) mod observation_index;
 pub mod schema;
 mod state_store;
 

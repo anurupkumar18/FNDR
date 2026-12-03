@@ -265,6 +265,7 @@ fn main() {
                             continue;
                         };
 
+                        let mutation = retention_state.begin_privacy_mutation();
                         let mut failed = false;
                         if config.retention_days > 0 {
                             match retention_state
@@ -308,6 +309,7 @@ fn main() {
                                 tracing::warn!("Periodic Lance compaction failed: {err}");
                             }
                         }
+                        mutation.finish();
                         drop(frame_guard);
                         tokio::time::sleep(if failed {
                             RETENTION_RETRY_INTERVAL
@@ -595,7 +597,7 @@ fn main() {
                 tauri::async_runtime::spawn(async move {
                     tokio::time::sleep(PROACTIVE_NOTIFICATION_STARTUP_DELAY).await;
 
-                    let mut briefing_sent_today = false;
+                    let mut briefing_clock = fndr_lib::proactive_signals::BriefingClock::default();
                     let mut last_stale_check =
                         std::time::Instant::now() - STALE_TASK_CHECK_INTERVAL;
                     let mut last_context_switch_check = std::time::Instant::now();
@@ -623,9 +625,7 @@ fn main() {
                         // ── Morning/evening briefing ──────────────────────────
                         // Send a briefing notification once per day.
                         // Morning (8-10am) or evening (6-8pm).
-                        if !briefing_sent_today
-                            && ((8..=10).contains(&hour) || (18..=20).contains(&hour))
-                        {
+                        if briefing_clock.due(now.date_naive(), hour) {
                             let mode = if hour < 12 { "morning" } else { "evening" };
                             // Written without a model, from the same code as
                             // the To-dos briefing. Empty when the window holds
@@ -646,13 +646,8 @@ fn main() {
                                     &briefing,
                                 );
                                 tracing::info!("Sent {} briefing notification", mode);
-                                briefing_sent_today = true;
+                                briefing_clock.mark_sent(now.date_naive());
                             }
-                        }
-
-                        // Reset flag at midnight
-                        if hour == 0 {
-                            briefing_sent_today = false;
                         }
 
                         // ── Stale task nudge ──────────────────────────────────
@@ -776,7 +771,6 @@ fn main() {
 
             // Pre-create the full-screen, click-through Screen Guide overlay
             // before shortcuts can make it visible.
-            ipc::commands::create_screen_guide_notch_companion(app.handle());
             ipc::commands::create_screen_guide_overlay_window(app.handle());
 
             // The command bar (Alt+Space): memory search, and a request to do
@@ -842,6 +836,9 @@ fn main() {
             // FNDR agentic-graph-rag namespace (Phase 4)
             ipc::commands::retrieval::fndr_search,
             ipc::commands::retrieval::fndr_answer,
+            ipc::commands::retrieval::fndr_answer_register,
+            ipc::commands::retrieval::fndr_answer_run,
+            ipc::commands::retrieval::fndr_answer_stop,
             ipc::commands::retrieval::fndr_build_context_pack,
             ipc::commands::retrieval::fndr_get_related_memories,
             ipc::commands::retrieval::fndr_get_memory_source_statements,
@@ -851,6 +848,8 @@ fn main() {
             ipc::commands::get_fun_greeting,
             ipc::commands::get_status,
             ipc::commands::get_memory_review_status,
+            ipc::commands::set_memory_review_enabled,
+            ipc::commands::retry_memory_reviews,
             ipc::commands::run_daily_memory_review_cmd,
             ipc::commands::backfill_memory_review,
             // MCP
@@ -927,6 +926,7 @@ fn main() {
             ipc::commands::resume_work,
             ipc::commands::what_changed_since,
             ipc::commands::mark_thread_seen,
+            ipc::commands::privacy_policy_stamp,
             ipc::commands::calendar_meeting_prep_state,
             ipc::commands::set_calendar_meeting_prep,
             ipc::commands::open_calendar_privacy_settings,
@@ -1105,6 +1105,7 @@ fn main() {
             ipc::commands::dismiss_autofill,
             // Omnibar
             ipc::commands::dismiss_omnibar,
+            ipc::commands::open_omnibar,
             ipc::commands::omnibar_open_memory,
             // Notch HUD
             ipc::commands::get_notch_hud_geometry,
@@ -1185,6 +1186,11 @@ fn main() {
         .build(tauri::generate_context!())
         .expect("error while running tauri application");
     app.run(|app_handle, event| {
+        // ExitRequested may be prevented. Only final exit closes model admission
+        // permanently and joins every live owner before native process teardown.
+        if matches!(event, tauri::RunEvent::Exit) {
+            fndr_lib::inference::shutdown_local_models();
+        }
         if matches!(
             event,
             tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit

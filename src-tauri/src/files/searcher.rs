@@ -14,6 +14,7 @@
 
 use super::store::{from_half_bytes, FilesStore};
 use super::{search_text, FileKind, Modality, SegmentKind, DIMENSION};
+use crate::storage::schema::{EvidenceAnchor, EvidenceProvenance, EvidenceRevision};
 use half::f16;
 use rusqlite::{params, OptionalExtension};
 use serde::Serialize;
@@ -34,6 +35,11 @@ pub struct FileHit {
     pub keyword_rank: Option<usize>,
     pub segment: SegmentKind,
     pub segment_id: i64,
+    /// Legacy rows lack an observation; current source policy must still be checked.
+    pub provenance: Option<EvidenceProvenance>,
+    pub evidence_availability: EvidenceAvailability,
+    /// Time when this path was exposed by a native app, not a file revision.
+    pub observed_path_at_ms: Option<i64>,
     /// PDF page, or seconds into a recording or video.
     pub loc: Option<f64>,
     pub loc_end: Option<f64>,
@@ -44,6 +50,25 @@ pub struct FileHit {
     /// Code: the line to open at, in the stretch `loc`..`loc_end`: where the
     /// name looked up is defined, or the first line with the query's words.
     pub focus: Option<f64>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum EvidenceAvailability {
+    UnknownLegacy,
+    CurrentOnly,
+}
+
+pub(crate) fn segment_coordinate_basis(kind: &str) -> &'static str {
+    match kind {
+        "page" | "page_image" => "pdf_page_1_based",
+        "chunk" => "extracted_chunk_1_based",
+        "lines" => "source_line_1_based",
+        "cells" => "notebook_cell_1_based",
+        "audio" | "frame" => "seconds_from_start",
+        "image" | "ocr" => "whole_image",
+        _ => "unknown",
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -390,6 +415,48 @@ impl Searcher {
                 }
             }
         }
+        let observation: Option<(String, String, String, String, i64, String)> = store.db.query_row(
+            "SELECT f.resource_uuid, m.value, o.id, o.revision_json, o.observed_at_ms, o.acquisition
+             FROM segments s JOIN files f ON f.id = s.file
+             JOIN observations o ON o.id = s.observation_id AND o.file = f.id
+             JOIN meta m ON m.key = 'index_namespace' WHERE s.id = ? AND f.id = ?",
+            params![segment_id, file],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
+        ).optional()?;
+        let provenance = observation.and_then(
+            |(
+                resource_id,
+                source_namespace,
+                observation_id,
+                revision,
+                observed_at_ms,
+                acquisition,
+            )| {
+                let revision: EvidenceRevision = serde_json::from_str(&revision).ok()?;
+                Some(EvidenceProvenance {
+                    contract_version: 1,
+                    source_namespace,
+                    resource_id,
+                    revision,
+                    observation_id,
+                    observed_at_ms,
+                    acquisition,
+                    anchor: EvidenceAnchor::FileSegment {
+                        version: 1,
+                        segment_kind: segment.clone(),
+                        coordinate_basis: segment_coordinate_basis(&segment).into(),
+                        start: loc.map(|value| value.to_string()),
+                        end: loc_end.map(|value| value.to_string()),
+                    },
+                    dependencies: Vec::new(),
+                })
+            },
+        );
+        let evidence_availability = if provenance.is_some() {
+            EvidenceAvailability::CurrentOnly
+        } else {
+            EvidenceAvailability::UnknownLegacy
+        };
         Ok(Some(FileHit {
             path,
             kind: FileKind::parse(&kind).unwrap_or(FileKind::Doc),
@@ -400,6 +467,9 @@ impl Searcher {
             keyword_rank: keyword.map(|keyword| keyword.0),
             segment: SegmentKind::parse(&segment).unwrap_or(SegmentKind::Name),
             segment_id,
+            provenance,
+            evidence_availability,
+            observed_path_at_ms: None,
             loc,
             loc_end,
             excerpt: snippet
@@ -1006,6 +1076,9 @@ mod tests {
             keyword_rank: None,
             segment: SegmentKind::Chunk,
             segment_id: 0,
+            provenance: None,
+            evidence_availability: EvidenceAvailability::UnknownLegacy,
+            observed_path_at_ms: None,
             loc: None,
             loc_end: None,
             excerpt: None,

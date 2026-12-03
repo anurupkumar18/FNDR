@@ -59,7 +59,7 @@ pub fn register_omnibar_shortcut<R: tauri::Runtime>(app: &AppHandle<R>) -> Resul
     Ok(())
 }
 
-fn toggle_omnibar<R: tauri::Runtime>(app: &AppHandle<R>) {
+pub fn toggle_omnibar<R: tauri::Runtime>(app: &AppHandle<R>) {
     let handle = app.clone();
     let _ = app.run_on_main_thread(move || {
         let Some(window) = handle.get_webview_window(OMNIBAR_LABEL) else {
@@ -91,6 +91,19 @@ fn toggle_omnibar<R: tauri::Runtime>(app: &AppHandle<R>) {
             );
         }
     });
+}
+
+/// Show the omnibar from inside FNDR, as Alt+Space does (the command palette).
+#[tauri::command]
+pub async fn open_omnibar(app: AppHandle) -> Result<(), String> {
+    let visible = app
+        .get_webview_window(OMNIBAR_LABEL)
+        .and_then(|window| window.is_visible().ok())
+        .unwrap_or(false);
+    if !visible {
+        toggle_omnibar(&app);
+    }
+    Ok(())
 }
 
 /// Hide the omnibar window (Esc / blur from the frontend).

@@ -7,6 +7,9 @@ use serde_json::{json, Value};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
+/// The vector contract written by the bundled EmbeddingGemma helper.
+const VECTOR_VERSION: u32 = 1;
+
 /// What the helper reported when it started.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct HelperInfo {
@@ -47,6 +50,12 @@ impl FilesHelper {
                 "the model makes {}-d vectors, not {}",
                 info.dimension,
                 super::DIMENSION
+            ));
+        }
+        if info.vector_version != VECTOR_VERSION {
+            return Err(format!(
+                "the helper uses vector contract {}, expected {}",
+                info.vector_version, VECTOR_VERSION
             ));
         }
         Ok(Self { process, info })
@@ -113,6 +122,22 @@ mod tests {
             helper.embed_image(Path::new("/x.png"), 280).unwrap_err(),
             "not an image"
         );
+    }
+
+    #[test]
+    fn the_wrong_contract_is_refused_even_with_the_right_dimension() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = fake(
+            dir.path(),
+            "helper",
+            &READY.replace("version\": 1", "version\": 2"),
+            ANSWER,
+        );
+        let error = match FilesHelper::start(&program, Path::new("t"), None) {
+            Ok(_) => panic!("wrong vector contract should be rejected"),
+            Err(error) => error,
+        };
+        assert!(error.contains("vector contract 2, expected 1"));
     }
 
     #[test]

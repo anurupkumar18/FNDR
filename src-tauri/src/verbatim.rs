@@ -136,63 +136,54 @@ pub async fn keep_batch(
 
 /// `keep_batch` for the live capture flush.
 pub async fn keep_flushed_batch(state: &AppState, records: &[MemoryRecord]) {
-    let config = state.config.read().clone();
-    let private = state.is_incognito.load(std::sync::atomic::Ordering::SeqCst);
-    match keep_batch(&state.store, records, &config, private).await {
-        Ok(_) => {}
-        Err(err) => tracing::warn!("Verbatim text not kept for a flushed batch: {err}"),
+    let Ok(stamp) = state.privacy_policy.snapshot() else {
+        return;
+    };
+    if keep_flushed_batch_at_policy(state, records, &stamp)
+        .await
+        .is_err()
+    {
+        tracing::warn!("Verbatim flush could not be retained");
     }
 }
 
-/// The text a persisted memory holds now, read before a merge replaces its
-/// row (`delete_memory_by_id` removes the text with it).
-pub async fn text_before_merge(state: &AppState, existing_id: &str) -> Option<String> {
-    if !state.config.read().verbatim.enabled {
-        return None;
-    }
+/// A flush carries this stamp across parent resolution and Store admission.
+/// The capture caller may supply an earlier capture/flush stamp as well.
+pub(crate) async fn keep_flushed_batch_at_policy(
+    state: &AppState,
+    records: &[MemoryRecord],
+    stamp: &crate::privacy::policy::PolicyStamp,
+) -> Result<usize, String> {
+    let entries = records
+        .iter()
+        .map(|record| VerbatimEntry {
+            memory_id: record.id.clone(),
+            text: source_text(record).to_string(),
+            captured_at: record.timestamp,
+        })
+        .collect::<Vec<_>>();
     state
         .store
-        .verbatim_text_unchecked(existing_id)
+        .put_verbatim_if_admitted(&entries, |parent, entry| {
+            let config = state.config.read();
+            if !state.privacy_policy.is_current(stamp)
+                || chrono::Utc::now()
+                    .timestamp_millis()
+                    .saturating_sub(entry.captured_at)
+                    > i64::from(config.verbatim.retention_days) * 86_400_000
+            {
+                return None;
+            }
+            admit(
+                parent,
+                &entry.text,
+                &config,
+                state.is_incognito.load(std::sync::atomic::Ordering::SeqCst),
+            )
+            .ok()
+        })
         .await
-        .ok()
-        .flatten()
-}
-
-/// After a new capture merged into a persisted memory: keep the older text
-/// (if any) followed by the new capture's, under the same cap and checks.
-pub async fn keep_after_persisted_merge(
-    state: &AppState,
-    carried: Option<String>,
-    merged: &MemoryRecord,
-    incoming: &MemoryRecord,
-) {
-    let config = state.config.read().clone();
-    if !config.verbatim.enabled {
-        return;
-    }
-    let private = state.is_incognito.load(std::sync::atomic::Ordering::SeqCst);
-    let combined = join_texts(carried.as_deref(), source_text(incoming));
-    let Ok(text) = admit(merged, &combined, &config, private) else {
-        return;
-    };
-    let entry = VerbatimEntry {
-        memory_id: merged.id.clone(),
-        text,
-        captured_at: merged.timestamp,
-    };
-    if let Err(err) = state.store.put_verbatim(&[entry]).await {
-        tracing::warn!("Verbatim text not kept after a merge: {err}");
-    }
-}
-
-fn join_texts(older: Option<&str>, newer: &str) -> String {
-    let newer = newer.trim();
-    match older.map(str::trim).filter(|text| !text.is_empty()) {
-        None => newer.to_string(),
-        Some(older) if older.contains(newer) => older.to_string(),
-        Some(older) if newer.is_empty() => older.to_string(),
-        Some(older) => format!("{older}\n\n{newer}"),
-    }
+        .map_err(|e| e.to_string())
 }
 
 /// What a sweep removed.

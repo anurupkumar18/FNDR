@@ -8,6 +8,7 @@ import { ResumeWork } from "./ResumeWork";
 import type { AppToast } from "./types";
 import { SearchBar } from "@/domains/search/SearchBar";
 import { FilesResults } from "@/domains/search/FilesResults";
+import { isFileQuery } from "@/shared/files/fileHit";
 import { FILES_OPEN_SEARCH_EVENT, type FilesOpenSearch } from "@/shared/ipc/files";
 import { Timeline } from "@/domains/timeline/Timeline";
 import { ControlPanel } from "@/domains/workspace/ControlPanel";
@@ -43,7 +44,6 @@ import { SidebarDrawer } from "./SidebarDrawer";
 import { SidebarHighlight } from "./SidebarPills";
 import { Icon, type IconName } from "@/shared/components/atoms/Icon";
 import { motionTokens } from "@/shared/motion";
-import { ActivityTrace } from "@/shared/components/ActivityTrace";
 import "./styles/App.css";
 
 function nextToastId(): string {
@@ -124,14 +124,15 @@ function App() {
     }, []);
 
     const searchAllowed = true;
-    const { results, isLoading, error, activityTrace: searchActivityTrace } = useSearch(
-        searchAllowed ? query : "",
+    const filesOnly = isFileQuery(query);
+    const { results, isLoading, error } = useSearch(
+        searchAllowed && !filesOnly ? query : "",
         timeFilter,
         appFilter
     );
     const visibleResults = useMemo(
-        () => results.filter((item) => !deletedMemoryIds.has(item.id)),
-        [results, deletedMemoryIds]
+        () => filesOnly ? [] : results.filter((item) => !deletedMemoryIds.has(item.id)),
+        [results, deletedMemoryIds, filesOnly]
     );
 
     useEffect(() => {
@@ -300,7 +301,7 @@ function App() {
     // Quick Find's ⌘O: the same search here, with the Files section on its filter.
     const [filesOpened, setFilesOpened] = useState<FilesOpenSearch | null>(null);
     useTauriEvent<FilesOpenSearch>(FILES_OPEN_SEARCH_EVENT, (open) => {
-        const text = open.query.replace(/^\s*(file|code):\s*/i, "").trim();
+        const text = open.query.trim();
         setFilesOpened(open);
         setActivePanel(null);
         setShowCommandPalette(false);
@@ -747,14 +748,9 @@ function App() {
                 {!isFocusMode && (
                     <div className="main-layout">
                         <section className="main-column">
-                            {searchActivityTrace && (
-                                <div className="search-activity-trace-wrap">
-                                    <ActivityTrace trace={searchActivityTrace} />
-                                </div>
-                            )}
-                            {error && <div className="error-banner">{error}</div>}
+                            {!filesOnly && error && <div className="error-banner" role="alert">{error}</div>}
 
-                            <Timeline
+                            {!filesOnly && !error && <Timeline
                                 results={visibleResults}
                                 isLoading={isLoading}
                                 query={query}
@@ -764,8 +760,8 @@ function App() {
                                     void recordOnboardingFunnelEvent("result_selected").catch(() => undefined);
                                 }}
                                 evalUi={EVAL_UI}
-                            />
-                            {!EVAL_UI && <FilesResults query={query} opened={filesOpened} />}
+                            />}
+                            {!EVAL_UI && <FilesResults query={query} opened={filesOpened} timeFilter={timeFilter} appFilter={appFilter} />}
                         </section>
                     </div>
                 )}

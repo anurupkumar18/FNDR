@@ -75,11 +75,64 @@ impl Store {
         &self,
         entries: &[VerbatimEntry],
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let entries: Vec<VerbatimEntry> = entries
+        let _write = self.write_admission.lock().await;
+        self.put_verbatim_locked(entries).await
+    }
+
+    /// Authorize against current parents after writer admission. Policy
+    /// callbacks are synchronous and must not call back into Store writes.
+    pub(crate) async fn put_verbatim_if_admitted(
+        &self,
+        entries: &[VerbatimEntry],
+        admit: impl Fn(&MemoryRecord, &VerbatimEntry) -> Option<String>,
+    ) -> Result<usize, Box<dyn std::error::Error>> {
+        let _write = self.write_admission.lock().await;
+        let ids = entries
+            .iter()
+            .map(|entry| entry.memory_id.clone())
+            .collect::<Vec<_>>();
+        let parents = self.get_memories_by_ids(&ids).await?;
+        let admitted = entries
+            .iter()
+            .filter_map(|entry| {
+                let parent = parents.get(&entry.memory_id)?;
+                if parent.is_soft_deleted || parent.timestamp != entry.captured_at {
+                    return None;
+                }
+                let text = admit(parent, entry)?;
+                (!text.trim().is_empty()).then(|| VerbatimEntry {
+                    text,
+                    ..entry.clone()
+                })
+            })
+            .collect::<Vec<_>>();
+        self.put_verbatim_locked(&admitted).await?;
+        Ok(admitted.len())
+    }
+
+    pub(super) async fn put_verbatim_locked(
+        &self,
+        entries: &[VerbatimEntry],
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut entries: Vec<VerbatimEntry> = entries
             .iter()
             .filter(|e| !e.memory_id.trim().is_empty() && !e.text.trim().is_empty())
             .cloned()
             .collect();
+        let ids = entries
+            .iter()
+            .map(|entry| entry.memory_id.clone())
+            .collect::<Vec<_>>();
+        let mut present = HashSet::new();
+        for ids in ids.chunks(128) {
+            if let Some(filter) = build_string_match_filter("id", ids) {
+                present.extend(
+                    self.memory_ids_for_filter(&format!("({filter}) AND is_soft_deleted = false"))
+                        .await?,
+                );
+            }
+        }
+        entries.retain(|entry| present.contains(&entry.memory_id));
         if entries.is_empty() {
             return Ok(());
         }
@@ -102,6 +155,16 @@ impl Store {
         &self,
         memory_id: &str,
     ) -> Result<Option<String>, Box<dyn std::error::Error>> {
+        Ok(self
+            .verbatim_entry_unchecked(memory_id)
+            .await?
+            .map(|entry| entry.text))
+    }
+
+    pub(crate) async fn verbatim_entry_unchecked(
+        &self,
+        memory_id: &str,
+    ) -> Result<Option<VerbatimEntry>, Box<dyn std::error::Error>> {
         let batches: Vec<RecordBatch> = self
             .verbatim_table
             .query()
@@ -115,11 +178,61 @@ impl Store {
             if batch.num_rows() > 0 {
                 let text = get_str(&texts, 0);
                 if !text.is_empty() {
-                    return Ok(Some(text));
+                    let captured_at = i64_col(batch, "captured_at")
+                        .map(|column| column.value(0))
+                        .unwrap_or(0);
+                    return Ok(Some(VerbatimEntry {
+                        memory_id: memory_id.to_string(),
+                        text,
+                        captured_at,
+                    }));
                 }
             }
         }
         Ok(None)
+    }
+
+    pub(crate) async fn verbatim_entries_unchecked(
+        &self,
+        memory_ids: &[String],
+    ) -> Result<HashMap<String, VerbatimEntry>, Box<dyn std::error::Error>> {
+        let mut entries = HashMap::new();
+        for ids in memory_ids.chunks(128) {
+            let Some(filter) = build_string_match_filter("memory_id", ids) else {
+                continue;
+            };
+            let batches: Vec<RecordBatch> = self
+                .verbatim_table
+                .query()
+                .only_if(filter)
+                .execute()
+                .await?
+                .try_collect()
+                .await?;
+            for batch in &batches {
+                let ids = str_col(batch, "memory_id");
+                let texts = str_col(batch, "text");
+                let times = i64_col(batch, "captured_at");
+                let Some(times) = times else {
+                    continue;
+                };
+                for row in 0..batch.num_rows() {
+                    let id = get_str(&ids, row);
+                    let text = get_str(&texts, row);
+                    if !id.is_empty() && !text.is_empty() {
+                        entries.insert(
+                            id.clone(),
+                            VerbatimEntry {
+                                memory_id: id,
+                                text,
+                                captured_at: times.value(row),
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        Ok(entries)
     }
 
     /// Which of `ids` are rows of the memories table right now.
@@ -140,6 +253,14 @@ impl Store {
         &self,
         memory_ids: &[String],
     ) -> Result<(), Box<dyn std::error::Error>> {
+        let _write = self.write_admission.lock().await;
+        self.delete_verbatim_for_memories_locked(memory_ids).await
+    }
+
+    pub(super) async fn delete_verbatim_for_memories_locked(
+        &self,
+        memory_ids: &[String],
+    ) -> Result<(), Box<dyn std::error::Error>> {
         for id_batch in memory_ids.chunks(128) {
             if let Some(filter) = build_string_match_filter("memory_id", id_batch) {
                 self.verbatim_table.delete(&filter).await?;
@@ -150,12 +271,27 @@ impl Store {
 
     /// Remove every stored text (the switch was turned off, or all data wiped).
     pub async fn delete_all_verbatim(&self) -> Result<(), Box<dyn std::error::Error>> {
+        let _write = self.write_admission.lock().await;
+        self.delete_all_verbatim_locked().await
+    }
+
+    pub(super) async fn delete_all_verbatim_locked(
+        &self,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         self.verbatim_table.delete("memory_id IS NOT NULL").await?;
         Ok(())
     }
 
     /// Remove text of memories captured before `cutoff_ms`; the memories stay.
     pub async fn delete_verbatim_older_than(
+        &self,
+        cutoff_ms: i64,
+    ) -> Result<usize, Box<dyn std::error::Error>> {
+        let _write = self.write_admission.lock().await;
+        self.delete_verbatim_older_than_locked(cutoff_ms).await
+    }
+
+    pub(super) async fn delete_verbatim_older_than_locked(
         &self,
         cutoff_ms: i64,
     ) -> Result<usize, Box<dyn std::error::Error>> {
@@ -191,6 +327,14 @@ impl Store {
     /// Delete the oldest text until the table holds at most `max_bytes`.
     /// Returns the rows removed.
     pub async fn enforce_verbatim_budget(
+        &self,
+        max_bytes: u64,
+    ) -> Result<usize, Box<dyn std::error::Error>> {
+        let _write = self.write_admission.lock().await;
+        self.enforce_verbatim_budget_locked(max_bytes).await
+    }
+
+    pub(super) async fn enforce_verbatim_budget_locked(
         &self,
         max_bytes: u64,
     ) -> Result<usize, Box<dyn std::error::Error>> {
@@ -235,7 +379,7 @@ impl Store {
             total = total.saturating_sub(len);
             evict.push(id);
         }
-        self.delete_verbatim_for_memories(&evict).await?;
+        self.delete_verbatim_for_memories_locked(&evict).await?;
         Ok(evict.len())
     }
 

@@ -1,0 +1,19 @@
+id	variant	round	chars	capped_chars	direct_calls	prompt_tokens	output_tokens	prefill_ms	latency_ms	actual_capture_route
+editor-pipe	baseline	0	39	39	1	[427]	[197]	54	1300	unmeasured
+editor-pipe	candidate	0	92	92	1	[446]	[183]	53	1175	unmeasured
+editor-pipe	candidate	1	92	92	1	[446]	[183]	54	1169	unmeasured
+editor-pipe	baseline	1	39	39	1	[427]	[197]	54	1251	unmeasured
+editor-pipe	baseline	2	39	39	1	[427]	[197]	53	1247	unmeasured
+editor-pipe	candidate	2	92	92	1	[446]	[183]	53	1172	unmeasured
+browser-table	baseline	0	40	40	1	[423]	[118]	53	793	unmeasured
+browser-table	candidate	0	100	100	1	[459]	[148]	53	995	unmeasured
+browser-table	candidate	1	100	100	1	[459]	[148]	53	978	unmeasured
+browser-table	baseline	1	40	40	1	[423]	[118]	53	786	unmeasured
+browser-table	baseline	2	40	40	1	[423]	[118]	55	783	unmeasured
+browser-table	candidate	2	100	100	1	[459]	[148]	53	968	unmeasured
+long-table	baseline	0	0	0	0					unmeasured
+long-table	candidate	0	5306	4000	1	[3456]	[152]	889	2028	unmeasured
+long-table	candidate	1	5306	4000	1	[3456]	[152]	885	2043	unmeasured
+long-table	baseline	1	0	0	0					unmeasured
+long-table	baseline	2	0	0	0					unmeasured
+long-table	candidate	2	5306	4000	1	[3456]	[152]	899	2036	unmeasured

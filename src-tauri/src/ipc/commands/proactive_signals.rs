@@ -24,3 +24,9 @@ pub fn mark_thread_seen(state: State<'_, Arc<AppState>>, thread_key: String) -> 
     let now_ms = chrono::Utc::now().timestamp_millis();
     thread_digest::mark_seen(&state.state_store, &thread_key, now_ms)
 }
+
+/// Current privacy policy generation for subscribing to events.
+#[tauri::command]
+pub fn privacy_policy_stamp(state: State<'_, Arc<AppState>>) -> Result<crate::privacy::policy::PolicyStamp, String> {
+    state.privacy_policy.snapshot()
+}

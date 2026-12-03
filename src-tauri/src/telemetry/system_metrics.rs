@@ -78,6 +78,11 @@ pub struct ProcessCounters {
     pub phys_footprint_bytes: u64,
 }
 
+/// Read only host memory counters, without enabling the display/GPU sampler.
+pub(crate) fn host_memory_for_admission() -> HostMemorySnapshot {
+    sample_host_memory()
+}
+
 pub fn process_counters() -> ProcessCounters {
     sample_process_counters()
 }
@@ -91,8 +96,29 @@ pub struct HostMemorySnapshot {
     pub wired_bytes: u64,
     pub compressed_bytes: u64,
     pub total_bytes: u64,
+    /// Reclaimable pool used by the existing memory-pressure calculation.
+    pub available_bytes: u64,
+    /// OS-reported pressure, when sampled successfully.
+    pub os_pressure: Option<OsMemoryPressure>,
     /// Coarse `low`, `moderate`, `high` based on free + compressed pages.
     pub pressure_label: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OsMemoryPressure {
+    Normal,
+    Warning,
+    Critical,
+}
+
+fn parse_os_memory_pressure(flags: u32) -> Option<OsMemoryPressure> {
+    match flags {
+        1 => Some(OsMemoryPressure::Normal),
+        2 => Some(OsMemoryPressure::Warning),
+        4 => Some(OsMemoryPressure::Critical),
+        _ => None,
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -220,6 +246,40 @@ pub fn pressure_recommends_skipping_heavy_models() -> (bool, &'static str) {
     // matters on 8 GB Macs. The earlier 6 GiB threshold could only ever fire
     // AFTER a freeze; this catches it before.
     if snap.process_memory.phys_footprint_bytes > 3 * 1024 * 1024 * 1024 {
+        return (true, "process_footprint_over_3gib");
+    }
+    (false, "ok")
+}
+
+/// Files uses the same process limits, but a fresh OS-normal sample may
+/// distinguish retained compressed pages from current memory pressure.
+pub(crate) fn files_pressure_recommends_hold() -> (bool, &'static str) {
+    let snapshot = latest_snapshot();
+    files_pressure_from_snapshot(&snapshot, chrono::Utc::now().timestamp_millis())
+}
+
+pub(crate) fn files_pressure_from_snapshot(
+    snapshot: &SystemMetricsSnapshot,
+    now_ms: i64,
+) -> (bool, &'static str) {
+    let age = now_ms.checked_sub(snapshot.generated_at_ms);
+    let fresh = snapshot.generated_at_ms > 0 && age.is_some_and(|age| (0..=10_000).contains(&age));
+    let memory = &snapshot.host_memory;
+    let os_pressure = fresh.then_some(memory.os_pressure).flatten();
+    let host_high = match os_pressure {
+        Some(OsMemoryPressure::Warning | OsMemoryPressure::Critical) => true,
+        Some(OsMemoryPressure::Normal) if memory.total_bytes > 0 => {
+            (memory.available_bytes as u128) * 10 < memory.total_bytes as u128
+        }
+        _ => memory.pressure_label == "high",
+    };
+    if host_high {
+        return (true, "host_memory_high");
+    }
+    if snapshot.process_cpu.cpu_percent > 380.0 {
+        return (true, "process_cpu_saturated");
+    }
+    if snapshot.process_memory.phys_footprint_bytes > 3 * 1024 * 1024 * 1024 {
         return (true, "process_footprint_over_3gib");
     }
     (false, "ok")
@@ -758,6 +818,23 @@ mod imp {
         }
     }
 
+    fn sample_os_memory_pressure() -> Option<OsMemoryPressure> {
+        let mut level = 0u32;
+        let mut size = std::mem::size_of::<u32>();
+        let result = unsafe {
+            libc::sysctlbyname(
+                c"kern.memorystatus_vm_pressure_level".as_ptr(),
+                (&mut level as *mut u32).cast(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        (result == 0 && size == std::mem::size_of::<u32>())
+            .then(|| super::parse_os_memory_pressure(level))
+            .flatten()
+    }
+
     pub fn sample_host_memory() -> HostMemorySnapshot {
         let mut stats = MaybeUninit::<vm_statistics64>::uninit();
         let mut count: mach_msg_type_number_t = HOST_VM_INFO64_COUNT;
@@ -817,6 +894,8 @@ mod imp {
             wired_bytes: wired,
             compressed_bytes: compressed,
             total_bytes: total,
+            available_bytes: available,
+            os_pressure: sample_os_memory_pressure(),
             pressure_label,
         }
     }
@@ -1116,6 +1195,92 @@ mod tests {
         } else {
             assert_eq!(reason, "ok");
         }
+    }
+
+    #[test]
+    fn files_memory_pressure_uses_only_fresh_recognized_os_levels() {
+        assert_eq!(parse_os_memory_pressure(1), Some(OsMemoryPressure::Normal));
+        assert_eq!(parse_os_memory_pressure(2), Some(OsMemoryPressure::Warning));
+        assert_eq!(
+            parse_os_memory_pressure(4),
+            Some(OsMemoryPressure::Critical)
+        );
+        for flags in [0, 3, 5, 7, 8, u32::MAX] {
+            assert_eq!(parse_os_memory_pressure(flags), None);
+        }
+        let mut snapshot = SystemMetricsSnapshot {
+            generated_at_ms: 100_000,
+            host_memory: HostMemorySnapshot {
+                total_bytes: 1000,
+                available_bytes: 260,
+                pressure_label: "high".into(),
+                os_pressure: Some(OsMemoryPressure::Normal),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(
+            files_pressure_from_snapshot(&snapshot, 100_000),
+            (false, "ok")
+        );
+        snapshot.host_memory.available_bytes = 99;
+        assert_eq!(
+            files_pressure_from_snapshot(&snapshot, 100_000),
+            (true, "host_memory_high")
+        );
+        snapshot.host_memory.available_bytes = 100;
+        assert_eq!(
+            files_pressure_from_snapshot(&snapshot, 100_000),
+            (false, "ok")
+        );
+        for level in [OsMemoryPressure::Warning, OsMemoryPressure::Critical] {
+            snapshot.host_memory.os_pressure = Some(level);
+            assert_eq!(
+                files_pressure_from_snapshot(&snapshot, 100_000),
+                (true, "host_memory_high")
+            );
+        }
+        snapshot.host_memory.os_pressure = None;
+        assert_eq!(
+            files_pressure_from_snapshot(&snapshot, 100_000),
+            (true, "host_memory_high")
+        );
+        snapshot.host_memory.pressure_label = "moderate".into();
+        assert_eq!(
+            files_pressure_from_snapshot(&snapshot, 100_000),
+            (false, "ok")
+        );
+        snapshot.host_memory.pressure_label = "high".into();
+        snapshot.host_memory.os_pressure = Some(OsMemoryPressure::Normal);
+        assert_eq!(
+            files_pressure_from_snapshot(&snapshot, 110_000),
+            (false, "ok")
+        );
+        assert_eq!(
+            files_pressure_from_snapshot(&snapshot, 110_001),
+            (true, "host_memory_high")
+        );
+        assert_eq!(
+            files_pressure_from_snapshot(&snapshot, 99_999),
+            (true, "host_memory_high")
+        );
+        snapshot.host_memory.total_bytes = 0;
+        assert_eq!(
+            files_pressure_from_snapshot(&snapshot, 100_000),
+            (true, "host_memory_high")
+        );
+        snapshot.host_memory.total_bytes = 1000;
+        snapshot.process_cpu.cpu_percent = 381.0;
+        assert_eq!(
+            files_pressure_from_snapshot(&snapshot, 100_000),
+            (true, "process_cpu_saturated")
+        );
+        snapshot.process_cpu.cpu_percent = 0.0;
+        snapshot.process_memory.phys_footprint_bytes = 3 * 1024 * 1024 * 1024 + 1;
+        assert_eq!(
+            files_pressure_from_snapshot(&snapshot, 100_000),
+            (true, "process_footprint_over_3gib")
+        );
     }
 
     #[test]

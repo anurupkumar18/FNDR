@@ -22,19 +22,20 @@
 
 use crate::embedding::Embedder;
 use crate::memory_review::pipeline::{
-    review_one_memory_with_mode, MemoryReviewOutcome, ReviewError, ReviewWriteMode,
+    review_one_memory_for_state, MemoryReviewOutcome, ReviewError, ReviewWriteMode,
 };
 use crate::storage::Store;
 use crate::AppState;
 use chrono::{Local, NaiveDate, TimeZone};
-use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
+use super::allows_memory_review_worker;
 use super::queue::MemoryReviewJob;
-use super::{allows_memory_review_worker, STATUS_REVIEWED_DAILY};
+#[cfg(test)]
+use super::STATUS_REVIEWED_DAILY;
 
 /// Pressure gate for the daily-review *pipeline*. This is a strict subset of
 /// [`allows_memory_review_worker`] — it deliberately omits the
@@ -47,8 +48,11 @@ use super::{allows_memory_review_worker, STATUS_REVIEWED_DAILY};
 /// skipped so the test outcome doesn't depend on the host's instantaneous
 /// battery / load state. Production builds always go through the full
 /// `allows_graph_idle_commit` heuristic.
-fn daily_pipeline_gate_open(state: &AppState) -> bool {
-    if state.is_paused.load(Ordering::Relaxed) {
+pub(crate) fn daily_pipeline_gate_open(state: &AppState) -> bool {
+    if state.is_paused.load(Ordering::Relaxed)
+        || state.is_incognito.load(Ordering::SeqCst)
+        || state.privacy_policy.snapshot().is_err()
+    {
         return false;
     }
     #[cfg(test)]
@@ -57,12 +61,12 @@ fn daily_pipeline_gate_open(state: &AppState) -> bool {
         return true;
     }
     #[cfg(not(test))]
-    crate::system_resources::allows_graph_idle_commit(state)
+    crate::system_resources::review_denial(state, true).is_none()
 }
 
 /// Scheduler tick cadence. We only do real work at most once per calendar day,
 /// but we poll hourly to catch the first idle window after midnight.
-pub const DAILY_REVIEW_TICK_INTERVAL: Duration = Duration::from_secs(60 * 60);
+pub const DAILY_REVIEW_TICK_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Per-memory result for a daily-review batch.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -109,7 +113,9 @@ pub struct DailyReviewSummary {
 /// Cap on the number of per-record outcomes kept in the summary. The actual
 /// pipeline still processes every memory in the window; this only bounds the
 /// shape of the IPC payload.
-const MAX_OUTCOMES_IN_SUMMARY: usize = 256;
+const MAX_OUTCOMES_IN_SUMMARY: usize = 64;
+const MAX_MANUAL_RECORDS: usize = 8;
+const MAX_MANUAL_SECONDS: u64 = 120;
 
 /// Run the daily review batch for `[start_ms, end_ms]`.
 ///
@@ -128,13 +134,20 @@ pub async fn run_daily_memory_review(
     now_ms: i64,
     dry_run: bool,
 ) -> Result<DailyReviewSummary, String> {
+    crate::system_resources::prepare_review_resources(state, true).await;
     let records = store
-        .get_memories_in_range(start_ms, end_ms)
+        .scan_review_rows(start_ms, end_ms, 0, 64)
         .await
         .map_err(|err| err.to_string())?
         .into_iter()
         // Leaf rows are never review candidates.
-        .filter(|record| !record.is_leaf_row())
+        .filter(|record| {
+            !record.is_leaf_row()
+                && crate::context_runtime::retrieve::memory_is_permitted(
+                    record,
+                    &state.config.read().blocklist,
+                )
+        })
         .collect::<Vec<_>>();
 
     let scanned = records.len();
@@ -162,18 +175,26 @@ pub async fn run_daily_memory_review(
         ReviewWriteMode::ReviewedDaily
     };
 
-    // We hold the model-pipeline lock for the duration of a single batch so a
-    // concurrent capture flush can't fire its own LLM call in parallel. The
-    // per-tick worker uses the same lock for the same reason.
-    let _guard = state.model_pipeline_lock.lock().await;
-
-    for record in records {
+    let stamp = state.privacy_policy.snapshot()?;
+    let inputs = super::source::resolve_page(
+        state,
+        &records,
+        &stamp,
+        chrono::Utc::now().timestamp_millis(),
+    )
+    .await?;
+    let started = std::time::Instant::now();
+    let mut processed = 0;
+    for (index, record) in records.into_iter().enumerate() {
         // Pressure / pause gate — re-checked on every iteration so a long
         // batch doesn't hog the system if conditions change. We use the
         // *pipeline* gate (no inference-availability check) because the
         // caller has already supplied a provider; the scheduler is the one
         // that enforces "inference engine must be loaded".
-        if !daily_pipeline_gate_open(state) {
+        if !daily_pipeline_gate_open(state)
+            || processed >= MAX_MANUAL_RECORDS
+            || started.elapsed() >= Duration::from_secs(MAX_MANUAL_SECONDS)
+        {
             tracing::info!(
                 target: "fndr::memory_review::daily",
                 processed = summary.changed + summary.would_change + summary.failed,
@@ -181,14 +202,16 @@ pub async fn run_daily_memory_review(
                     .saturating_sub(summary.changed + summary.would_change + summary.failed),
                 "daily review deferred: pressure gate closed mid-batch"
             );
-            summary.skipped_pressure =
-                scanned.saturating_sub(summary.changed + summary.would_change + summary.failed);
+            summary.skipped_pressure = scanned.saturating_sub(index);
             return Ok(summary);
         }
 
         // Skip records already reviewed in this generation. The worker fast
         // path keeps the daily run lightweight on subsequent invocations.
-        if record.enrichment_status == STATUS_REVIEWED_DAILY && record.reviewed_at_ms >= start_ms {
+        let Some(source) = inputs.get(&record.id) else {
+            continue;
+        };
+        if !super::jobs::ready_for_source(&record, now_ms, source) {
             summary.skipped_already_reviewed += 1;
             push_outcome(
                 &mut summary.outcomes,
@@ -205,7 +228,17 @@ pub async fn run_daily_memory_review(
             enqueued_at_ms: now_ms,
         };
 
-        match review_one_memory_with_mode(store, provider, embedder, &job, now_ms, mode).await {
+        // Yield the model between records; capture never waits behind a whole day.
+        let Ok(guard) = state.model_pipeline_lock.try_lock() else {
+            summary.skipped_pressure = scanned.saturating_sub(index);
+            return Ok(summary);
+        };
+        processed += 1;
+        let outcome =
+            review_one_memory_for_state(state, store, provider, embedder, &job, now_ms, mode).await;
+        drop(guard);
+        tokio::task::yield_now().await;
+        match outcome {
             Ok(MemoryReviewOutcome::Reviewed { memory_id, .. }) => {
                 if dry_run {
                     summary.would_change += 1;
@@ -288,109 +321,89 @@ pub fn parse_day_range_local(day: &str) -> Result<(i64, i64), String> {
     Ok((start, end))
 }
 
-/// Spawn the daily-review scheduler. The task wakes hourly, checks whether
-/// today's run has already been done, and — when the pressure gate allows —
-/// runs the previous day's review batch under the local model.
-///
-/// `provider_factory` returns a fresh [`ReviewProvider`] per tick so the
-/// scheduler doesn't hold a reference to the inference engine while the gate
-/// is closed.
-pub fn spawn_daily_scheduler(state: Arc<AppState>) {
-    static LAST_RUN_DAY: Mutex<Option<String>> = Mutex::new(None);
+/// Scan one bounded page across all retained days. Completed/no-op rows are
+/// durable terminal work; a restart only repeats this cheap eligibility scan.
+pub(crate) async fn scan_catch_up(state: &AppState, now_ms: i64) -> Result<usize, String> {
+    crate::system_resources::prepare_review_resources(state, false).await;
+    if !allows_memory_review_worker(state) {
+        return Ok(0);
+    }
+    scan_catch_up_page(state, now_ms).await
+}
 
+async fn scan_catch_up_page(state: &AppState, now_ms: i64) -> Result<usize, String> {
+    let cursor = state
+        .pending_memory_reviews
+        .scan_offset
+        .load(Ordering::Relaxed);
+    let rows = state
+        .store
+        .scan_review_rows(i64::MIN, now_ms, cursor, 64)
+        .await
+        .map_err(|e| e.to_string())?;
+    state.pending_memory_reviews.scan_offset.store(
+        if rows.len() < 64 {
+            0
+        } else {
+            cursor.saturating_add(rows.len())
+        },
+        Ordering::Relaxed,
+    );
+    let stamp = state.privacy_policy.snapshot()?;
+    let inputs =
+        super::source::resolve_page(state, &rows, &stamp, chrono::Utc::now().timestamp_millis())
+            .await?;
+    let mut scan = super::queue::ScanStatus {
+        at_ms: now_ms,
+        ..Default::default()
+    };
+    let mut queued = 0;
+    for row in rows {
+        if !crate::context_runtime::retrieve::memory_is_permitted(
+            &row,
+            &state.config.read().blocklist,
+        ) {
+            continue;
+        }
+        if let Some(work) = super::jobs::read_work(&row) {
+            match work.state {
+                super::jobs::WorkState::Completed => scan.completed += 1,
+                super::jobs::WorkState::NoChange => scan.unchanged += 1,
+                super::jobs::WorkState::Retry => scan.retry += 1,
+                super::jobs::WorkState::Quarantined => scan.quarantined += 1,
+                super::jobs::WorkState::Running => scan.pending += 1,
+            }
+        } else if super::should_enqueue_review(&row) {
+            scan.pending += 1;
+        }
+        if inputs
+            .get(&row.id)
+            .is_some_and(|source| super::jobs::ready_for_source(&row, now_ms, source))
+        {
+            queued += usize::from(state.pending_memory_reviews.enqueue(MemoryReviewJob {
+                memory_id: row.id,
+                day_bucket: row.day_bucket,
+                enqueued_at_ms: now_ms,
+            }));
+        }
+    }
+    *state.pending_memory_reviews.scan.lock() = scan;
+    Ok(queued)
+}
+
+/// No host wake jobs. Missed ticks are skipped when the machine resumes.
+pub fn spawn_daily_scheduler(state: Arc<AppState>) {
     tauri::async_runtime::spawn(async move {
-        // Same warmup as the per-tick worker so we don't pile on at startup.
-        tokio::time::sleep(Duration::from_secs(60 * 2)).await;
+        tokio::time::sleep(Duration::from_secs(120)).await;
         let mut ticker = tokio::time::interval(DAILY_REVIEW_TICK_INTERVAL);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             ticker.tick().await;
-
-            if !allows_memory_review_worker(&state) {
-                continue;
-            }
-
-            let today = Local::now().format("%Y-%m-%d").to_string();
-            let yesterday = Local::now()
-                .date_naive()
-                .pred_opt()
-                .map(|d| d.format("%Y-%m-%d").to_string());
-
-            let Some(yesterday) = yesterday else {
-                continue;
-            };
-
-            {
-                let last = LAST_RUN_DAY.lock();
-                if last.as_deref() == Some(today.as_str()) {
-                    continue;
-                }
-            }
-
-            let provider = match build_inference_provider(&state) {
-                Some(p) => p,
-                None => continue,
-            };
-            let embedder = match Embedder::new() {
-                Ok(e) => Some(e),
-                Err(err) => {
-                    tracing::warn!(
-                        err = %err,
-                        "daily review: embedder unavailable; will retry next tick"
-                    );
-                    None
-                }
-            };
-
-            let (start_ms, end_ms) = match parse_day_range_local(&yesterday) {
-                Ok(range) => range,
-                Err(err) => {
-                    tracing::warn!(err, "daily review: could not parse yesterday's range");
-                    continue;
-                }
-            };
-            let now_ms = chrono::Utc::now().timestamp_millis();
-            let outcome = run_daily_memory_review(
-                &state,
-                &state.store,
-                provider.as_ref(),
-                embedder.as_ref(),
-                &yesterday,
-                start_ms,
-                end_ms,
-                now_ms,
-                false,
-            )
-            .await;
-
-            match outcome {
-                Ok(summary) => {
-                    tracing::info!(
-                        target: "fndr::memory_review::daily",
-                        day = %summary.day,
-                        scanned = summary.scanned,
-                        changed = summary.changed,
-                        failed = summary.failed,
-                        skipped_pressure = summary.skipped_pressure,
-                        skipped_already_reviewed = summary.skipped_already_reviewed,
-                        "daily review pass complete"
-                    );
-                    if summary.skipped_pressure == 0 {
-                        *LAST_RUN_DAY.lock() = Some(today);
-                    }
-                }
-                Err(err) => {
-                    tracing::warn!(err = %err, "daily review pass failed");
-                }
+            if let Err(error) = scan_catch_up(&state, chrono::Utc::now().timestamp_millis()).await {
+                tracing::warn!(%error, "memory review catch-up scan failed");
             }
         }
     });
-}
-
-fn build_inference_provider(state: &AppState) -> Option<Box<dyn super::pipeline::ReviewProvider>> {
-    let inference = state.inference.read().clone()?;
-    Some(Box::new(
-        super::inference_provider::InferenceReviewProvider::new(inference),
-    ))
 }
 
 #[cfg(test)]
@@ -465,6 +478,7 @@ mod tests {
         r.image_embedding = vec![0.0; 768];
         r.snippet_embedding = vec![0.0; 384];
         r.support_embedding = vec![0.0; 384];
+        super::super::source::seed_test_source(&mut r);
         r
     }
 
@@ -718,6 +732,20 @@ mod tests {
         r1.reviewed_at_ms = day_start + 100_000;
         r1.reviewer_generation = 1;
         store.add_batch_preserving_ids(&[r1.clone()]).await.unwrap();
+        let loaded = store.get_memory_by_id(&r1.id).await.unwrap().unwrap();
+        let claimed = super::super::jobs::try_claim(&store, &loaded, day_start)
+            .await
+            .unwrap()
+            .unwrap();
+        super::super::jobs::finish_claim(
+            &store,
+            &claimed,
+            claimed.clone(),
+            super::super::jobs::WorkOutcome::NoChange,
+            day_start + 1,
+        )
+        .await
+        .unwrap();
 
         let provider = StubProvider {
             result: Ok(ReviewedMemory {
@@ -744,6 +772,30 @@ mod tests {
         assert_eq!(summary.skipped_already_reviewed, 1);
         assert_eq!(summary.changed, 0);
         assert_eq!(summary.failed, 0);
+    }
+
+    #[tokio::test]
+    async fn catchup_reads_bounded_pages_including_older_days_and_skips_paused_gate() {
+        let (state, store) = build_state_with_store().await;
+        let rows: Vec<_> = (0..70)
+            .map(|i| record(&format!("old-{i}"), 1000 + i * 86_400_000))
+            .collect();
+        store.add_batch_preserving_ids(&rows).await.unwrap();
+        assert_eq!(scan_catch_up_page(&state, i64::MAX).await.unwrap(), 64);
+        assert_eq!(state.pending_memory_reviews.len(), 64);
+        assert_eq!(scan_catch_up_page(&state, i64::MAX).await.unwrap(), 6);
+        assert_eq!(state.pending_memory_reviews.len(), 70);
+        assert_eq!(
+            state
+                .pending_memory_reviews
+                .scan_offset
+                .load(Ordering::Relaxed),
+            0
+        );
+        state.pause();
+        let at = state.pending_memory_reviews.scan.lock().at_ms;
+        assert_eq!(scan_catch_up(&state, 42).await.unwrap(), 0);
+        assert_eq!(state.pending_memory_reviews.scan.lock().at_ms, at);
     }
 
     #[test]

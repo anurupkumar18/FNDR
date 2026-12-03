@@ -2,6 +2,20 @@
 
 use parking_lot::Mutex;
 use std::collections::VecDeque;
+use std::sync::{
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+    Arc, Weak,
+};
+
+#[derive(Debug, Default, Clone)]
+pub(crate) struct ScanStatus {
+    pub at_ms: i64,
+    pub pending: usize,
+    pub retry: usize,
+    pub quarantined: usize,
+    pub completed: usize,
+    pub unchanged: usize,
+}
 
 /// One review unit. `memory_id` is the dedupe key; only the most recent
 /// `(day_bucket, enqueued_at_ms)` for a given memory is kept.
@@ -13,28 +27,46 @@ pub struct MemoryReviewJob {
 }
 
 /// FIFO + dedupe queue. Insertion is O(n) in the queue length, which is
-/// acceptable because the queue is naturally bounded by capture rate.
+/// bounded by 256 scheduling hints. Durable row scans recover dropped hints.
 #[derive(Debug, Default)]
 pub struct MemoryReviewQueue {
     jobs: Mutex<VecDeque<MemoryReviewJob>>,
+    active: Mutex<Vec<Weak<AtomicBool>>>,
+    pub(crate) scan: Mutex<ScanStatus>,
+    pub(crate) scan_offset: AtomicUsize,
 }
 
 impl MemoryReviewQueue {
     pub fn new() -> Self {
-        Self {
-            jobs: Mutex::new(VecDeque::new()),
-        }
+        Self::default()
     }
 
     /// Push `job`. Returns true if the job was actually inserted; false if a
     /// pending job for the same `memory_id` already existed.
     pub fn enqueue(&self, job: MemoryReviewJob) -> bool {
         let mut jobs = self.jobs.lock();
-        if jobs.iter().any(|j| j.memory_id == job.memory_id) {
+        if jobs.len() >= 256 || jobs.iter().any(|j| j.memory_id == job.memory_id) {
             return false;
         }
         jobs.push_back(job);
         true
+    }
+
+    pub(crate) fn bind_cancel(&self, token: &Arc<AtomicBool>) {
+        let mut active = self.active.lock();
+        active.retain(|item| item.strong_count() > 0);
+        active.push(Arc::downgrade(token));
+    }
+
+    pub(crate) fn cancel_active(&self) {
+        for token in self
+            .active
+            .lock()
+            .drain(..)
+            .filter_map(|item| item.upgrade())
+        {
+            token.store(true, Ordering::SeqCst);
+        }
     }
 
     /// Pop the oldest job, if any.
@@ -70,6 +102,18 @@ mod tests {
             day_bucket: "2026-05-20".to_string(),
             enqueued_at_ms: 1_700_000_000_000,
         }
+    }
+
+    #[test]
+    fn paused_backlog_stays_bounded_for_catch_up_rescanning() {
+        let q = MemoryReviewQueue::new();
+        for n in 0..1000 {
+            q.enqueue(job(&format!("memory-{n}")));
+        }
+        assert!(
+            q.len() <= 256,
+            "capture hints must not grow without bound while paused"
+        );
     }
 
     #[test]

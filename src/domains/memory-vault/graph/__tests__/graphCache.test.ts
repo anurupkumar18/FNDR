@@ -11,7 +11,7 @@ describe("graphCache", () => {
     it("calls the loader the first time and caches the result", async () => {
         const loader = vi
             .fn()
-            .mockResolvedValue({ nodes: [{ id: "a" } as never], edges: [] });
+            .mockResolvedValue({ value: { nodes: [{ id: "a" } as never], edges: [] }, policy_stamp: { session: "test", generation: 0 }, coverage: "complete" });
         const a = await graphCache.get("full", loader);
         const b = await graphCache.get("full", loader);
         expect(loader).toHaveBeenCalledTimes(1);
@@ -21,8 +21,8 @@ describe("graphCache", () => {
     it("refetches once the active-use hour boundary has passed", async () => {
         const loader = vi
             .fn()
-            .mockResolvedValueOnce({ nodes: [{ id: "a" } as never], edges: [] })
-            .mockResolvedValueOnce({ nodes: [{ id: "b" } as never], edges: [] });
+            .mockResolvedValueOnce({ value: { nodes: [{ id: "a" } as never], edges: [] }, policy_stamp: { session: "test", generation: 0 }, coverage: "complete" })
+            .mockResolvedValueOnce({ value: { nodes: [{ id: "b" } as never], edges: [] }, policy_stamp: { session: "test", generation: 0 }, coverage: "complete" });
 
         __setActiveMillis(0);
         const first = await graphCache.get("full", loader);
@@ -30,8 +30,8 @@ describe("graphCache", () => {
         const second = await graphCache.get("full", loader);
 
         expect(loader).toHaveBeenCalledTimes(2);
-        expect(first.nodes[0].id).toBe("a");
-        expect(second.nodes[0].id).toBe("b");
+        expect(first.value.nodes[0].id).toBe("a");
+        expect(second.value.nodes[0].id).toBe("b");
     });
 
     it("isolates entries by key", async () => {

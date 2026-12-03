@@ -318,7 +318,7 @@ pub fn standup(evidence: &Evidence, start_ms: i64, end_ms: i64, now_ms: i64) -> 
         now_ms,
         vec![
             Section {
-                heading: "Yesterday".to_string(),
+                heading: "Selected period".to_string(),
                 lines: done_lines(evidence, start_ms, end_ms, MAX_DONE),
             },
             Section {
@@ -601,7 +601,7 @@ mod tests {
     #[test]
     fn a_standup_has_yesterday_today_and_blockers_each_cited() {
         let doc = build_output(OutputKind::Standup, &evidence(), DAY0, END, END);
-        let yesterday = texts(&doc, "Yesterday");
+        let yesterday = texts(&doc, "Selected period");
         assert!(yesterday
             .contains(&"Reviewed the Atlas pull request for the export service".to_string()));
         assert!(yesterday.iter().any(|line| line.contains("migration plan")));
@@ -684,7 +684,7 @@ mod tests {
             END + 60 * MIN,
             END + 60 * MIN,
         );
-        assert!(texts(&doc, "Yesterday").is_empty());
+        assert!(texts(&doc, "Selected period").is_empty());
     }
 
     #[test]
@@ -706,7 +706,7 @@ mod tests {
         again.end_time += 90 * MIN;
         ev.events.push(again);
         let doc = build_output(OutputKind::Standup, &ev, DAY0, END, END);
-        let count = texts(&doc, "Yesterday")
+        let count = texts(&doc, "Selected period")
             .iter()
             .filter(|line| line.contains("Atlas pull request"))
             .count();

@@ -425,11 +425,41 @@ pub fn write(field: &FormField, text: &str) -> Result<(), String> {
         return Err("The field would not take focus.".to_string());
     }
     std::thread::sleep(Duration::from_millis(60));
+    write_focused(field, text)
+}
+
+/// Smart Fill's retained-field write. Policy/cancellation is checked again
+/// after focusing and before the native input boundary. Other callers retain
+/// their existing `write` behavior.
+pub(crate) fn write_checked(
+    field: &FormField,
+    pid: i32,
+    text: &str,
+    admit: impl Fn() -> bool,
+) -> Result<(), String> {
+    let unchanged = || {
+        let live = current_value(field);
+        live == field.value && is_blank_for(field.kind, &live)
+    };
+    if !admit() || super::fill::frontmost() != Some(pid) || !unchanged() {
+        return Err("The form changed. Run Smart Fill again.".into());
+    }
+    if !focus(field) {
+        return Err("The field would not take focus.".into());
+    }
+    std::thread::sleep(Duration::from_millis(60));
+    if !admit() || !super::fill::focused_is_element(pid, &field.element) || !unchanged() {
+        return Err("The form changed. Run Smart Fill again.".into());
+    }
+    write_focused(field, text)
+}
+
+fn write_focused(field: &FormField, text: &str) -> Result<(), String> {
     match field.kind {
         FieldKind::Text => paste_into_frontmost_app(text, false),
         FieldKind::Date | FieldKind::Select => type_keystrokes(text),
-        FieldKind::Option => press(field),
-        FieldKind::Upload => Err("A file chooser is never filled.".to_string()),
+        FieldKind::Option => press_focused(),
+        FieldKind::Upload => Err("A file chooser is never filled.".into()),
     }
 }
 
@@ -440,6 +470,10 @@ pub fn press(field: &FormField) -> Result<(), String> {
         return Err("The option would not take focus.".to_string());
     }
     std::thread::sleep(Duration::from_millis(80));
+    press_focused()
+}
+
+fn press_focused() -> Result<(), String> {
     let status = std::process::Command::new("osascript")
         .arg("-e")
         .arg("tell application \"System Events\" to key code 49")

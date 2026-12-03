@@ -1,5 +1,5 @@
 import type { MemoryCard } from "@/shared/ipc/tauri";
-import { isMetaOcrNarration } from "./MemoryCard";
+import { isMetaOcrNarration, isUnverifiedCapture } from "./MemoryCard";
 import "./InsightLayers.css";
 
 /** Insight slots stay in a consistent order when they have useful content. */
@@ -12,6 +12,16 @@ const SLOTS = [
 
 /** Empty or rejected insight rows stay out of the memory card. */
 export function InsightLayers({ card, evalUi = false }: { card: MemoryCard; evalUi?: boolean }) {
+    const unreviewed = isUnverifiedCapture(card);
+    const descriptions = [card.title, card.insight_what_happened, card.insight_why_mattered, card.insight_what_changed, card.insight_context_thread, card.display_summary, card.internal_context, card.summary]
+        .map((value) => value?.trim() ?? "")
+        .filter((value, index, all) => value && all.indexOf(value) === index);
+    if (unreviewed) {
+        return descriptions.length ? <details className="insight-layers" onClick={(event) => event.stopPropagation()}>
+            <summary>Saved description (unverified)</summary>
+            {descriptions.map((value) => <p className="insight-value" key={value}>{value}</p>)}
+        </details> : null;
+    }
     const ic = card.insight_card_confidence ?? 0;
     const low = ic > 0 && ic < 0.4;
 

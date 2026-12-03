@@ -1,15 +1,16 @@
 //! Smart Fill: press Command twice in any text box and FNDR writes the text.
 //!
 //! The person is in Messages, a form or a mail draft with the cursor in a
-//! text box. Two taps of Command read the screen (text and screenshot), pull
-//! the few memories that bear on it, ask ChatGPT on the person's own plan for
+//! text box. Two taps of Command read the focused window text, pull
+//! the few memories that bear on it, ask the configured AI provider for
 //! the text, and write it into the box. A glow follows the caret while it
 //! works. Esc, or two more taps, stops it and puts back what was there.
 //!
 //! Off until the person turns it on in Settings. A password field, an app on
-//! the blocklist and FNDR itself are never touched. The screenshot goes to
-//! ChatGPT only for this request.
+//! the blocklist and FNDR itself are never touched. Both backends receive text
+//! only until a verified focused-window screenshot path is available.
 
+mod backend;
 pub mod double_tap;
 pub mod files;
 pub mod form;
@@ -19,7 +20,7 @@ pub mod prompt;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use tauri::{AppHandle, Manager};
@@ -31,8 +32,9 @@ use crate::AppState;
 use monitor::Signal;
 use prompt::{FillContext, MemoryNote};
 
-/// How long ChatGPT gets to write the text.
+/// Configured-provider turn budget; setup and fallback share the outer deadline.
 const CODEX_TIMEOUT: Duration = Duration::from_secs(45);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 /// Most bytes of a memory's stored page text read for one note.
 const VERBATIM_NOTE_BYTES: usize = 3_000;
 /// How much of the screen's text goes to the model.
@@ -43,8 +45,8 @@ const MIN_SCREEN_TEXT_CHARS: usize = 40;
 /// thousands of elements, far more than the default allows.
 const AX_WALK_TIME: Duration = Duration::from_millis(400);
 const AX_WALK_NODES: usize = 20_000;
-/// Shown when FNDR can neither read the window's text nor see the screen.
-const SCREEN_RECORDING_HINT: &str = "FNDR can't see the screen. Turn FNDR on under Screen & System Audio Recording in System Settings (remove it and add it again after an update), then reopen FNDR.";
+/// No whole-display screenshot fallback: unrelated windows may be private.
+const UNREADABLE_WINDOW_HINT: &str = "Smart Fill can't read this window's text. Enable Accessibility for FNDR, then focus a readable message or form and try again.";
 /// How long Smart Fill spends finding a form's fields, and how many elements
 /// it looks at: a long page is thousands.
 const FORM_WALK_TIME: Duration = Duration::from_millis(900);
@@ -82,6 +84,9 @@ pub async fn set_smart_fill_enabled(
             return Err(err.to_string());
         }
     }
+    if !enabled {
+        cancel_running();
+    }
     apply_setting(&app, enabled);
     Ok(enabled)
 }
@@ -97,8 +102,10 @@ pub async fn saved_details_count(state: tauri::State<'_, Arc<AppState>>) -> Resu
 /// Forgets every saved personal detail.
 #[tauri::command]
 pub async fn forget_saved_details(state: tauri::State<'_, Arc<AppState>>) -> Result<usize, String> {
-    crate::profile_facts::forget_all(state.app_data_dir.as_path())
-        .map_err(|err| err.to_string())?;
+    let fence = state.begin_privacy_mutation();
+    let result = crate::profile_facts::forget_all(state.app_data_dir.as_path());
+    fence.finish();
+    result.map_err(|err| err.to_string())?;
     Ok(0)
 }
 
@@ -154,7 +161,9 @@ async fn run(app: AppHandle) {
     let cancel = Arc::new(AtomicBool::new(false));
     *CANCEL.lock() = Some(cancel.clone());
 
-    let outcome = fill_the_field(&app, cancel).await;
+    overlay::hide_for_capture(&app);
+    let outcome = fill_the_field(&app, cancel.clone()).await;
+    cancel.store(true, Ordering::SeqCst);
 
     *CANCEL.lock() = None;
     RUNNING.store(false, Ordering::SeqCst);
@@ -174,11 +183,85 @@ async fn run(app: AppHandle) {
     }
 }
 
+#[derive(Clone)]
+struct RequestGuard {
+    state: Arc<AppState>,
+    stamp: crate::privacy::policy::PolicyStamp,
+    control: crate::inference::InferenceRunControl,
+    pid: i32,
+    app_name: String,
+    window_title: String,
+    bundle_id: Option<String>,
+    document_url: Option<String>,
+    window: Arc<Mutex<crate::accessibility::AxElement>>,
+}
+
+impl RequestGuard {
+    fn current(&self) -> bool {
+        let config = self.state.config.read();
+        self.control.check().is_ok()
+            && config.autofill.smart_fill
+            && !self.state.is_incognito.load(Ordering::SeqCst)
+            && !Blocklist::is_blocked(&self.app_name, &config.blocklist)
+            && !Blocklist::is_context_blocked(
+                self.document_url.as_deref(),
+                Some(&self.window_title),
+                &config.blocklist,
+            )
+            && self.state.privacy_policy.is_current(&self.stamp)
+    }
+
+    fn context_current(&self) -> bool {
+        self.current()
+            && whose_box(self.pid).is_ok_and(|live| {
+                context_matches(
+                    (
+                        &self.app_name,
+                        self.bundle_id.as_deref(),
+                        &self.window_title,
+                        self.document_url.as_deref(),
+                    ),
+                    (
+                        &live.app_name,
+                        live.bundle_id.as_deref(),
+                        &live.window_title,
+                        live.document_url.as_deref(),
+                    ),
+                    *self.window.lock() == live.window,
+                )
+            })
+    }
+
+    async fn revalidate_context(&self) -> bool {
+        let guard = self.clone();
+        self.wait(tokio::task::spawn_blocking(move || guard.context_current()))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or(false)
+    }
+
+    async fn wait<T>(&self, future: impl std::future::Future<Output = T>) -> Result<T, String> {
+        backend::current(&self.control, || self.current(), future).await
+    }
+}
+
 async fn fill_the_field(app: &AppHandle, cancel: Arc<AtomicBool>) -> Outcome {
     let Some(state) = app.try_state::<Arc<AppState>>() else {
         return Outcome::Failed("FNDR is still starting.".to_string());
     };
     let state = state.inner().clone();
+    let control = crate::inference::InferenceRunControl {
+        cancelled: cancel.clone(),
+        deadline: Instant::now() + REQUEST_TIMEOUT,
+    };
+    let stamp = match state.privacy_policy.snapshot() {
+        Ok(stamp) => stamp,
+        Err(_) => return Outcome::Stopped,
+    };
+    if state.privacy_policy.bind_cancel(&stamp, &cancel).is_err() {
+        return Outcome::Stopped;
+    }
     let (enabled, blocklist) = {
         let config = state.config.read();
         (config.autofill.smart_fill, config.blocklist.clone())
@@ -201,14 +284,38 @@ async fn fill_the_field(app: &AppHandle, cancel: Arc<AtomicBool>) -> Outcome {
 
     // Who owns the window is read first; nothing else is read or sent from an
     // app on the blocklist.
-    let whose = tokio::task::spawn_blocking(whose_box).await;
-    let Ok(whose) = whose else {
-        return Outcome::Failed("The window could not be read.".to_string());
+    let whose = tokio::task::spawn_blocking(move || whose_box(front_pid)).await;
+    let whose = match whose {
+        Ok(Ok(whose)) => whose,
+        Ok(Err(message)) => return Outcome::Failed(message),
+        Err(_) => return Outcome::Failed("The window could not be read.".into()),
     };
     if Blocklist::is_blocked(&whose.app_name, &blocklist)
-        || Blocklist::is_context_blocked(None, Some(&whose.window_title), &blocklist)
+        || Blocklist::is_context_blocked(
+            whose.document_url.as_deref(),
+            Some(&whose.window_title),
+            &blocklist,
+        )
     {
         return Outcome::Nothing("This app is on FNDR's blocklist.");
+    }
+
+    if whose.app_name.trim().is_empty() {
+        return Outcome::Nothing("The focused app could not be identified.");
+    }
+    let guard = RequestGuard {
+        state: state.clone(),
+        stamp,
+        control,
+        pid: front_pid,
+        app_name: whose.app_name.clone(),
+        window_title: whose.window_title.clone(),
+        bundle_id: whose.bundle_id.clone(),
+        document_url: whose.document_url.clone(),
+        window: Arc::new(Mutex::new(whose.window.clone())),
+    };
+    if !guard.revalidate_context().await {
+        return Outcome::Stopped;
     }
 
     // A form in the window: fill all of it from memory.
@@ -218,39 +325,35 @@ async fn fill_the_field(app: &AppHandle, cancel: Arc<AtomicBool>) -> Outcome {
     .await
     .unwrap_or_default();
     let blank = form::blank_form_fields(&fields);
-    let focused_is_text_area = tokio::task::spawn_blocking(fill::focused_field)
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .is_some_and(|field| field.role == "AXTextArea");
-    if form::looks_like_form(blank, focused_is_text_area) {
-        return fill_the_form(app, &state, cancel, fields).await;
-    }
-
     let field = match tokio::task::spawn_blocking(fill::focused_field).await {
-        Ok(Ok(field)) => field,
+        Ok(Ok(field)) if field.pid == front_pid => field,
         Ok(Err(refusal)) if refusal.show => return Outcome::Nothing(refusal.message),
-        Ok(Err(_)) => return Outcome::Silent,
-        Err(_) => return Outcome::Failed("The text box could not be read.".to_string()),
+        _ => return Outcome::Silent,
     };
+    if form::off_limits(&field.label, "") {
+        return Outcome::Nothing("Smart Fill leaves this field for you.");
+    }
+    if !guard.revalidate_context().await {
+        return Outcome::Stopped;
+    }
+    if form::looks_like_form(blank, field.role == "AXTextArea") {
+        return fill_the_form(app, &state, guard, fields, field).await;
+    }
 
     let gathered = {
         let pid = field.pid;
-        tokio::task::spawn_blocking(move || gather(pid, whose)).await
+        let label = field.label.clone();
+        tokio::task::spawn_blocking(move || gather(pid, whose, label)).await
     };
-    let Ok(mut gathered) = gathered else {
+    let Ok(gathered) = gathered else {
         return Outcome::Failed("The screen could not be read.".to_string());
     };
-    let screen_visible = crate::capture::permissions::preflight_screen_capture_access().0;
-    if !screen_visible {
-        // Without the permission the capture shows only the wallpaper.
-        gathered.screenshot = None;
+    if !guard.revalidate_context().await {
+        return Outcome::Stopped;
     }
     let text_chars = gathered.screen_text.trim().chars().count();
     tracing::info!(
         text_chars,
-        screenshot = gathered.screenshot.is_some(),
-        screen_visible,
         web_field = field.web,
         app = %gathered.app_name,
         role = %field.role,
@@ -258,8 +361,10 @@ async fn fill_the_field(app: &AppHandle, cancel: Arc<AtomicBool>) -> Outcome {
         value_chars = field.value.chars().count(),
         "smart_fill:read the screen"
     );
-    if text_chars < MIN_SCREEN_TEXT_CHARS && gathered.screenshot.is_none() {
-        return Outcome::Failed(SCREEN_RECORDING_HINT.to_string());
+    let basic_field = crate::profile_facts::basic_detail_key(&gathered.field_label).is_some()
+        && field.value.trim().is_empty();
+    if !readable_fill_context(text_chars, basic_field) {
+        return Outcome::Nothing(UNREADABLE_WINDOW_HINT);
     }
     if cancel.load(Ordering::SeqCst) {
         return Outcome::Stopped;
@@ -268,7 +373,10 @@ async fn fill_the_field(app: &AppHandle, cancel: Arc<AtomicBool>) -> Outcome {
     let caret = fill::caret_rect(field.pid);
     overlay::begin(app, caret);
 
-    let notes = memory_notes(&state, &gathered).await;
+    let notes = match guard.wait(memory_notes(&state, &gathered)).await {
+        Ok(notes) => notes,
+        Err(_) => return Outcome::Stopped,
+    };
     let user_text = prompt::user_text(&FillContext {
         app_name: &gathered.app_name,
         window_title: &gathered.window_title,
@@ -277,26 +385,69 @@ async fn fill_the_field(app: &AppHandle, cancel: Arc<AtomicBool>) -> Outcome {
         screen_text: &gathered.screen_text,
         notes: &notes,
     });
-    let answer = crate::ipc::commands::codex_account::answer_smart_fill_with_codex(
-        user_text,
-        gathered.screenshot,
-        cancel.clone(),
-        CODEX_TIMEOUT,
-    )
-    .await;
-    if cancel.load(Ordering::SeqCst) {
+    let local_text = prompt::local_reply_user_text(&FillContext {
+        app_name: &gathered.app_name,
+        window_title: &gathered.window_title,
+        field_label: &gathered.field_label,
+        current_value: &field.value,
+        screen_text: &gathered.screen_text,
+        notes: &notes,
+    });
+    let local_field = form::FieldInfo {
+        index: 0,
+        kind: accessibility_form::FieldKind::Text,
+        label: gathered.field_label.clone(),
+        dom_id: String::new(),
+        current: field.value.clone(),
+    };
+    let free_text = crate::profile_facts::basic_detail_key(&gathered.field_label).is_none()
+        && (field.role == "AXTextArea"
+            || matches!(
+                gathered.field_label.trim().to_ascii_lowercase().as_str(),
+                "message" | "reply" | "compose message"
+            ));
+    if !guard.revalidate_context().await {
+        return Outcome::Stopped;
+    }
+    let answer = backend::answer(&guard.control, || guard.current(),
+        || crate::ipc::commands::codex_account::answer_smart_fill_with_codex(
+            user_text, None, cancel.clone(), CODEX_TIMEOUT),
+        || async {
+            if !guard.revalidate_context().await { return Err(backend::STOPPED.into()); }
+            if !free_text {
+                let details = local_details(&guard).await?;
+                return backend::basic_values(&[local_field], &details).into_iter().next()
+                    .map(|(_, value)| value)
+                    .ok_or_else(|| "On-device filling needs an unambiguous saved name or email for this field.".into());
+            }
+            if text_chars < MIN_SCREEN_TEXT_CHARS {
+                return Err("On-device Smart Fill can't read enough text in this window. It cannot use the screenshot.".into());
+            }
+            let mut local_control = guard.control.clone();
+            local_control.deadline = local_control.deadline.min(Instant::now() + Duration::from_secs(30));
+            if !guard.current() { return Err(backend::STOPPED.into()); }
+            let raw = backend::current(&local_control, || guard.current(), crate::inference::foundation::smart_fill_reply(state.clone(), local_text, local_control.clone())).await??;
+            if raw.trim().is_empty() { return Err("On-device Smart Fill could not prepare a reply from this text.".into()); }
+            Ok(raw)
+        }, |label| overlay::progress(app, caret, if label == "On-device" && free_text { "On-device · short reply" } else { label })).await;
+    if !guard.current() {
         return Outcome::Stopped;
     }
     let answer = match answer {
-        Ok(answer) => answer,
+        Ok(answer) => answer.raw,
         Err(message) => return Outcome::Failed(message),
     };
-    let Some(reply) = prompt::clean_reply(&answer) else {
+    let cleaned = if free_text {
+        prompt::clean_reply_for_screen(&answer, &gathered.screen_text)
+    } else {
+        prompt::clean_reply(&answer)
+    };
+    let Some(reply) = cleaned else {
         tracing::info!(
             answer_chars = answer.chars().count(),
             "smart_fill:no text to write"
         );
-        return Outcome::Nothing("ChatGPT could not tell what to write in this box.");
+        return Outcome::Nothing("Smart Fill could not tell what to write in this box.");
     };
 
     tracing::info!(
@@ -306,7 +457,7 @@ async fn fill_the_field(app: &AppHandle, cancel: Arc<AtomicBool>) -> Outcome {
     );
     let handle = app.clone();
     let revealed =
-        tokio::task::spawn_blocking(move || reveal(&handle, &field, &reply, &cancel)).await;
+        tokio::task::spawn_blocking(move || reveal(&handle, &field, &reply, &guard)).await;
     match revealed {
         Ok(outcome) => outcome,
         Err(_) => Outcome::Failed("Writing stopped unexpectedly.".to_string()),
@@ -314,13 +465,14 @@ async fn fill_the_field(app: &AppHandle, cancel: Arc<AtomicBool>) -> Outcome {
 }
 
 /// Fills a whole form from what memory states: the fields and the notes go to
-/// ChatGPT (no screenshot), the answer is checked, and each value is written
+/// the configured provider (no screenshot), then each permitted value is written
 /// into its field in order.
 async fn fill_the_form(
     app: &AppHandle,
     state: &Arc<AppState>,
-    cancel: Arc<AtomicBool>,
+    guard: RequestGuard,
     fields: Vec<accessibility_form::FormField>,
+    original_focus: FocusedField,
 ) -> Outcome {
     let infos = form::model_fields(&fields);
     let uploads = form::upload_fields(&fields);
@@ -344,7 +496,10 @@ async fn fill_the_form(
         None => Vec::new(),
     };
 
-    let notes = form_notes(state, &infos).await;
+    let notes = match guard.wait(form_notes(state, &infos)).await {
+        Ok(notes) => notes,
+        Err(_) => return Outcome::Stopped,
+    };
     tracing::info!(
         fields = infos.len(),
         uploads = uploads.len(),
@@ -357,19 +512,43 @@ async fn fill_the_form(
             .join(","),
         "smart_fill:form read the fields and memory"
     );
-    let answer = crate::ipc::commands::codex_account::answer_smart_fill_form_with_codex(
-        form::user_text(&infos, &notes, &uploads, &file_labels),
-        cancel.clone(),
-        FORM_CODEX_TIMEOUT,
+    if !guard.revalidate_context().await {
+        return Outcome::Stopped;
+    }
+    let answer = backend::answer(
+        &guard.control,
+        || guard.current(),
+        || {
+            crate::ipc::commands::codex_account::answer_smart_fill_form_with_codex(
+                form::user_text(&infos, &notes, &uploads, &file_labels),
+                guard.control.cancelled.clone(),
+                FORM_CODEX_TIMEOUT,
+            )
+        },
+        || async {
+            if !guard.revalidate_context().await {
+                return Err(backend::STOPPED.into());
+            }
+            let details = local_details(&guard).await?;
+            let values: std::collections::BTreeMap<String, String> =
+                backend::basic_values(&infos, &details)
+                    .into_iter()
+                    .map(|(id, value)| (id.to_string(), value))
+                    .collect();
+            Ok(serde_json::json!({"values": values}).to_string())
+        },
+        |label| overlay::progress(app, None, label),
     )
     .await;
-    if cancel.load(Ordering::SeqCst) {
+    if !guard.current() {
         return Outcome::Stopped;
     }
     let answer = match answer {
         Ok(answer) => answer,
         Err(message) => return Outcome::Failed(message),
     };
+    let local = answer.local;
+    let answer = answer.raw;
     let values = form::parse_values(&answer, &infos);
     let suggestions: Vec<String> = form::parse_files(&answer, &uploads, file_labels.len())
         .into_iter()
@@ -388,7 +567,11 @@ async fn fill_the_form(
     );
     if values.is_empty() {
         return if suggestions.is_empty() {
-            Outcome::Nothing("FNDR's memory doesn't state what this form asks for.")
+            Outcome::Nothing(if local {
+                "On-device filling found no unambiguous saved name or email. Other fields are left for you."
+            } else {
+                "FNDR's memory doesn't state what this form asks for."
+            })
         } else {
             Outcome::Filled(format!("Attach: {}", suggestions.join(" | ")))
         };
@@ -397,7 +580,14 @@ async fn fill_the_form(
     let handle = app.clone();
     let total = values.len();
     let written = tokio::task::spawn_blocking(move || {
-        fill::with_clipboard_restored(|| write_form(&handle, &fields, &values, &cancel))
+        if !guard.context_current()
+            || !fill::target_is_current(&original_focus, &original_focus.value)
+        {
+            return (0, true);
+        }
+        fill::with_clipboard_restored(|| {
+            write_form(&handle, &fields, &values, &guard, &original_focus)
+        })
     })
     .await;
     match written {
@@ -406,7 +596,15 @@ async fn fill_the_form(
             Outcome::Stopped
         }
         Ok((count, _)) => {
-            let mut message = format!("Filled {count} of {} fields", infos.len());
+            let mut message = format!(
+                "Filled {count} of {} fields{}",
+                infos.len(),
+                if local {
+                    " on-device (saved name/email only)"
+                } else {
+                    ""
+                }
+            );
             if !suggestions.is_empty() {
                 message.push_str(&format!(". Attach: {}", suggestions.join(" | ")));
             }
@@ -424,12 +622,21 @@ fn write_form(
     app: &AppHandle,
     fields: &[accessibility_form::FormField],
     values: &[(usize, String)],
-    cancel: &AtomicBool,
+    guard: &RequestGuard,
+    original_focus: &FocusedField,
 ) -> (usize, bool) {
     let total = values.len();
     let mut done = 0;
+    let mut previous: Option<(&accessibility_form::FormField, String)> = None;
     for (position, (index, text)) in values.iter().enumerate() {
-        if cancel.load(Ordering::SeqCst) {
+        let focus_unchanged = match &previous {
+            Some((field, value)) => {
+                fill::focused_is_element(guard.pid, &field.element)
+                    && accessibility_form::current_value(field) == *value
+            }
+            None => fill::target_is_current(original_focus, &original_focus.value),
+        };
+        if !guard.context_current() || !focus_unchanged {
             return (done, true);
         }
         let Some(field) = fields.iter().find(|field| field.index == *index) else {
@@ -443,13 +650,34 @@ fn write_form(
             _ => text.clone(),
         };
         overlay::progress(app, None, &format!("Filling {} of {total}", position + 1));
-        match accessibility_form::write(field, &text) {
-            Ok(()) => done += 1,
-            Err(message) => tracing::debug!("Smart Fill skipped a field: {message}"),
+        match accessibility_form::write_checked(field, guard.pid, &text, || guard.context_current())
+        {
+            Ok(()) => {
+                done += 1;
+                if !fill::focused_is_element(guard.pid, &field.element) {
+                    return (done, true);
+                }
+                previous = Some((field, accessibility_form::current_value(field)));
+            }
+            Err(message) => {
+                tracing::debug!("Smart Fill stopped at a changed field: {message}");
+                return (done, true);
+            }
         }
         std::thread::sleep(Duration::from_millis(40));
     }
     (done, false)
+}
+
+async fn local_details(guard: &RequestGuard) -> Result<Vec<crate::profile_facts::Detail>, String> {
+    let dir = guard.state.app_data_dir.clone();
+    let blocklist = guard.state.config.read().blocklist.clone();
+    guard
+        .wait(tokio::task::spawn_blocking(move || {
+            crate::profile_facts::explicit_basic_details(dir.as_path(), &blocklist)
+        }))
+        .await?
+        .map_err(|_| "Saved details could not be read.".into())
 }
 
 /// The notes that may state what a form asks for: a few searches built from
@@ -489,7 +717,10 @@ async fn form_notes(state: &AppState, fields: &[form::FieldInfo]) -> Vec<MemoryN
         }
     }
     // The person's own saved details come first: they are what a form asks for.
-    if let Some(text) = crate::profile_facts::saved_details_text(state.app_data_dir.as_path()) {
+    if let Some(text) = crate::profile_facts::saved_details_text_permitted(
+        state.app_data_dir.as_path(),
+        &state.config.read().blocklist,
+    ) {
         notes.insert(
             0,
             MemoryNote {
@@ -503,30 +734,72 @@ async fn form_notes(state: &AppState, fields: &[form::FieldInfo]) -> Vec<MemoryN
     notes
 }
 
-/// The app, window and field label of the box, and the screenshot the
-/// snapshot already took when the label was missing.
+/// Metadata only. No pixels, OCR, or inferred labels are read before policy admission.
 struct Whose {
     app_name: String,
+    bundle_id: Option<String>,
     window_title: String,
-    field_label: String,
-    screenshot: Option<Vec<u8>>,
+    document_url: Option<String>,
+    window: crate::accessibility::AxElement,
 }
 
-fn whose_box() -> Whose {
-    match crate::accessibility::capture_focused_context_snapshot() {
-        Ok((context, screenshot, _)) => Whose {
-            app_name: context.app_name,
-            window_title: context.window_title,
-            field_label: context.label,
-            screenshot,
-        },
-        Err(_) => Whose {
-            app_name: String::new(),
-            window_title: String::new(),
-            field_label: String::new(),
-            screenshot: None,
-        },
+fn whose_box(pid: i32) -> Result<Whose, String> {
+    if fill::frontmost() != Some(pid) {
+        return Err("Focus changed".into());
     }
+    let window = fill::window_identity(pid).ok_or("The focused window could not be identified.")?;
+    let context = crate::capture::macos::get_frontmost_app_info_fresh();
+    let native =
+        crate::accessibility::focused_window_snapshot(Some(pid)).ok_or("Window unavailable")?;
+    let title = native
+        .title
+        .filter(|title| !title.trim().is_empty())
+        .ok_or("Window unavailable")?;
+    if !context.window_title_verified
+        || context.window_title != title
+        || !fill::window_is_current(pid, &window)
+    {
+        return Err("Window changed".into());
+    }
+    if !browser_document_is_known(
+        browser_context(&context.app_name, context.bundle_id.as_deref()),
+        native.document_url.as_deref(),
+    ) {
+        return Err("Smart Fill can't verify this browser page's address. Try a window that exposes its address to Accessibility.".into());
+    }
+    Ok(Whose {
+        app_name: context.app_name,
+        bundle_id: context.bundle_id,
+        window_title: title,
+        document_url: native.document_url,
+        window,
+    })
+}
+
+fn readable_fill_context(text_chars: usize, basic_field: bool) -> bool {
+    basic_field || text_chars >= MIN_SCREEN_TEXT_CHARS
+}
+
+fn context_matches(
+    expected: (&str, Option<&str>, &str, Option<&str>),
+    live: (&str, Option<&str>, &str, Option<&str>),
+    same_window: bool,
+) -> bool {
+    same_window && expected == live
+}
+
+fn browser_context(app: &str, bundle: Option<&str>) -> bool {
+    crate::browsers::is_browser(app) || bundle.is_some_and(crate::browsers::is_browser)
+}
+
+fn browser_document_is_known(browser: bool, document: Option<&str>) -> bool {
+    !browser
+        || document
+            .and_then(|value| url::Url::parse(value).ok())
+            .is_some_and(|url| {
+                matches!(url.scheme(), "http" | "https") && url.host_str().is_some()
+                    || url.scheme() == "file" && !url.path().is_empty()
+            })
 }
 
 struct Gathered {
@@ -534,28 +807,31 @@ struct Gathered {
     window_title: String,
     field_label: String,
     screen_text: String,
-    screenshot: Option<Vec<u8>>,
 }
 
-/// The on-screen text and a screenshot, read before the glow appears.
-fn gather(pid: i32, whose: Whose) -> Gathered {
-    let screen_text = crate::accessibility::focused_text_budgeted(
-        pid,
-        SCREEN_TEXT_CHARS,
-        AX_WALK_TIME,
-        AX_WALK_NODES,
-    )
-    .map(|read| read.text)
-    .unwrap_or_default();
-    let screenshot = whose
-        .screenshot
-        .or_else(|| crate::capture::macos::capture_screen().ok());
+fn gather(pid: i32, whose: Whose, field_label: String) -> Gathered {
+    let screen_text = if fill::window_is_current(pid, &whose.window) {
+        crate::accessibility::focused_text_budgeted(
+            pid,
+            SCREEN_TEXT_CHARS,
+            AX_WALK_TIME,
+            AX_WALK_NODES,
+        )
+        .map(|read| read.text)
+        .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let screen_text = if fill::window_is_current(pid, &whose.window) {
+        screen_text
+    } else {
+        String::new()
+    };
     Gathered {
         app_name: whose.app_name,
         window_title: whose.window_title,
-        field_label: whose.field_label,
+        field_label,
         screen_text,
-        screenshot,
     }
 }
 
@@ -678,24 +954,37 @@ fn step_delay(steps: usize) -> Duration {
 /// Writes the reply into the field, word by word when the app keeps what is
 /// set through Accessibility and as one paste when it does not. Esc puts back
 /// the text the field held.
-fn reveal(app: &AppHandle, field: &FocusedField, reply: &str, cancel: &AtomicBool) -> Outcome {
+fn reveal(app: &AppHandle, field: &FocusedField, reply: &str, guard: &RequestGuard) -> Outcome {
+    if !guard.context_current() || !fill::target_is_current(field, &field.value) {
+        return Outcome::Stopped;
+    }
     if field.web {
-        return paste_whole(app, field, reply, cancel);
+        return paste_whole(app, field, reply, guard);
     }
     let steps = reveal_steps(reply);
     let delay = step_delay(steps.len());
-    let mut wrote_any = false;
+    let mut expected = field.value.clone();
     for (index, step) in steps.iter().enumerate() {
-        if cancel.load(Ordering::SeqCst) {
-            return restore(field, wrote_any);
-        }
-        match fill::set_value(field.pid, &field.role, step) {
-            Ok(()) => wrote_any = true,
-            Err(message) if index == 0 => {
-                tracing::debug!("Smart Fill pastes instead: {message}");
-                return paste_whole(app, field, reply, cancel);
+        if !guard.current() {
+            // Cancellation restores only our own last prefix in the original field.
+            if expected != field.value && fill::target_is_current(field, &expected) {
+                let _ = fill::set_value_checked(field, &expected, &field.value);
             }
-            Err(message) => return Outcome::Failed(message),
+            return Outcome::Stopped;
+        }
+        if !guard.context_current() || !fill::target_is_current(field, &expected) {
+            return Outcome::Stopped;
+        }
+        match fill::set_value_checked(field, &expected, step) {
+            Ok(()) => expected = step.clone(),
+            Err(_) if index == 0 && fill::target_is_current(field, &field.value) => {
+                return paste_whole(app, field, reply, guard)
+            }
+            Err(_) => {
+                return Outcome::Nothing(
+                    "The text box changed or refused the reply. Run Smart Fill again.",
+                )
+            }
         }
         overlay::follow(app, fill::caret_rect(field.pid));
         std::thread::sleep(delay);
@@ -703,32 +992,92 @@ fn reveal(app: &AppHandle, field: &FocusedField, reply: &str, cancel: &AtomicBoo
     Outcome::Written
 }
 
-fn paste_whole(app: &AppHandle, field: &FocusedField, reply: &str, cancel: &AtomicBool) -> Outcome {
-    if cancel.load(Ordering::SeqCst) {
+fn paste_whole(
+    app: &AppHandle,
+    field: &FocusedField,
+    reply: &str,
+    guard: &RequestGuard,
+) -> Outcome {
+    if !guard.context_current() {
         return Outcome::Stopped;
     }
-    match fill::paste_replacing(field.pid, reply) {
+    match fill::paste_checked(field, &field.value, reply) {
         Ok(()) => {
-            std::thread::sleep(Duration::from_millis(120));
             overlay::follow(app, fill::caret_rect(field.pid));
             Outcome::Written
         }
-        Err(message) => Outcome::Failed(message),
-    }
-}
-
-fn restore(field: &FocusedField, wrote_any: bool) -> Outcome {
-    if wrote_any {
-        if let Err(message) = fill::set_value(field.pid, &field.role, &field.value) {
-            tracing::warn!("Smart Fill could not put back the old text: {message}");
+        Err(_) => {
+            Outcome::Nothing("The text box changed or refused the reply. Run Smart Fill again.")
         }
     }
-    Outcome::Stopped
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sparse_basic_fields_can_use_saved_details_but_sparse_free_text_cannot() {
+        assert!(readable_fill_context(0, true));
+        assert!(!readable_fill_context(0, false));
+        assert!(!readable_fill_context(39, false));
+        assert!(readable_fill_context(40, false));
+    }
+
+    #[test]
+    fn changed_window_or_document_cannot_reuse_the_old_authorization() {
+        let original = (
+            "Browser",
+            Some("test.browser"),
+            "Public",
+            Some("https://public.test"),
+        );
+        assert!(context_matches(original, original, true));
+        assert!(
+            !context_matches(original, original, false),
+            "identical titles do not identify a window"
+        );
+        assert!(!context_matches(
+            original,
+            (
+                "Browser",
+                Some("test.browser"),
+                "Public",
+                Some("https://private.test")
+            ),
+            true
+        ));
+        assert!(!context_matches(
+            original,
+            (
+                "Browser",
+                Some("test.browser"),
+                "Private",
+                Some("https://public.test")
+            ),
+            true
+        ));
+    }
+
+    #[test]
+    fn browser_missing_or_unparseable_address_is_not_authorized() {
+        assert!(browser_context(
+            "Renamed application",
+            Some("com.google.Chrome")
+        ));
+        assert!(!browser_document_is_known(
+            browser_context("Renamed application", Some("com.google.Chrome")),
+            None
+        ));
+        assert!(!browser_document_is_known(true, None));
+        assert!(!browser_document_is_known(true, Some("not a URL")));
+        assert!(browser_document_is_known(true, Some("https://public.test")));
+        assert!(browser_document_is_known(
+            true,
+            Some("file:///tmp/synthetic-form.html")
+        ));
+        assert!(browser_document_is_known(false, None));
+    }
 
     #[test]
     fn the_reveal_grows_two_words_at_a_time_and_ends_on_the_whole_text() {

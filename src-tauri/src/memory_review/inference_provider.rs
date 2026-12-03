@@ -22,7 +22,24 @@ impl ReviewProvider for InferenceReviewProvider {
         &'a self,
         input: &'a ReviewInput,
     ) -> BoxFuture<'a, Result<ReviewedMemory, String>> {
+        self.review_controlled(
+            input,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            std::time::Instant::now() + std::time::Duration::from_secs(60),
+        )
+    }
+
+    fn review_controlled<'a>(
+        &'a self,
+        input: &'a ReviewInput,
+        cancelled: Arc<std::sync::atomic::AtomicBool>,
+        deadline: std::time::Instant,
+    ) -> BoxFuture<'a, Result<ReviewedMemory, String>> {
         async move {
+            let control = crate::inference::InferenceRunControl {
+                cancelled,
+                deadline,
+            };
             let prompt_input = MemoryReviewPromptInput {
                 memory_id: input.memory_id.clone(),
                 app_name: input.app_name.clone(),
@@ -41,7 +58,11 @@ impl ReviewProvider for InferenceReviewProvider {
                     })
                     .collect(),
             };
-            match self.engine.review_memory_record(&prompt_input).await {
+            match self
+                .engine
+                .review_memory_record_controlled(&prompt_input, &control)
+                .await
+            {
                 Some(parsed) => Ok(ReviewedMemory {
                     memory_context: parsed.memory_context,
                     display_summary: parsed.display_summary,

@@ -5,9 +5,9 @@
 //! enqueued on `AppState`. A background worker — pressure-gated and
 //! serialized through `AppState::model_pipeline_lock` — drains one job at a
 //! time, asks the local inference engine to **review** the record against its
-//! bounded evidence (clean_text capped, window_title, url, current
-//! memory_context, current display_summary, synthesis_branch, same-day
-//! candidates), validates the output against the OCR evidence and the
+//! bounded retained host quotes or currently permitted verbatim text. Prior
+//! generated descriptions are not sent as evidence. It checks structural tokens
+//! against the retained source and applies the
 //! narration filter, regenerates `display_summary`, re-derives the insight
 //! columns, recomputes the embedding_text, and writes the upgraded record
 //! back.
@@ -28,9 +28,12 @@
 mod backfill;
 mod daily;
 mod inference_provider;
+mod jobs;
 mod pipeline;
 mod queue;
 mod repair_truncated;
+pub(crate) mod settings;
+pub(crate) mod source;
 mod worker;
 
 pub use backfill::{backfill_memory_review_in_range, BackfillReviewSummary};
@@ -39,6 +42,10 @@ pub use daily::{
     DailyReviewSummary, DAILY_REVIEW_TICK_INTERVAL,
 };
 pub use inference_provider::InferenceReviewProvider;
+pub(crate) use pipeline::{
+    append_review_history, append_review_history_from_source, derive_source_insight,
+    refresh_review_vectors,
+};
 pub use pipeline::{
     review_one_memory, review_one_memory_with_mode, MemoryReviewOutcome, ReviewError, ReviewInput,
     ReviewProvider, ReviewWriteMode, ReviewedMemory, SameDayCandidate,
@@ -48,6 +55,7 @@ pub use repair_truncated::{
     relabel_activity, repair_record, repair_truncated_summaries, reword_narration, RepairExample,
     RepairSummary,
 };
+pub use settings::RetryReviewSummary;
 pub use worker::{
     spawn as spawn_worker, status as worker_status, tick_once, DeferReason,
     MemoryReviewWorkerStatus, TickOutcome,
@@ -55,6 +63,27 @@ pub use worker::{
 
 use crate::AppState;
 use std::sync::atomic::Ordering;
+
+/// Withhold unverified prior descriptions from public raw evidence views.
+pub(crate) fn redact_review_history(raw: &str) -> Option<serde_json::Value> {
+    let mut value: serde_json::Value = serde_json::from_str(raw).ok()?;
+    value.as_object_mut()?.remove("review_history");
+    Some(value)
+}
+
+#[cfg(test)]
+mod history_redaction_tests {
+    #[test]
+    fn malformed_or_non_object_raw_never_falls_back() {
+        assert!(super::redact_review_history(r#"{"review_history":"PRIVATE""#).is_none());
+        assert!(super::redact_review_history(r#""PRIVATE""#).is_none());
+        let value =
+            super::redact_review_history(r#"{"current":"visible","review_history":["PRIVATE"]}"#)
+                .unwrap();
+        assert_eq!(value["current"], "visible");
+        assert!(value.get("review_history").is_none());
+    }
+}
 
 /// Lifecycle status strings. Persisted in `MemoryRecord::enrichment_status`.
 pub const STATUS_PENDING: &str = "pending";
@@ -82,13 +111,17 @@ pub const MAX_RELATED_MEMORY_IDS: usize = 3;
 /// when the model pipeline lock is already held by capture or by an explicit
 /// IPC call.
 pub fn allows_memory_review_worker(state: &AppState) -> bool {
-    if state.is_paused.load(Ordering::Relaxed) {
+    if !state.config.read().memory_review_enabled
+        || state.is_paused.load(Ordering::Relaxed)
+        || state.is_incognito.load(Ordering::SeqCst)
+        || state.privacy_policy.snapshot().is_err()
+    {
         return false;
     }
     if state.inference.read().is_none() {
         return false;
     }
-    crate::system_resources::allows_graph_idle_commit(state)
+    crate::system_resources::review_denial(state, false).is_none()
 }
 
 /// Return why a record should not enter the LLM review queue.
